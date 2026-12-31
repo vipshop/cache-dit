@@ -193,7 +193,8 @@ class BasicCacheConfig:
     self.mode = normalize_cache_mode(self.mode)
     # Non-field provenance marker (ignored by as_dict/strify/update key loop, preserved by
     # deepcopy via `vars(self)`): the policy that generated `steps_computation_mask`, or None when
-    # the mask is user-supplied. `dataclasses.replace()` drops it, so a replaced config
+    # the mask is user-supplied. The framework's enable path restores it around its own
+    # `dataclasses.replace()`; a caller's own `dataclasses.replace()` drops it, so that config
     # conservatively treats its mask as explicit and never overwrites it.
     self._steps_mask_derived_policy = None
     self._resolve_steps_computation_mask()
@@ -234,8 +235,8 @@ class BasicCacheConfig:
 
     if self.steps_computation_mask_policy is not None and self.steps_computation_mask is None:
       raise ValueError(
-        "`steps_computation_mask_policy` requires `num_inference_steps` to generate the steps mask; "
-        "set num_inference_steps=... or pass an explicit `steps_computation_mask`.")
+        "`steps_computation_mask_policy` requires `num_inference_steps` to generate the steps "
+        "mask; set num_inference_steps=... or pass an explicit `steps_computation_mask`.")
 
   def update(self, **kwargs) -> "BasicCacheConfig":
     """Update non-`None` fields in place.

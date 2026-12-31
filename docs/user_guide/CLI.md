@@ -178,7 +178,11 @@ constants, and `5`/`7` steps cache only the single middle step (`[1, 1, 0, 1, 1]
 from Python and YAML as `DBCacheConfig(steps_computation_mask_policy=...)`; on the CLI the key name
 is still `mask_policy` (or its short alias `scm`), not `steps_computation_mask_policy`.
 Changing the policy or `num_inference_steps` on a config whose mask was derived from the policy
-regenerates the mask; an explicitly passed `steps_computation_mask` always wins.
+regenerates the mask, including on the framework's own `enable_cache` / `refresh_context` /
+`ParamsModifier` paths; an explicitly passed `steps_computation_mask` always wins. Derivation is
+tracked by an internal non-field marker, so a caller that rebuilds the config itself with
+`dataclasses.replace()` outside the framework loses the marker and its mask is then treated as
+explicit.
 
 #### Automatic adaptation
 

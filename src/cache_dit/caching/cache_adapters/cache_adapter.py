@@ -1029,9 +1029,12 @@ class CachedAdapter:
           fragment_fields = new_cache_config.as_dict()
           if (getattr(new_cache_config, "_steps_mask_derived_policy", None) is not None
               and new_cache_config.steps_computation_mask_policy is not None):
-            # A policy-derived mask belongs to the fragment's own `num_inference_steps`; drop it so
-            # the merged config regenerates the mask from the merged policy and step count.
+            # A policy-derived mask belongs to the fragment's own `num_inference_steps`; drop it
+            # together with the target's mask and provenance so the merged config regenerates the
+            # mask from the merged policy and step count.
             fragment_fields.pop("steps_computation_mask", None)
+            current_config.steps_computation_mask = None
+            current_config._steps_mask_derived_policy = None
           current_config.update(
             comm_group=new_cache_config.comm_group,
             **fragment_fields,

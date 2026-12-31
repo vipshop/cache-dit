@@ -51,6 +51,23 @@ def _apply_cache_mode(cache_config: Optional[DBCacheConfig],
   return cache_config
 
 
+def _replace_preserving_mask_provenance(cache_config: DBCacheConfig, **changes) -> DBCacheConfig:
+  """Rebuild a cache config while keeping the non-field steps-mask provenance marker.
+
+  `dataclasses.replace()` only copies dataclass fields, so the `_steps_mask_derived_policy` marker
+  would be dropped and a policy-derived mask would then be treated as an explicit one.
+
+  :param cache_config: Cache config to rebuild.
+  :param changes: Field overrides forwarded to `dataclasses.replace`.
+  :returns: The rebuilt config with the derived-policy marker restored.
+  """
+
+  derived_policy = getattr(cache_config, "_steps_mask_derived_policy", None)
+  replaced = dataclasses.replace(cache_config, **changes)
+  replaced._steps_mask_derived_policy = derived_policy
+  return replaced
+
+
 def _resolve_cache_type(value: Union[CacheType, str]) -> CacheType:
   """Resolve an explicit `cache_type` value strictly, never defaulting typos to `NONE`.
 
@@ -283,7 +300,7 @@ def enable_cache(
   if cache_config is not None and (
     (isinstance(parallelism_config, ParallelismConfig) and parallelism_config.cfg_enabled()) or
       getattr(resolve_pipe(pipe_or_adapter), "_cache_dit_cfg_parallel_handle", None) is not None):
-    cache_config = dataclasses.replace(cache_config)
+    cache_config = _replace_preserving_mask_provenance(cache_config)
   cache_config = _apply_cache_mode(cache_config, cache_mode)
   # Stack selection for the probe, forwarded through the Ray ctx as well.
   auto_probe_kwargs = {
@@ -726,7 +743,7 @@ def _enable_cache_impl(
       validate_cfg_cache_config(cache_config)
       # A CFG rank executes only one branch per denoising step. Keep the
       # caller's config unchanged, including deprecated override handling.
-      cache_config = dataclasses.replace(cache_config, enable_separate_cfg=False)
+      cache_config = _replace_preserving_mask_provenance(cache_config, enable_separate_cfg=False)
     context_kwargs["cache_config"] = cache_config
 
   # `auto` only means something together with a cache config: the probe discovers the block stacks

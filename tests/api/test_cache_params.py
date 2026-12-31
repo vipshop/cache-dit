@@ -778,3 +778,96 @@ def test_db_cache_config_policy_merge_drops_fragment_derived_mask():
   # The fragment object itself is left untouched.
   assert fragment.steps_computation_mask == steps_mask(total_steps=50, mask_policy="slow")
   assert getattr(fragment, "_steps_mask_derived_policy", None) == "slow"
+
+
+def test_replace_preserving_mask_provenance_keeps_policy_lifecycle():
+  import dataclasses
+  from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
+  from cache_dit.caching.cache_interface import _replace_preserving_mask_provenance
+
+  cfg = DBCacheConfig(num_inference_steps=12, steps_computation_mask_policy="fast")
+  # The enable path uses this helper around its own `dataclasses.replace()` calls (copy for CFG
+  # parallelism and `enable_separate_cfg=False` for a CFG rank).
+  for replaced in (
+      _replace_preserving_mask_provenance(cfg),
+      _replace_preserving_mask_provenance(cfg, enable_separate_cfg=False),
+  ):
+    assert replaced is not cfg
+    assert replaced.steps_computation_mask == steps_mask(total_steps=12, mask_policy="fast")
+    assert getattr(replaced, "_steps_mask_derived_policy", None) == "fast"
+    replaced.update(num_inference_steps=50)
+    assert replaced.steps_computation_mask == steps_mask(total_steps=50, mask_policy="fast")
+    merged = CachedAdapter._modify_context_params(
+      {"cache_config": DBCacheConfig().reset(steps_computation_mask_policy="slow")},
+      {"cache_config": replaced})["cache_config"]
+    assert merged.steps_computation_mask == steps_mask(total_steps=50, mask_policy="slow")
+  # A bare `dataclasses.replace()` outside the framework drops the non-field marker; that config
+  # conservatively treats its mask as explicit and never recomputes it.
+  bare = dataclasses.replace(cfg, enable_separate_cfg=False)
+  assert getattr(bare, "_steps_mask_derived_policy", None) is None
+  bare.update(num_inference_steps=50)
+  assert bare.steps_computation_mask == steps_mask(total_steps=12, mask_policy="fast")
+  # Explicit-mask configs carry no provenance marker and keep it that way through the helper.
+  explicit = DBCacheConfig(num_inference_steps=12, steps_computation_mask=[1] * 12)
+  assert getattr(_replace_preserving_mask_provenance(explicit), "_steps_mask_derived_policy",
+                 None) is None
+
+
+def test_db_cache_config_policy_merge_over_explicit_target_mask():
+  from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
+
+  base = DBCacheConfig(num_inference_steps=12, steps_computation_mask=[1, 0] * 6)
+  fragment = DBCacheConfig(num_inference_steps=28, steps_computation_mask_policy="fast")
+  merged = CachedAdapter._modify_context_params({"cache_config": fragment},
+                                                {"cache_config": base})["cache_config"]
+  assert merged.num_inference_steps == 28
+  assert merged.steps_computation_mask_policy == "fast"
+  assert len(merged.steps_computation_mask) == 28
+  assert merged.steps_computation_mask == steps_mask(total_steps=28, mask_policy="fast")
+  assert getattr(merged, "_steps_mask_derived_policy", None) == "fast"
+  merged.update(steps_computation_mask_policy="slow")
+  assert merged.steps_computation_mask == steps_mask(total_steps=28, mask_policy="slow")
+
+
+def test_check_context_kwargs_rejects_policy_without_num_inference_steps():
+  from types import SimpleNamespace
+  from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
+
+  cfg = DBCacheConfig(steps_computation_mask_policy="fast")
+  assert cfg.steps_computation_mask is None
+  with pytest.raises(ValueError, match="num_inference_steps"):
+    CachedAdapter.check_context_kwargs(SimpleNamespace(), cache_config=cfg)
+
+
+def test_enable_cache_rejects_policy_without_num_inference_steps():
+  import torch
+  import cache_dit
+  from cache_dit import BlockAdapter, ForwardPattern
+
+  class _Block(torch.nn.Module):
+
+    def forward(self, hidden_states):
+      return hidden_states + 1
+
+  class _Transformer(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.transformer_blocks = torch.nn.ModuleList([_Block(), _Block()])
+
+    def forward(self, hidden_states):
+      for block in self.transformer_blocks:
+        hidden_states = block(hidden_states)
+      return hidden_states
+
+  transformer = _Transformer()
+  adapter = BlockAdapter(
+    transformer=transformer,
+    blocks=[transformer.transformer_blocks],
+    forward_pattern=[ForwardPattern.Pattern_1],
+    check_forward_pattern=False,
+  )
+  with pytest.raises(ValueError, match="num_inference_steps"):
+    cache_dit.enable_cache(adapter,
+                           cache_config=DBCacheConfig(steps_computation_mask_policy="fast"))
+  assert not getattr(transformer, "_is_cached", False)
