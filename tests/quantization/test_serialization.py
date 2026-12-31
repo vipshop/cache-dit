@@ -1397,6 +1397,66 @@ def test_auto_precision_component_and_standalone_plan_roundtrip(work_dir: Path) 
 
 
 @requires_native_fp4
+def test_auto_precision_gradient_component_manifest_roundtrip(work_dir: Path) -> None:
+  """A gradient-generated plan survives the component manifest and replays bit-exactly."""
+
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import load_auto_precision_plan
+
+  torch.manual_seed(31)
+  source = ToyTransformer().cuda()
+  source_state = {name: value.detach().clone() for name, value in source.state_dict().items()}
+  inputs = _probe_input(4, 256)
+  phases: list[str] = []
+
+  def calibration_fn(module=None, phase=None):
+    phases.append(phase)
+    module(inputs)
+
+  config = _native_config("nvfp4",
+                          auto_precision={
+                            "policy": "gradient",
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.5,
+                            "calibration_fn": calibration_fn,
+                          })
+  quantized = quantize(source, config)
+  assert phases == ["reference", "quantized", "reference_grad"]
+  generated_plan = quantized._auto_precision_plan
+  report = quantized._auto_precision_result
+  assert report["policy"] == "gradient"
+  assert report["gradient_steps"] == 1 and report["phase_forwards"] == 3
+  assert report["gradient"]["consistency"] > 0.0
+  assert generated_plan["report"] == report
+  assert generated_plan["high_layers"] and generated_plan["low_layers"]
+
+  component_dir = work_dir / "gradient_auto_precision"
+  manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
+  manifest = _read_json(manifest_path)
+  assert manifest["version"] == 1
+  assert manifest["auto_precision"] == generated_plan
+  assert manifest["quantize_config"]["precision_plan"] is None
+  restored = load_quantized_component(ToyTransformer().cuda(), component_dir)
+  assert restored._auto_precision_plan == generated_plan
+  assert restored._auto_precision_result["policy"] == "gradient"
+  assert restored._auto_precision_result["gradient"] == report["gradient"]
+  assert restored._auto_precision_result["high_layers"] == generated_plan["high_layers"]
+  _assert_same_outputs(quantized, restored, inputs)
+
+  plan_path = work_dir / "gradient_auto_precision.json"
+  dump_auto_precision_plan(plan_path, generated_plan)
+  assert load_auto_precision_plan(plan_path) == generated_plan
+  replay_shell = ToyTransformer().cuda()
+  replay_shell.load_state_dict(source_state)
+  replayed = quantize(replay_shell,
+                      _native_config("nvfp4", auto_precision={"plan_path": str(plan_path)}))
+  assert replayed._auto_precision_result["policy"] == "replay"
+  assert replayed._auto_precision_result["gradient"] == report["gradient"]
+  assert replayed._auto_precision_plan == generated_plan
+  _assert_same_outputs(quantized, replayed, inputs)
+
+
+@requires_native_fp4
 def test_auto_precision_fp8_base_nvfp4_high_recipe_roundtrip(work_dir: Path) -> None:
   from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
 

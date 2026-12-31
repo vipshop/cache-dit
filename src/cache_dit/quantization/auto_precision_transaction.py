@@ -203,6 +203,33 @@ def _restore_attr_values(module: nn.Module, values: dict[str, Any]) -> None:
       setattr(module, attr, value)
 
 
+def _copy_hook_mapping(value: Any) -> Any:
+  """Return an independent copy of one torch hook mapping, or ``value`` unchanged."""
+
+  if isinstance(value, dict):
+    return value.copy()
+  return value
+
+
+def _snapshot_hook_attrs(module: nn.Module) -> dict[str, Any]:
+  """Snapshot torch hook attributes without sharing any hook mapping with the live module."""
+
+  return {
+    attr: _copy_hook_mapping(module.__dict__.get(attr, _MISSING))
+    for attr in _TORCH_HOOK_ATTRS
+  }
+
+
+def _install_hook_attrs(module: nn.Module, values: dict[str, Any]) -> None:
+  """Install snapshotted hook attributes on a fresh shell with fresh mapping copies."""
+
+  for attr, value in values.items():
+    if value is _MISSING:
+      module.__dict__.pop(attr, None)
+      continue
+    setattr(module, attr, _copy_hook_mapping(value))
+
+
 def _snapshot_registry(module: nn.Module) -> tuple[bool, tuple[str, ...]]:
   registry = module.__dict__.get(HookRegistry._registry_attr)
   if registry is None:
@@ -289,6 +316,7 @@ def _rebuild_parameter_value(ref: torch.Tensor, layout: _DtensorLayout | None, d
 class _LayerSnapshot:
   name: str
   parent_path: str
+  parent_id: int
   leaf_name: str
   is_tp: bool
   wrapper_type: type | None
@@ -392,6 +420,7 @@ class AutoPrecisionTransaction:
     for name in self.layer_names:
       target, inner, is_tp = self._target(name)
       parent_path, _, leaf_name = name.rpartition(".")
+      parent = self.module.get_submodule(parent_path) if parent_path else self.module
       wrapper_type = type(target) if is_tp else None
       wrapper_training = bool(target.training) if is_tp else bool(inner.training)
       weight = inner.weight
@@ -415,6 +444,7 @@ class AutoPrecisionTransaction:
       self._layers[name] = _LayerSnapshot(
         name=name,
         parent_path=parent_path,
+        parent_id=id(parent),
         leaf_name=leaf_name,
         is_tp=is_tp,
         wrapper_type=wrapper_type,
@@ -433,7 +463,7 @@ class AutoPrecisionTransaction:
         bias_requires_grad=None if bias is None else bool(bias.requires_grad),
         bias_layout=bias_layout,
         training=bool(inner.training),
-        hook_attrs=_snapshot_attr_values(inner, _TORCH_HOOK_ATTRS),
+        hook_attrs=_snapshot_hook_attrs(inner),
         registry_present=registry_present,
         registry_names=registry_names,
         instance_forward=instance_forward,
@@ -478,7 +508,7 @@ class AutoPrecisionTransaction:
     else:
       linear.register_parameter("bias", None)
     linear.training = snapshot.training
-    _restore_attr_values(linear, snapshot.hook_attrs)
+    _install_hook_attrs(linear, snapshot.hook_attrs)
     _restore_attr_values(linear, snapshot.fused_markers)
     return linear
 
@@ -618,6 +648,72 @@ class AutoPrecisionTransaction:
               and layout.placements == snapshot.weight_layout.placements
               and layout.global_stride == snapshot.weight_layout.global_stride)
     return tuple(weight.shape) == snapshot.weight_shape
+
+  def _assert_same_root(self, stage: str) -> None:
+    for snapshot in self._layers.values():
+      parent = (self.module.get_submodule(snapshot.parent_path)
+                if snapshot.parent_path else self.module)
+      if id(parent) != snapshot.parent_id:
+        raise RuntimeError(
+          f"auto_precision {stage} expected layer {snapshot.name!r} to still live under the "
+          "captured module root; the module tree was replaced.")
+
+  def _assert_shell_geometry(self, snapshot: _LayerSnapshot) -> None:
+    if not self.is_bf16_shell(snapshot.name):
+      raise RuntimeError(
+        f"auto_precision restore_bf16_surface() did not restore {snapshot.name!r} to its captured "
+        "BF16 shell geometry.")
+    target = self.module.get_submodule(snapshot.name)
+    inner = getattr(target, "linear", None) if snapshot.is_tp else target
+    bias = getattr(inner, "bias", None)
+    if snapshot.bias_ref is None:
+      if bias is not None:
+        raise RuntimeError(f"auto_precision restore_bf16_surface() installed an unexpected bias on "
+                           f"{snapshot.name!r}.")
+      return
+    if not isinstance(bias, torch.Tensor):
+      raise RuntimeError(
+        f"auto_precision restore_bf16_surface() lost the captured bias of {snapshot.name!r}.")
+    if tuple(bias.shape) != tuple(snapshot.bias_ref.shape) or bias.dtype != snapshot.bias_dtype:
+      raise RuntimeError(f"auto_precision restore_bf16_surface() restored bias geometry "
+                         f"{tuple(bias.shape)}/{bias.dtype} for {snapshot.name!r}, expected "
+                         f"{tuple(snapshot.bias_ref.shape)}/{snapshot.bias_dtype}.")
+
+  def restore_bf16_surface(self) -> None:
+    """Restore all captured layers and root metadata without consuming snapshots.
+
+    The method is repeatable: every call rebuilds fresh BF16 shells with the captured weight and
+    bias geometry, restores the root-managed attributes and verifies the restored surface. It
+    keeps ``refs``, ``_layers``, ``_module_states`` and ``_root_attrs`` intact, never rewrites
+    unrelated module-tree forwards and never takes the one-shot :meth:`rollback` failure path.
+
+    :raises RuntimeError: When the transaction is committed or rolled back, when the captured
+      module root changed, or when a restored target is not the captured BF16 shell.
+    """
+
+    if self._rolled_back or self._committed:
+      raise RuntimeError(
+        "auto_precision restore_bf16_surface() requires an open transaction; this transaction is "
+        f"{'committed' if self._committed else 'already rolled back'}.")
+    if not self._layers:
+      raise RuntimeError("auto_precision restore_bf16_surface() has no layer snapshots left.")
+    self._assert_same_root("restore_bf16_surface()")
+    errors: list[tuple[str, BaseException]] = []
+    for snapshot in list(self._layers.values()):
+      try:
+        self._restore_layer(snapshot)
+        self._assert_shell_geometry(snapshot)
+      except BaseException as exc:
+        errors.append((f"layer {snapshot.name!r}", exc))
+    try:
+      self._restore_root_attrs()
+    except BaseException as exc:
+      errors.append(("root metadata", exc))
+    if errors:
+      details = "; ".join(f"{label}: {type(exc).__name__}: {exc}" for label, exc in errors)
+      raise RuntimeError(
+        f"auto_precision restore_bf16_surface() failed while restoring {len(errors)} item(s): "
+        f"{details}") from errors[0][1]
 
   def rollback(self) -> None:
     """Restore layers, forward wrappers, hooks, HookRegistry and root metadata.

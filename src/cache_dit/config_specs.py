@@ -10,6 +10,7 @@ from .caching.cache_contexts.cache_config import normalize_mask_policy
 from .caching.cache_contexts.calibrators import normalize_calibrator_type
 from .offload import _parse_byte_size_arg
 from .quantization.config import _AUTO_PRECISION_KEYS
+from .quantization.config import _GRADIENT_ONLY_KEYS
 from .quantization.config import TEXT_ENCODER_QUANT_TYPES, TRANSFORMER_QUANT_TYPES
 
 Caster = Callable[[str], Any]
@@ -381,10 +382,14 @@ def _auto_precision(value: Any) -> Dict[str, Any]:
   else:
     raise ValueError(f"expects key=value options separated by '+' or a mapping, got {value!r}.")
 
-  allowed = _AUTO_PRECISION_KEYS
+  allowed = tuple(key for key in _AUTO_PRECISION_KEYS if key not in _GRADIENT_ONLY_KEYS)
   result: Dict[str, Any] = {}
   for key, raw in pairs:
     k = str(key).strip().lower()
+    if k in _GRADIENT_ONLY_KEYS:
+      raise ValueError(
+        f"auto_precision option '{k}' is Python-only and requires policy='gradient' with a "
+        "calibration_fn; CLI/YAML supports fixed_role and replay only.")
     if k not in allowed:
       raise ValueError(f"unknown auto_precision option '{k}'; valid options: {list(allowed)}.")
     if k in result:
@@ -413,6 +418,9 @@ def _auto_precision(value: Any) -> Dict[str, Any]:
 
   if result.get("enabled", True):
     policy = result.get("policy")
+    if policy == "gradient":
+      raise ValueError("auto_precision policy='gradient' requires a Python calibration_fn; "
+                       "CLI/YAML supports fixed_role and replay only.")
     if policy == "observer" or (policy is None and "plan_path" not in result):
       raise ValueError("live observer auto_precision requires a Python calibration_fn; "
                        "CLI/YAML supports fixed_role and replay only.")

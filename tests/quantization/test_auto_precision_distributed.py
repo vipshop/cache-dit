@@ -1762,8 +1762,205 @@ def _worker_world_spanning_tp_mixture(rank: int, out_dir: Path) -> dict:
   return result
 
 
+class _GradientFakeLinear(nn.Module):
+  """CPU low-precision stand-in that keeps the packed fields gradient fingerprinting needs."""
+
+  def __init__(self, linear: nn.Linear, tag: str) -> None:
+    super().__init__()
+    self.in_features = linear.in_features
+    self.out_features = linear.out_features
+    self.tag = tag
+    self.weight = nn.Parameter((linear.weight.detach().float() * 0.97).to(linear.weight.dtype),
+                               requires_grad=False)
+    self.bias = (None if linear.bias is None else nn.Parameter(
+      (linear.bias.detach().float() * 0.97).to(linear.bias.dtype), requires_grad=False))
+    raw = linear.weight.detach().to("cpu").contiguous().reshape(-1)
+    raw = raw.view(torch.uint8).clone()
+    self.register_buffer("qweight", raw, persistent=False)
+    self.register_buffer("wscales",
+                         torch.tensor([raw.numel() % 251, 11], dtype=torch.uint8),
+                         persistent=False)
+    self.register_buffer("wglobal_scales",
+                         torch.tensor([0.97], dtype=torch.float32),
+                         persistent=False)
+
+  def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+    return torch.nn.functional.linear(hidden, self.weight, self.bias)
+
+
+def _install_gradient_cpu_native(*, patch=None) -> dict[str, int]:
+  """Replace the native low/high builds with gradient-capable CPU stand-ins."""
+
+  from cache_dit.quantization import precision_plan
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp8 import linear as fp8_linear_mod
+
+  def _set(target, name: str, value) -> None:
+    if patch is not None:
+      patch(target, name, value)
+    else:
+      setattr(target, name, value)
+
+  calls = {"fp4": 0, "fp8": 0}
+  _set(precision_plan, "_check_cuda_gate", lambda _types: None)
+  _set(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  _set(torch.cuda, "is_available", lambda: True)
+  _set(torch.cuda, "get_device_capability", lambda *_a: (12, 0))
+  _set(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+  def _fp4(cls, linear, *, quantize_device=None, weight_scale_search="rtn"):
+    del cls, quantize_device, weight_scale_search
+    calls["fp4"] += 1
+    return _GradientFakeLinear(linear, "fp4")
+
+  def _fp8(cls, linear, mode, *, quantize_device=None):
+    del cls, quantize_device
+    calls["fp8"] += 1
+    return _GradientFakeLinear(linear, "fp8:" + mode)
+
+  _set(NVFP4Linear, "from_linear", classmethod(_fp4))
+  _set(fp8_linear_mod.QW8A8Linear, "from_linear", classmethod(_fp8))
+  return calls
+
+
+def _gradient_config(calibration_fn, *, budget: float = 0.4):
+  from cache_dit.quantization import QuantizeConfig
+
+  return QuantizeConfig(backend="cache_dit",
+                        quant_type="nvfp4",
+                        regional_quantize=False,
+                        auto_precision={
+                          "policy": "gradient",
+                          "high_quant_type": "float8_per_row",
+                          "budget_ratio": budget,
+                          "calibration_fn": calibration_fn,
+                        })
+
+
+def _worker_gradient(rank: int, out_dir: Path) -> dict:
+  """Two-rank gradient rejection, topology-checked replay and identical broadcast plans.
+
+  Gradient generation measures one plain root forward, so it is single-rank only: at world size two
+  it must fail symmetrically in S0 before any mutation and without calling the calibration callback.
+  A plan generated at world size one (here, before the process group exists) records that topology,
+  so replaying it over two ranks is a topology mismatch that fails on every rank; a plan generated
+  for the active topology replays on every rank with one byte-identical plan and no calibration
+  callback.
+  """
+
+  import torch.distributed as dist
+
+  from cache_dit.quantization import QuantizeConfig, quantize
+  from cache_dit.quantization import auto_precision as auto_precision_mod
+  from cache_dit.quantization import auto_precision_gradient
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+
+  result: dict = {}
+  _install_gradient_cpu_native()
+  inputs = torch.randn(4, 8, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(31))
+
+  def calibration_fn(module=None, phase=None):
+    phases.append(phase)
+    module(inputs)
+
+  phases: list[str] = []
+  single_rank = _oracle_model(seed=8080)
+  quantize(single_rank, _gradient_config(calibration_fn, budget=0.4))
+  single_plan = single_rank._auto_precision_plan
+  assert single_plan["topology"] == {"world_size": 1}
+  assert phases == ["reference", "quantized", "reference_grad"]
+  single_path = out_dir / f"gradient_plan_world_size_1_rank{rank}.json"
+  dump_auto_precision_plan(single_path, single_plan)
+  result["single_rank_plan_topology"] = single_plan["topology"]
+
+  with _GlooGroup() as group:
+    assert group.world_size == 2
+    dist.barrier()
+    shared_single_rank_plan = out_dir / "gradient_plan_world_size_1_rank0.json"
+    assert shared_single_rank_plan.exists()
+
+    model = _oracle_model(seed=8080)
+    before = _model_state(model)
+    phases.clear()
+    error = None
+    try:
+      quantize(model, _gradient_config(calibration_fn, budget=0.4))
+    except BaseException as exc:
+      error = {"type": type(exc).__name__, "message": str(exc)}
+    result["gradient_error"] = error
+    result["gradient_phases"] = list(phases)
+    result["gradient_unchanged"] = _model_state(model) == before
+    result["gradient_plan_attached"] = hasattr(model, "_auto_precision_plan")
+    assert error is not None and not phases, "gradient generation must fail before calibration"
+
+    def _forbid(*_args, **_kwargs):
+      raise AssertionError("replay must not run any calibration callback")
+
+    saved = (auto_precision_gradient.run_gradient_calibration, auto_precision_mod._stage_calibrate)
+    auto_precision_gradient.run_gradient_calibration = _forbid
+    auto_precision_mod._stage_calibrate = _forbid
+    try:
+      mismatch_model = _oracle_model(seed=8080)
+      mismatch_before = _model_state(mismatch_model)
+      mismatch_error = None
+      try:
+        quantize(
+          mismatch_model,
+          QuantizeConfig(backend="cache_dit",
+                         quant_type="nvfp4",
+                         regional_quantize=False,
+                         auto_precision={
+                           "policy": "replay",
+                           "plan_path": str(shared_single_rank_plan),
+                         }))
+      except BaseException as exc:
+        mismatch_error = {"type": type(exc).__name__, "message": str(exc)}
+      result["mismatch_error"] = mismatch_error
+      result["mismatch_unchanged"] = _model_state(mismatch_model) == mismatch_before
+
+      compatible = _oracle_model(seed=8080)
+      quantize(compatible, _fixed_config(high="float8_per_row", budget=0.4))
+      plan = compatible._auto_precision_plan
+      assert plan["topology"] == {"world_size": 2}
+      plan_path = out_dir / f"plan_rank{rank}.json"
+      dump_auto_precision_plan(plan_path, plan)
+      assert _plan_bytes(plan) == _plan_bytes(json.loads(plan_path.read_text(encoding="utf-8")))
+
+      reads: list[int] = []
+      original_load = auto_precision_mod.load_auto_precision_plan
+
+      def _spy(path):
+        reads.append(int(rank))
+        return original_load(path)
+
+      auto_precision_mod.load_auto_precision_plan = _spy
+      try:
+        replay_model = _oracle_model(seed=8080)
+        quantize(
+          replay_model,
+          QuantizeConfig(backend="cache_dit",
+                         quant_type="nvfp4",
+                         regional_quantize=False,
+                         auto_precision={
+                           "policy": "replay",
+                           "plan_path": str(plan_path),
+                         }))
+      finally:
+        auto_precision_mod.load_auto_precision_plan = original_load
+      result["compatible_plan_bytes"] = _plan_bytes(plan)
+      result["replay_plan_bytes"] = _plan_bytes(replay_model._auto_precision_plan)
+      result["replay_plan_matches"] = replay_model._auto_precision_plan == plan
+      result["plan_reads"] = reads
+    finally:
+      auto_precision_gradient.run_gradient_calibration, auto_precision_mod._stage_calibrate = saved
+    dist.barrier()
+  return result
+
+
 _CASES = {
   "statistics_oracle": _worker_statistics_oracle,
+  "gradient": _worker_gradient,
   "stage_failures": _worker_stage_failures,
   "native_tp": _worker_native_tp,
   "native_tp_rejections": _worker_native_tp_rejections,
@@ -1791,6 +1988,37 @@ def _worker_main(argv: list[str]) -> int:
                                             encoding="utf-8")
   print(f"[rank{rank}] case {args.case} ok", flush=True)
   return 0
+
+
+def test_auto_precision_gradient_two_rank_rejection_and_topology_checked_replay(
+    tmp_path: Path) -> None:
+  """Gradient generation fails symmetrically at world size two and replays only on its topology."""
+
+  results = _run_case(tmp_path, "gradient")
+  assert results[0]["single_rank_plan_topology"] == {"world_size": 1}
+  assert results[1]["single_rank_plan_topology"] == {"world_size": 1}
+  for rank in (0, 1):
+    assert results[rank]["gradient_phases"] == [], results[rank]["gradient_phases"]
+    assert results[rank]["gradient_unchanged"] is True
+    assert results[rank]["gradient_plan_attached"] is False
+  assert results[0]["gradient_error"]["type"] == results[1]["gradient_error"]["type"]
+  assert results[0]["gradient_error"]["message"] == results[1]["gradient_error"]["message"]
+  message = results[0]["gradient_error"]["message"]
+  assert "stage S0" in message, message
+  assert "single-rank" in message and "world_size=2" in message, message
+
+  for rank in (0, 1):
+    assert results[rank]["mismatch_unchanged"] is True
+  assert results[0]["mismatch_error"]["type"] == results[1]["mismatch_error"]["type"]
+  assert results[0]["mismatch_error"]["message"] == results[1]["mismatch_error"]["message"]
+  assert results[0]["mismatch_error"]["type"] == "SymmetricStageError"
+  assert "topology" in results[0]["mismatch_error"]["message"]
+
+  assert results[0]["compatible_plan_bytes"] == results[1]["compatible_plan_bytes"]
+  assert results[0]["replay_plan_bytes"] == results[0]["compatible_plan_bytes"]
+  assert results[1]["replay_plan_bytes"] == results[0]["compatible_plan_bytes"]
+  assert results[0]["replay_plan_matches"] and results[1]["replay_plan_matches"]
+  assert results[0]["plan_reads"] == [0] and results[1]["plan_reads"] == []
 
 
 def test_auto_precision_world_size_one_initialized_group_skips_collectives(

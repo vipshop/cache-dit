@@ -335,6 +335,9 @@ def _validate_plan_binding(module: nn.Module, config: Any, plan: Mapping[str, An
     raise ValueError(f"Auto-precision FP4 recipe mismatch: plan={resolved['fp4_kwargs']}, "
                      f"config={recipe}.")
   _validate_plan_exclusions(resolved, config)
+  from .auto_precision import _validate_plan_report_for_replay
+
+  _validate_plan_report_for_replay(resolved)
   return resolved
 
 

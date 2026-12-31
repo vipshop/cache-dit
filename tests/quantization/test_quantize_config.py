@@ -1232,3 +1232,155 @@ def test_auto_precision_aggregation_and_allocator_config_validation() -> None:
   assert parsed["allocator"] == "density"
   with pytest.raises(ValueError, match="requires policy='observer'"):
     QuantizeConfig(backend="cache_dit", quant_type="nvfp4", auto_precision=parsed)
+
+
+def test_auto_precision_gradient_config_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  calibration = lambda module=None, phase=None: None
+  resolved = QuantizeConfig(backend="cache_dit",
+                            quant_type="nvfp4",
+                            auto_precision={
+                              "policy": "gradient",
+                              "calibration_fn": calibration,
+                            }).get_auto_precision()
+  assert resolved == {
+    "enabled": True,
+    "high_quant_type": "float8_per_row",
+    "budget_ratio": 0.2,
+    "policy": "gradient",
+    "calibration_fn": calibration,
+    "gradient_steps": 1,
+    "gradient_consistency": "warn",
+    "gradient_max_host_bytes": None,
+    "gradient_max_device_bytes": None,
+  }
+  tuned = QuantizeConfig(backend="cache_dit",
+                         quant_type="nvfp4",
+                         auto_precision={
+                           "policy": "gradient",
+                           "calibration_fn": calibration,
+                           "gradient_steps": 3,
+                           "gradient_consistency": "ERROR",
+                           "gradient_max_host_bytes": 4096,
+                           "gradient_max_device_bytes": 8192,
+                           "allocator": "density",
+                         }).get_auto_precision()
+  assert tuned["gradient_steps"] == 3
+  assert tuned["gradient_consistency"] == "error"
+  assert tuned["gradient_max_host_bytes"] == 4096
+  assert tuned["gradient_max_device_bytes"] == 8192
+  assert tuned["allocator"] == "density"
+
+  with pytest.raises(ValueError, match="requires a callable calibration_fn"):
+    QuantizeConfig(backend="cache_dit", quant_type="nvfp4", auto_precision={"policy": "gradient"})
+  with pytest.raises(ValueError, match="score_aggregation"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   auto_precision={
+                     "policy": "gradient",
+                     "calibration_fn": calibration,
+                     "score_aggregation": "mean",
+                   })
+  for bad_key, value, exc_type, match in (
+    ("gradient_steps", 0, ValueError, "gradient_steps"),
+    ("gradient_steps", -2, ValueError, "gradient_steps"),
+    ("gradient_steps", True, ValueError, "gradient_steps"),
+    ("gradient_steps", 1.5, ValueError, "gradient_steps"),
+    ("gradient_consistency", "ignore", ValueError, "gradient_consistency"),
+    ("gradient_consistency", 1, TypeError, "gradient_consistency"),
+    ("gradient_max_host_bytes", 0, ValueError, "gradient_max_host_bytes"),
+    ("gradient_max_host_bytes", -1, ValueError, "gradient_max_host_bytes"),
+    ("gradient_max_host_bytes", True, TypeError, "gradient_max_host_bytes"),
+    ("gradient_max_device_bytes", 0, ValueError, "gradient_max_device_bytes"),
+    ("gradient_max_device_bytes", 1.5, TypeError, "gradient_max_device_bytes"),
+  ):
+    with pytest.raises(exc_type, match=match):
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="nvfp4",
+                     auto_precision={
+                       "policy": "gradient",
+                       "calibration_fn": calibration,
+                       bad_key: value,
+                     })
+  for policy in ("observer", "fixed_role"):
+    with pytest.raises(ValueError, match="require policy='gradient'"):
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="nvfp4",
+                     auto_precision={
+                       "policy": policy,
+                       "calibration_fn": calibration,
+                       "gradient_steps": 2,
+                     })
+  with pytest.raises(ValueError, match="plan-generation"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   auto_precision={
+                     "plan_path": "plan.json",
+                     "gradient_steps": 2,
+                   })
+  for conflict in ({
+      "gradient_consistency": "error"
+  }, {
+      "gradient_max_host_bytes": 1024
+  }, {
+      "gradient_max_device_bytes": 1024
+  }, {
+      "gradient_steps": 2
+  }):
+    with pytest.raises(ValueError, match="plan-generation"):
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="nvfp4",
+                     auto_precision={
+                       "plan_path": "plan.json",
+                       **conflict
+                     })
+  observer = QuantizeConfig(backend="cache_dit",
+                            quant_type="nvfp4",
+                            auto_precision={
+                              "calibration_fn": calibration
+                            }).get_auto_precision()
+  assert observer == {
+    "enabled": True,
+    "high_quant_type": "float8_per_row",
+    "budget_ratio": 0.2,
+    "policy": "observer",
+    "calibration_fn": calibration,
+  }
+  fixed = QuantizeConfig(backend="cache_dit",
+                         quant_type="nvfp4",
+                         auto_precision={
+                           "policy": "fixed_role",
+                           "high_quant_type": "bf16",
+                         }).get_auto_precision()
+  assert fixed == {
+    "enabled": True,
+    "high_quant_type": "bf16",
+    "budget_ratio": 0.2,
+    "policy": "fixed_role",
+    "calibration_fn": None,
+  }
+  replay = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          auto_precision={
+                            "plan_path": "plan.json"
+                          }).get_auto_precision()
+  assert replay == {"enabled": True, "policy": "replay", "plan_path": "plan.json"}
+  from cache_dit.config_specs import _auto_precision
+
+  for value, match in (
+    ("policy=gradient", "policy='gradient'"),
+    ("gradient_steps=2", "Python-only"),
+    ("gradient_consistency=error", "Python-only"),
+    ("gradient_max_host_bytes=1024", "Python-only"),
+    ("gradient_max_device_bytes=1024", "Python-only"),
+    ({
+      "policy": "gradient"
+    }, "policy='gradient'"),
+    ({
+      "gradient_steps": 2
+    }, "Python-only"),
+  ):
+    with pytest.raises(ValueError, match=match):
+      _auto_precision(value)
