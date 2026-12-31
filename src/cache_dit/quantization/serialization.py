@@ -1321,10 +1321,19 @@ def load_quantized_component(
                      f"{manifest.get('version')!r}.")
   kind = manifest.get("serialization")
   device = torch.device(device) if device is not None else _component_load_device(module)
-  if assign_local and kind not in ("torchao", "native_fp8", "native_fp4", "svdq"):
+  if assign_local and kind not in ("torchao", "native_fp8", "native_fp4", "svdq",
+                                   "magi2_flashinfer_nvfp4"):
     raise ValueError(f"Per-rank TP checkpoints currently support TorchAO, native FP8/NVFP4, "
-                     f"and SVDQ-FP8 serialization, but this component was saved as {kind!r}.")
-  if kind == "torchao":
+                     f"SVDQ-FP8 and packed MAGI-2 serialization, but this component was saved as "
+                     f"{kind!r}.")
+  if kind == "magi2_flashinfer_nvfp4":
+    if not assign_local:
+      raise ValueError("Packed MAGI-2 components are per-rank TP8 checkpoints; pass "
+                       "assign_local=True and the current tp_rank.")
+    from .streaming.magi2 import load_magi2_packed_component
+
+    module = load_magi2_packed_component(module, component_dir, manifest, device, tp_rank)
+  elif kind == "torchao":
     module = _load_torchao_component(module,
                                      component_dir,
                                      manifest,
@@ -1693,6 +1702,19 @@ def _validate_pipeline_streaming_block(manifest: Mapping[str, Any], root: Path) 
     digest = entry.get("digest")
     if not isinstance(digest, str) or not digest:
       raise ValueError(f"Streaming entry for component {name!r} at {root} has no digest.")
+    rank_digests = entry.get("rank_digests")
+    if rank_digests is not None:
+      if not isinstance(rank_digests, Mapping) or set(rank_digests) != {
+          str(rank)
+          for rank in range(component_tp)
+      } or not all(isinstance(value, str) and value for value in rank_digests.values()):
+        raise ValueError(f"Streaming entry for component {name!r} at {root} must map every rank "
+                         "to a non-empty rank_digests value.")
+      from .streaming.journal import canonical_digest
+
+      if canonical_digest(rank_digests) != digest:
+        raise ValueError(f"Streaming entry for component {name!r} at {root} has a digest that "
+                         "does not match rank_digests.")
 
 
 def get_quantized_pipeline_source(model_path: str | os.PathLike[str]) -> str | None:
@@ -1706,12 +1728,56 @@ def get_quantized_pipeline_source(model_path: str | os.PathLike[str]) -> str | N
   return None if manifest is None else manifest["source_model"]
 
 
+def _magi2_streaming_rank_dir(
+  manifest: Mapping[str, Any],
+  model_path: Path,
+  name: str,
+  tp_rank: int,
+) -> Path:
+  """Validate all eight formal rank directories and return the requested rank."""
+
+  from .magi2_packed import MAGI2_PACKED_SERIALIZATION
+
+  streaming = manifest.get("streaming")
+  entry = (streaming.get("components", {}) or {}).get(name) if isinstance(streaming,
+                                                                          Mapping) else None
+  if not isinstance(entry, Mapping) or entry.get("tp_size") != 8:
+    raise ValueError(f"Packed MAGI-2 component {name!r} requires a TP8 streaming rank_dirs entry.")
+  rank_dirs = entry["rank_dirs"]
+  rank_digests = entry.get("rank_digests")
+  if not isinstance(rank_digests, Mapping) or set(rank_digests) != {str(rank) for rank in range(8)}:
+    raise ValueError(f"Packed MAGI-2 component {name!r} requires rank_digests for ranks 0..7.")
+  selected = None
+  for rank, raw_dir in enumerate(rank_dirs):
+    rank_dir = _quantized_artifact_path(model_path, raw_dir)
+    rank_manifest_path = rank_dir / _COMPONENT_MANIFEST
+    if not rank_manifest_path.is_file():
+      raise FileNotFoundError(f"Packed MAGI-2 rank{rank} component manifest is missing: "
+                              f"{rank_manifest_path}")
+    rank_manifest = _read_json(rank_manifest_path)
+    if rank_manifest.get("serialization") != MAGI2_PACKED_SERIALIZATION:
+      raise ValueError(f"Packed MAGI-2 rank{rank} has serialization "
+                       f"{rank_manifest.get('serialization')!r}.")
+    output_digest = ((rank_manifest.get("streaming") or {}).get("digests") or {}).get("output")
+    if output_digest != rank_digests[str(rank)]:
+      raise ValueError(f"Packed MAGI-2 rank{rank} output digest does not match the pipeline "
+                       "manifest rank_digests.")
+    if rank == tp_rank:
+      selected = rank_dir
+  expected = component_checkpoint_dir(model_path, name, 8, tp_rank).resolve()
+  if selected is None or selected.resolve() != expected:
+    raise ValueError(f"Packed MAGI-2 rank_dirs[{tp_rank}] does not resolve to the canonical "
+                     f"per-rank directory {expected}.")
+  return selected
+
+
 def load_quantized_pipeline_components(
   model_path: str | os.PathLike[str],
   *,
   svdq_overrides: Mapping[str, Any] | None = None,
   tp_size: int = 1,
   tp_rank: int = 0,
+  device: torch.device | str | None = None,
 ) -> dict[str, nn.Module]:
   """Build and load every quantized component recorded by a pipeline manifest.
 
@@ -1719,6 +1785,7 @@ def load_quantized_pipeline_components(
   :param svdq_overrides: Optional runtime-only SVDQ keyword overrides.
   :param tp_size: Runtime TP degree.
   :param tp_rank: Rank whose per-rank shards must be loaded.
+  :param device: Optional target device. Packed MAGI-2 defaults to the current CUDA device.
   :returns: Loaded components keyed by pipeline component name.
   """
 
@@ -1742,16 +1809,27 @@ def load_quantized_pipeline_components(
       if not 0 <= tp_rank < stored_tp:
         raise ValueError(f"tp_rank {tp_rank} is outside [0, {stored_tp}).")
       component_dir = component_checkpoint_dir(model_path, name, stored_tp, tp_rank)
+    if entry.get("serialization") == "magi2_flashinfer_nvfp4":
+      if not sharded or stored_tp != 8:
+        raise ValueError(f"Packed MAGI-2 component {name!r} requires a baked TP8 checkpoint.")
+      component_dir = _magi2_streaming_rank_dir(manifest, model_path, name, tp_rank)
     cls = _resolve_class(str(entry["class"]))
     config_path = _quantized_artifact_path(model_path, entry["config"])
     config = _load_component_config(cls, config_path)
     shell = _build_component_shell(cls, config)
+    component_device = device
+    if entry.get("serialization") == "magi2_flashinfer_nvfp4" and component_device is None:
+      if not torch.cuda.is_available():
+        raise ValueError("Packed MAGI-2 direct loading requires an SM120 CUDA device; pass "
+                         "device explicitly to load_quantized_pipeline_components.")
+      component_device = torch.device("cuda", torch.cuda.current_device())
     components[name] = load_quantized_component(
       shell,
       component_dir,
       svdq_overrides=svdq_overrides if entry.get("serialization") == "svdq" else None,
       assign_local=sharded,
       tp_rank=tp_rank if sharded else 0,
+      device=component_device,
     )
   return components
 

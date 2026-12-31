@@ -44,6 +44,13 @@ from .journal import (
   write_index,
   write_json_atomic,
 )
+from .magi2 import (
+  Magi2ComponentBinding,
+  Magi2PackedJob,
+  build_magi2_binding,
+  is_magi2_formal_class,
+  is_magi2_formal_shell,
+)
 
 logger = init_logger(__name__)
 
@@ -54,6 +61,7 @@ _PIPELINE_MANIFEST = "quant_manifest.json"
 _REPORT_PREFIX = "streaming_report"
 DEFAULT_STREAMING_SHARD_SIZE = 4 * 1024 ** 3
 STREAMING_MAX_SOURCE_READ_BYTES = 2 * 1024 ** 3
+MAGI2_STREAMING_MAX_SOURCE_READ_BYTES = 4 * 1024 ** 3
 _FP4_DTYPE_NAME = "torch.float4_e2m1fn_x2"
 
 
@@ -458,9 +466,11 @@ def _sync_phase(
   return value, gathered
 
 
-def _job_output_keys(job: LinearJob | CopyJob) -> list[str]:
+def _job_output_keys(job: LinearJob | CopyJob | Magi2PackedJob) -> list[str]:
   if isinstance(job, LinearJob):
     return [record.target_key for record in job.records]
+  if isinstance(job, Magi2PackedJob):
+    return list(job.target_keys)
   return [job.record.target_key]
 
 
@@ -557,6 +567,50 @@ def _quantized_job(
     torch.cuda.empty_cache()
 
 
+def _magi2_packed_job(
+  job: Magi2PackedJob,
+  reader: SourceReader,
+  writer: Any,
+  device: torch.device,
+  existing_keys: set[str],
+  existing_reader: ExistingOutputReader | None,
+  shard_size_bytes: int,
+) -> None:
+  """Pack one rank-local formal MoE layer and emit its seven canonical tensors."""
+
+  from .. import magi2_packed as packed_module
+
+  local = {}
+  for record in job.sources:
+    read_bytes = reader.read_bytes(record.source_key, record.slices)
+    _flush_before_read(writer, read_bytes, shard_size_bytes)
+    source = reader.read(record.source_key, record.slices)
+    if tuple(source.shape) != tuple(record.target_shape) or str(
+        source.dtype) != record.target_dtype:
+      raise ValueError(f"Formal packed source {record.source_key!r} produced "
+                       f"{tuple(source.shape)}/{source.dtype}, expected "
+                       f"{record.target_shape}/{record.target_dtype}.")
+    local[record.target_key] = source.to(device=device).contiguous()
+    del source
+  payload = packed_module.pack_sm120_nvfp4_experts(
+    local[f"{job.path}.W_gate_up"],
+    local[f"{job.path}.W_down"],
+    local[f"{job.path}.router.weight"],
+    local[f"{job.path}.router.expert_bias"],
+  )
+  del local
+  packed_module.validate_magi2_packed_tensors(job.entry, payload)
+  for target in job.targets:
+    tensor = payload[target.payload_key]
+    if tuple(tensor.shape) != target.shape or str(tensor.dtype) != target.dtype:
+      raise ValueError(f"Formal packed output {target.key!r} has {tuple(tensor.shape)}/"
+                       f"{tensor.dtype}, expected {target.shape}/{target.dtype}.")
+    _emit_tensor(writer, existing_reader, existing_keys, target.key, tensor)
+  del tensor, payload
+  if device.type == "cuda":
+    torch.cuda.empty_cache()
+
+
 def _bf16_job(
   job: LinearJob,
   reader: SourceReader,
@@ -642,6 +696,13 @@ def _component_manifest(
       "digests": journal.digests,
     },
   }
+  if isinstance(binding, Magi2ComponentBinding):
+    from ..magi2_packed import build_magi2_packed_component_block
+
+    manifest["serialization"] = binding.serialization
+    manifest["magi2_packed"] = build_magi2_packed_component_block(binding.packed_layers)
+    manifest.pop("native_layers")
+    manifest.pop("storage_dtypes")
   if binding.tp_plan is not None:
     manifest["tp_plan"] = dict(binding.tp_plan)
   return manifest
@@ -738,7 +799,12 @@ def _convert_one_component(
       "completed_by_resume":
       True,
       "quantized_layers":
-      len(binding.native_layers),
+      len(binding.native_layers) + len(getattr(binding, "packed_layers", {})),
+      "packed_layers":
+      len(getattr(binding, "packed_layers", {})),
+      "packed_bytes":
+      sum(target.geometry_entry()["bytes"] for job in binding.jobs
+          if isinstance(job, Magi2PackedJob) for target in job.targets),
       "bf16_layers":
       sum(1 for job in binding.jobs if isinstance(job, LinearJob) and job.quant_type is None),
       "copy_tensors":
@@ -777,7 +843,10 @@ def _convert_one_component(
         continue
       if len(missing) != len(keys):
         recomputed_partial_jobs += 1
-      if isinstance(job, LinearJob):
+      if isinstance(job, Magi2PackedJob):
+        _magi2_packed_job(job, reader, writer, device, existing_keys, existing_reader,
+                          shard_size_bytes)
+      elif isinstance(job, LinearJob):
         if job.quant_type is None:
           _bf16_job(job, reader, writer, existing_keys, existing_reader, shard_size_bytes)
         else:
@@ -834,7 +903,12 @@ def _convert_one_component(
     "completed_by_resume":
     False,
     "quantized_layers":
-    len(binding.native_layers),
+    len(binding.native_layers) + len(getattr(binding, "packed_layers", {})),
+    "packed_layers":
+    len(getattr(binding, "packed_layers", {})),
+    "packed_bytes":
+    sum(target.geometry_entry()["bytes"] for job in binding.jobs if isinstance(job, Magi2PackedJob)
+        for target in job.targets),
     "bf16_layers":
     sum(1 for job in binding.jobs if isinstance(job, LinearJob) and job.quant_type is None),
     "copy_tensors":
@@ -860,6 +934,10 @@ def _prepare_component(
     raise FileNotFoundError(f"Component config not found: {config_path}")
   component_config = _load_component_config(cls, config_path)
   config_snapshot = copy.deepcopy(component_config)
+  formal = is_magi2_formal_class(cls)
+  if formal:
+    config_snapshot = dict(config_snapshot)
+    config_snapshot["packed_experts"] = True
   component_config_digest = canonical_digest(json.loads(json.dumps(dict(config_snapshot))))
   shell = _build_component_shell(cls, config_snapshot)
   if not isinstance(shell, torch.nn.Module):
@@ -867,7 +945,8 @@ def _prepare_component(
   if not (hasattr(shell, "save_config")
           or hasattr(getattr(shell, "config", None), "save_pretrained")):
     raise TypeError(f"Component {name!r} ({cls.__name__}) does not expose a serializable config.")
-  shell = shell.to(dtype=torch.bfloat16)
+  if not formal:
+    shell = shell.to(dtype=torch.bfloat16)
   declare_repeated_blocks(shell)
   source_index = SourceWeightIndex.load(component_dir)
   return {
@@ -1067,7 +1146,13 @@ def run_streaming_conversion(
   def _phase_b() -> dict[str, Any]:
     plans = {}
     for name, info in phase_a_infos.items():
-      if tp_size > 1:
+      if is_magi2_formal_shell(info["shell"]):
+        from ...models.pipelines.magi2.parallel import Magi2ParallelGroup
+
+        shell = info["shell"]
+        shell.shard_for_tp(Magi2ParallelGroup(None, tp_size, rank, replicated_sequence=True))
+        plan = None
+      elif tp_size > 1:
         shell, plan = plan_tensor_parallel(info["shell"],
                                            tp_size,
                                            planner_allowlist=planner_allowlist)
@@ -1091,25 +1176,38 @@ def run_streaming_conversion(
     for name, info in phase_a_infos.items():
       shell, plan = planned_shells[name]
       component_targets = exact_targets[name] if exact_targets is not None else None
-      binding = build_binding(
-        component=name,
-        shell=shell,
-        config=config,
-        source_index=info["source_index"],
-        tp_plan=plan,
-        tp_size=tp_size,
-        tp_rank=rank if tp_size > 1 else 0,
-        exact_targets=component_targets,
-        torch_dtype=torch.bfloat16,
-        component_config_digest=info["component_config_digest"],
-      )
+      if is_magi2_formal_shell(shell):
+        binding = build_magi2_binding(
+          component=name,
+          shell=shell,
+          config=config,
+          source_index=info["source_index"],
+          tp_size=tp_size,
+          tp_rank=rank,
+          component_config_digest=info["component_config_digest"],
+          exact_targets=component_targets,
+        )
+      else:
+        binding = build_binding(
+          component=name,
+          shell=shell,
+          config=config,
+          source_index=info["source_index"],
+          tp_plan=plan,
+          tp_size=tp_size,
+          tp_rank=rank if tp_size > 1 else 0,
+          exact_targets=component_targets,
+          torch_dtype=torch.bfloat16,
+          component_config_digest=info["component_config_digest"],
+        )
       peak = binding.max_source_read_bytes()
-      if peak > STREAMING_MAX_SOURCE_READ_BYTES:
+      budget = (MAGI2_STREAMING_MAX_SOURCE_READ_BYTES
+                if isinstance(binding, Magi2ComponentBinding) else STREAMING_MAX_SOURCE_READ_BYTES)
+      if peak > budget:
         raise ValueError(f"Streaming conversion source read budget exceeded for component "
-                         f"{name!r}: one job reads {peak} bytes, budget is "
-                         f"{STREAMING_MAX_SOURCE_READ_BYTES} bytes "
-                         f"({STREAMING_MAX_SOURCE_READ_BYTES / 2 ** 30:.1f} GiB); non-Linear "
-                         "copy tensors are subject to the same budget.")
+                         f"{name!r}: one job reads {peak} bytes, budget is {budget} bytes "
+                         f"({budget / 2 ** 30:.1f} GiB); non-Linear copy tensors are subject to "
+                         "the same budget.")
       bindings[name] = binding
       summary[name] = {
         "digests": binding.structural_digests(),
@@ -1286,7 +1384,7 @@ def run_streaming_conversion(
         rank=rank,
       )
       stats["class"] = info["class_ref"]
-      stats["serialization"] = _serialization_kind(config)
+      stats["serialization"] = getattr(binding, "serialization", _serialization_kind(config))
       stats["component_dir_rel"] = _component_dir_rel(save_dir, component_dir)
       component_stats[name] = stats
     conversion_result["components"] = component_stats

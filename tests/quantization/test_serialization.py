@@ -1906,3 +1906,51 @@ def test_pipeline_manifest_streaming_block_validation(tmp_path: Path) -> None:
   )
   with pytest.raises(ValueError, match="duplicate rank_dirs"):
     detect_quantized_pipeline(_write("duplicate_ranks", duplicate_ranks))
+
+
+def test_magi2_pipeline_rank_dirs_are_complete_and_digest_bound(tmp_path: Path) -> None:
+  """Packed pipeline loading validates all rank directories, not just the current rank."""
+
+  from cache_dit.quantization.serialization import _magi2_streaming_rank_dir
+
+  rank_dirs = [f"cache_dit_quant/transformer/tp8/rank{rank}" for rank in range(8)]
+  rank_digests = {str(rank): f"output-{rank}" for rank in range(8)}
+  for rank, relative in enumerate(rank_dirs):
+    directory = tmp_path / relative
+    directory.mkdir(parents=True)
+    (directory / COMPONENT_MANIFEST).write_text(json.dumps({
+      "serialization": "magi2_flashinfer_nvfp4",
+      "streaming": {
+        "digests": {
+          "output": f"output-{rank}"
+        }
+      },
+    }),
+                                                encoding="utf-8")
+  manifest = {
+    "streaming": {
+      "components": {
+        "transformer": {
+          "tp_size": 8,
+          "rank_dirs": rank_dirs,
+          "rank_digests": rank_digests,
+        }
+      }
+    }
+  }
+  assert _magi2_streaming_rank_dir(manifest, tmp_path, "transformer",
+                                   3) == (tmp_path / rank_dirs[3])
+  (tmp_path / rank_dirs[6] / COMPONENT_MANIFEST).unlink()
+  with pytest.raises(FileNotFoundError, match="rank6"):
+    _magi2_streaming_rank_dir(manifest, tmp_path, "transformer", 0)
+  (tmp_path / rank_dirs[6] / COMPONENT_MANIFEST).write_text(json.dumps({
+    "serialization": "magi2_flashinfer_nvfp4",
+    "streaming": {
+      "digests": {
+        "output": "stale"
+      }
+    },
+  }),
+                                                            encoding="utf-8")
+  with pytest.raises(ValueError, match="rank6.*digest"):
+    _magi2_streaming_rank_dir(manifest, tmp_path, "transformer", 0)
