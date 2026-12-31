@@ -128,7 +128,7 @@ conda run -n <env> python -c "import sys, torch; print(sys.executable, torch.__v
 
 ### 2.3 只跑被测文件、不跑整个目录
 
-`tests/` 下 325 个 `test_*.py`（2026-12-31 实测 `find tests -name 'test_*.py' | wc -l`），大量需要真实权重或 GPU。CI 只挑文件跑，本地也一样按文件跑。
+`tests/` 下 326 个 `test_*.py`（2026-12-31 实测 `find tests -name 'test_*.py' | wc -l`；含本 PR 新增的 `tests/serve/test_ci_lane_contract.py`，加入前为 325），大量需要真实权重或 GPU。CI 只挑文件跑，本地也一样按文件跑。
 
 ## 3. 新增一条 CI
 

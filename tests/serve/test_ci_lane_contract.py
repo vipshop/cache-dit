@@ -2,9 +2,11 @@
 
 `serve-cpu-tests.yml` is the only lane that runs `tests/serve` and the CPU CLI suites the five
 shared CPU lanes do not collect. These checks keep the lane fail-closed (CPU-only torch, pytest >=
-9.1, install/verify outcome guards, offline env) and keep its extra files disjoint from the shared
-lanes. They deliberately pin structure only: no test counts and no per-branch features, so serve
-test additions can land without touching this contract.
+9.1, install/verify outcome guards, loop steps that propagate failures, offline env) and keep its
+extra files disjoint from the shared lanes. They deliberately pin structure only: no test counts
+and no per-branch features, so serve test additions can land without touching this contract. The
+eight extra file targets the lane collects are frozen below so the workflow cannot silently drop
+one while the derived set still matches itself.
 """
 
 from __future__ import annotations
@@ -39,8 +41,19 @@ PREEXISTING_WORKFLOWS = (
   "pr-review-bot.yml",
   "pre-commit.yml",
 )
+FROZEN_EXTRA_FILES = (
+  "api/test_adaln_plan.py",
+  "api/test_attn_params.py",
+  "api/test_cuda_alike.py",
+  "api/test_env.py",
+  "api/test_model_path_cli.py",
+  "api/test_package_metadata.py",
+  "api/test_parallel_launcher.py",
+  "api/test_set_attn_backend.py",
+)
 TEST_PATH_RE = re.compile(r"(?:api|metrics|parallelism|serve)/[A-Za-z0-9_./-]+\.py")
 PYTEST_INVOCATION_RE = re.compile(r"(?m)^\s*pytest(?:\s|$)")
+PYTEST_SERVE_DIR_RE = re.compile(r"(?m)^\s*pytest\s+serve\b")
 
 
 def _load_workflow(name: str) -> dict:
@@ -144,6 +157,16 @@ def test_serve_lane_job_is_fail_closed() -> None:
     assert "steps.install_deps.outcome" in condition, f"test step {index} ignores install_deps"
     assert "steps.verify.outcome" in condition, f"test step {index} ignores verify"
 
+  loop_steps = [step for step in _pytest_steps() if "TEST_FILES" in step.get("env", {})]
+  assert loop_steps, "serve lane must run its extra files through the per-file loop"
+  for step in loop_steps:
+    run = step["run"]
+    assert "for test_file in $TEST_FILES; do" in run
+    assert "status=0" in run and "|| status=$?" in run, "loop must capture pytest failures"
+    assert 'if [ "$status" -ne 0 ]; then' in run
+    assert "failed_files" in run and 'if [ -n "$failed_files" ]; then' in run
+    assert "exit 1" in run, "loop step must exit non-zero when a file fails"
+
 
 def test_serving_extra_declares_httpx_transport() -> None:
   project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
@@ -155,11 +178,18 @@ def test_serving_extra_declares_httpx_transport() -> None:
 def test_serve_lane_runs_serve_directory_and_keeps_extra_files_outside_shared_lanes() -> None:
   targets = _serve_lane_extra_files()
   assert targets, "serve lane should list CPU test files besides the serve directory"
+  assert set(FROZEN_EXTRA_FILES) <= targets, (
+    f"serve lane dropped frozen test files: {sorted(set(FROZEN_EXTRA_FILES) - targets)}")
+  # Negative control: removing one frozen file from the derived set must break the subset check.
+  dropped = set(FROZEN_EXTRA_FILES) - {FROZEN_EXTRA_FILES[0]}
+  assert not set(FROZEN_EXTRA_FILES) <= dropped
   shared = _shared_lane_files()
   assert shared, "shared CPU lanes must still list their collected files"
   for rel_path in sorted(targets):
     assert (REPO_ROOT / "tests" / rel_path).is_file(), f"missing test file: {rel_path}"
     assert rel_path not in shared, f"{rel_path} is already collected by a shared CPU lane"
-  step_runs = "\n".join(step.get("run", "") for step in _pytest_steps())
-  assert "pytest serve" in step_runs, "serve lane must run the tests/serve directory"
+  serve_steps = [
+    step for step in _pytest_steps() if PYTEST_SERVE_DIR_RE.search(step.get("run", ""))
+  ]
+  assert serve_steps, "serve lane must run the tests/serve directory in its own pytest step"
   assert (REPO_ROOT / "tests" / "serve").is_dir()
