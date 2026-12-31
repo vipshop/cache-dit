@@ -698,6 +698,46 @@ config = QuantizeConfig(
 cache_dit.quantize(transformer, config)
 ```
 
+- `auto_precision` requires `backend="cache_dit"` and a native FP8/NVFP4 `quant_type`
+  and cannot be combined with `precision_plan` or a quantization `observer`.
+- Accepted Python `auto_precision` keys are `enabled`, `high_quant_type`,
+  `budget_ratio`, `policy`, `calibration_fn`, `plan_path`, `budget_scope`,
+  `score_aggregation`, `allocator` and the four gradient-only keys
+  (`gradient_steps`, `gradient_consistency`, `gradient_max_host_bytes`,
+  `gradient_max_device_bytes`); unknown keys raise `ValueError` (`calibrate_fn` is
+  a `QuantizeConfig` field name, not an `auto_precision` key). `enabled=False`
+  (CLI/YAML shorthand: `auto_precision=false` or `auto_precision=enabled=false`)
+  turns the planner off and resolves `auto_precision` to `None`.
+- Defaults: `policy` is `"replay"` when `plan_path` is given and `"observer"`
+  otherwise (`plan_path` with any explicit policy other than `"replay"` is
+  rejected, and `policy="replay"` without `plan_path` is rejected).
+  `policy="replay"` takes all generation settings from the plan and rejects
+  `calibration_fn`, `high_quant_type`, `budget_ratio`, `budget_scope`,
+  `score_aggregation`, `allocator` and every gradient-only key when supplied
+  alongside it. `high_quant_type` defaults to `"float8_per_row"` (allowed:
+  `bf16`, `float8_per_row`, `float8_per_tensor`, `float8_per_block`,
+  `float8_weight_only`, `nvfp4`, `nvfp4_weight_only`; must differ from the base
+  `quant_type`). `budget_ratio` defaults to `0.2` in `(0, 1]`, `budget_scope`
+  to `"eligible"` (`"eligible"` or `"total"`). For `policy="gradient"`,
+  `gradient_steps` defaults to `1` (int >= 1), `gradient_consistency` to `"warn"`
+  (`"warn"` or `"error"`), and `gradient_max_host_bytes` and
+  `gradient_max_device_bytes` default to `None` (positive integer or `None`).
+- `calibration_fn` is a Python-only callable and is required for
+  `policy="observer"` and `policy="gradient"` (`fixed_role` and `replay` do not
+  run live calibration). Observer callbacks are called without `phase` (a
+  required `phase` parameter raises `TypeError`) and support zero-argument,
+  single positional, `module=`/`model=` keyword or `**kwargs` forms; gradient
+  callbacks must accept keyword `phase` or `**kwargs` because they are invoked
+  once per measured phase.
+- CLI/YAML (`--quantize-config '...,auto_precision=...'`, YAML and `launch`
+  sections) only accepts `policy=fixed_role` and `policy=replay` (or `plan_path`
+  without an explicit `policy`, which resolves to `replay`). It rejects
+  `calibration_fn`, `policy=observer` (explicitly, or implied by omitting `policy`
+  without `plan_path` such as shorthand `auto_precision=true`), `policy=gradient`
+  and every gradient-only key, as well as unknown keys, duplicated options, null/empty
+  values and boolean or unparsable `budget_ratio` values with `ValueError`
+  during option parsing.
+
 - Role groups are atomic allocation units: QKV projections (`to_q/to_k/to_v`,
   `add_q/k/v_proj`, `q_proj/k_proj/v_proj`), MLP blocks (`FeedForward` / SwiGLU /
   GEGLU pairs, including FLUX `proj_mlp`+`proj_out` and FLUX.2 `linear_in`+`linear_out`
@@ -730,8 +770,10 @@ cache_dit.quantize(transformer, config)
   of observed root forwards. `allocator="density"` ranks additive per-layer mean
   relative-error benefit per parameter (always a per-step mean, independent of
   `score_aggregation`), then compares the first-fit set with the best feasible single
-  group using deterministic benefit/cost/name tie-breaking. These two options are
-  observer-only Python API fields. The default
+  group using deterministic benefit/cost/name tie-breaking. `score_aggregation` is
+  an observer-only Python API field (`policy="gradient"` and `fixed_role` reject
+  it), while `allocator` is a Python API field for `policy="observer"` and
+  `policy="gradient"` (rejected for `fixed_role`). The default
   `score_aggregation="weighted"` and `allocator="score"` preserve the legacy plan.
   `distributed` records the resolved reduction group: `world_size` is the process world
   size while `group_size` is the selected group (the shared native TP group when the model
@@ -756,7 +798,12 @@ cache_dit.quantize(transformer, config)
   rollback never meets live block dispatchers; a failing release is attached to the original
   error as a note and never masks it. Only pending cache v2 is suspendable: installed cache
   v2, cache v1, compiled wrappers and offload surfaces are still rejected before mutation,
-  and fused MLP passes stay fail-closed even for pending cache v2. Low-precision conversion,
+  and fused MLP passes stay fail-closed even for pending cache v2. The cache,
+  compile and offload live-calibration surface checks run only for
+  `policy="observer"` and `policy="gradient"`; `fixed_role` and `replay` skip that
+  live-calibration gate, while `fp8_fused_mlp`/`fp4_fused_mlp` passes remain
+  rejected for every policy whenever a live cache/compile/offload surface or a
+  `HookRegistry` forward is present. Low-precision conversion,
   calibration, high-precision conversion and fused passes are transactional: a failure
   restores the original module tree and quantization metadata.
 - `auto_precision` is mutually exclusive with `precision_plan` and `observer`. Its
@@ -788,6 +835,51 @@ cache_dit.quantize(transformer, config)
   copy, and S5 derives the high pass from the plan rather than from the report. S5 also
   requires the plan's recorded `fp4_kwargs` to equal the FP4 recipe derived from the plan
   quant types and the config, so the effective quantize config keeps the plan's own recipe.
+- The exact plan schema accepts only the 12 known top-level keys (`format_version`
+  `1`, `match` `"exact"`, `model`, `low_quant_type`, `high_layers`, `low_layers`,
+  `candidate_layers`, `supported_low_layers`, `layer_metadata`, `fp4_kwargs`,
+  `topology` and `report`) and rejects unknown keys. Every key except the optional
+  `report` and `fp4_kwargs` must be present (`report` must be a JSON object when
+  present; an omitted or `null` `fp4_kwargs` normalizes to an object). `model` carries exactly
+  `class` and a 64-hex `candidate_fingerprint`; `topology` carries exactly
+  `world_size` (a positive integer). `candidate_layers` and `supported_low_layers`
+  are non-empty, sorted, duplicate-free string lists, and `supported_low_layers` is
+  a subset of `candidate_layers`. `high_layers` and `low_layers` partition
+  `supported_low_layers` exactly (disjoint, union equal), every `low_layers` value
+  equals `low_quant_type` and every `high_layers` value differs from it (`"bf16"`
+  is allowed in `high_layers`). `layer_metadata` is mandatory, maps exactly the
+  `candidate_layers` names and gives each entry exactly eight keys:
+  `candidate_names`, `num_params`, `weight_shape`, `low_reason`, `high_reason`,
+  `shard_mode`, `tp_size` and `has_bias`. The `candidate_fingerprint` SHA-256 covers
+  `model_class`, `topology` and, per candidate, `candidate_names`, `num_params`,
+  `weight_shape`, `low_reason`, `shard_mode`, `tp_size` and `has_bias`
+  (`high_reason` is stored in `layer_metadata` but not hashed). Online
+  `validate_auto_precision_plan` checks candidate/support sets, topology,
+  fingerprint and recorded `layer_metadata` fields against the target module;
+  component checkpoint restore (`validate_auto_precision_plan_snapshot`) binds
+  geometry and high-layer support to the float shell without recomputing the
+  fingerprint, and the checkpoint loader separately checks the native layer map.
+- `fp4_kwargs` normalizes to `{"weight_scale_search": "rtn"}` (or `"4o6"`) when the
+  plan contains NVFP4 layers and to `{}` when it contains none (a non-empty recipe
+  with no NVFP4 layer in the plan is rejected). Public helpers exported from both
+  `cache_dit` and `cache_dit.quantization` are `build_auto_precision_plan`,
+  `dump_auto_precision_plan` (schema validation plus atomic temp-file `fsync` and
+  `os.replace` write), `load_auto_precision_plan` (rejects duplicate JSON keys and
+  validates schema without running planning) and `validate_auto_precision_plan`;
+  `candidate_fingerprint` and `validate_auto_precision_plan_data` are also exported
+  from `cache_dit.quantization.auto_precision_plan`.
+- Embedded report re-validation on replay is specific to gradient plans:
+  `_validate_plan_report_for_replay` returns immediately unless the embedded
+  `report` has `policy == "gradient"`, and for gradient plans requires the bounded
+  gradient report schema, valid report scalars and `high_layers`/`low_layers`
+  matching the plan. It runs on the S0 broadcast load
+  (`_validate_replay_plan_data`), in `prepare_auto_precision_replay` (before the
+  transactional weight snapshot), in `execute_auto_precision_plan` and in
+  `_validate_plan_binding` (reached by component-manifest plan binding). Observer
+  and fixed-role embedded reports are not re-validated by that helper; on the S3
+  plan/report broadcast (`broadcast_plan(..., stage="S3", validate=_validate_plan_payload)`)
+  the broadcast report must equal the plan's embedded `report` object.
+
 - Distributed planning is symmetric across the resolved group and keeps every
   single-process guarantee. Group resolution itself runs inside an `S0-bootstrap`
   symmetric stage on the default world group, so a rank with a malformed
@@ -810,7 +902,9 @@ cache_dit.quantize(transformer, config)
   in-group rank and the global rank once they differ. The S0 fingerprint covers the
   candidate metadata *and* every run-config field that changes planning or execution
   (`quant_type`, high type, policy, budget, `budget_scope`, `score_aggregation`,
-  `allocator`, FP4 recipe, fused-MLP flags and `exclude_layers`), so ranks configured
+  `allocator`, `gradient_steps`/`gradient_consistency` and the two gradient memory
+  caps (`None` unless `policy="gradient"`), FP4 recipe, fused-MLP flags and
+  `exclude_layers`), so ranks configured
   differently fail symmetrically before any forward, and the accepted plan must still
   match the local `quant_type`. Rank 0 alone selects groups, builds the
   exact plan and report, JSON-validates both and broadcasts them; the other ranks
@@ -826,7 +920,11 @@ cache_dit.quantize(transformer, config)
   `statistics_notes` states that the reduced score is a local-row-partial sensitivity
   heuristic, not post-collective global error. Sequence-parallel inputs
   (`input_layout="shard_seq"`), pre-quantized all-gather inner linears, active TP overlap
-  and replicated shards are rejected before any forward.
+  and replicated shards are rejected before any forward. Native TP support is
+  limited to `ColumnParallelLinear` and `RowParallelLinear` wrappers: other
+  `TensorParallelLinear` subclasses, legacy `TpShardLinearMixin` layers or
+  `_cache_dit_tp_spec`/`_tp_spec` shard metadata raise `NotImplementedError`, and
+  `fp8_fused_mlp`/`fp4_fused_mlp` passes cannot be combined with native TP wrappers.
 - Legacy DTensor TP plans support `fixed_role`, `replay` and column-wise live observer
   planning. Transactions snapshot the local CPU shard plus device mesh, placements, global
   shape and stride and restore the original layout, and the recorded `shard_mode`/`tp_size`
@@ -839,7 +937,9 @@ cache_dit.quantize(transformer, config)
   select no group. An all-low legacy plan therefore uses a native high type (for example
   `float8_per_row`) together with a `budget_ratio` small enough that no group fits, and plans
   whose high layers use a native FP8/NVFP4 type stay fully supported. Only candidate
-  weights may stay sharded; other DTensor tensors are rejected.
+  weights and biases may stay as `DTensor` parameters; other `DTensor` parameters
+  or buffers raise `NotImplementedError`, and candidate weights must use one of the
+  1-D `Shard(0)`, `Shard(1)` or `Replicate` layouts.
 - Context parallelism keeps token-disjoint statistics additive. Any `cp_output---*` hook in
   the module tree decides per execution graph which layers see gathered tokens, so the
   measured token domain is not statically provable: the report marks those groups
@@ -910,8 +1010,9 @@ status below), Python-only, and strictly narrower than observer/fixed_role:
   `signed_dot` with the ideal surrogate gives `consistency = +1` regardless of output count.
 - **Consistency window.** `gradient_consistency` is `"warn"` (default) or `"error"`. Outside
   `[0.7, 1.3]` the run logs a warning (or raises with `"error"`); there is no absolute-value
-  shortcut and no implicit fallback to the observer. Real SM120 runs measure consistency around
-  0.57–0.69 depending on the model, which is *below* the default window and therefore triggers the
+  shortcut and no implicit fallback to the observer. Earlier SM120 smoke runs measured consistency
+  around 0.57–0.69, and the AP-9 multi-step S1 folds measured 0.543–0.594 (FLUX) and 0.443–0.495
+  (Qwen) — all *below* the default window and therefore triggering the
   warning on real hardware; that is the intended signal that the surrogate no longer explains the
   measured error direction, and the default window is deliberately not widened to hide it.
 - **No-signal and unobserved evidence.** A step whose global `S = ||delta_v||^2` is zero, or
@@ -975,10 +1076,236 @@ status below), Python-only, and strictly narrower than observer/fixed_role:
   installs the dispatchers behind the thread-local suspension, and quantization releases the
   installer and fails closed before continuing. Installed cache v2, an installer reachable only
   through `_cache_dit_v2_installer_ref`, cache v1, compiled and offloaded surfaces stay rejected.
-- **AP-9 gate.** Implementation correctness is not a quality claim. `policy="gradient"` stays
-  experimental until AP-9 compares gradient `score`/`density` against the same-version observer
-  `score`/`density` at equal budgets on the target models with the paired statistical gate. Until
-  then the defaults are unchanged (`observer`/`fixed_role`), and no quality advantage is claimed.
+- **AP-9 gate (measured 2026-12-31 on FLUX.1-dev and Qwen-Image-2.1): overall FAIL.**
+  The pre-registered dual-model acceptance campaign ran on Blackwell SM120
+  (NVIDIA RTX PRO 5000 72GB Blackwell, integration commit
+  `b5b7eeac0484b6d7b9c7cd7626e327ee2550cf50` with clean tracked tree, diffusers
+  `0.44.0.dev0`): 3 leave-one-prompt-out folds (`F0`/`F1`/`F2`), 6 held-out cases
+  per model (`statistics_n=6`), comparing `gradient_score` against
+  `observer_score` (`score` allocator) and `gradient_density` against
+  `observer_density` (`density` allocator) at matched parameter budgets
+  (`budget_matched=true` in all four cells). The authoritative combined gate in
+  `results/results.json` has `gradient_gate.overall == "FAIL"` and all four
+  `cell_verdicts == "FAIL"` (`reason = "visual_or_structural_blocker"`; per-model
+  `results_<model>.json` files carry `NOT_RUN` for the other model's cells by
+  construction and are not gate sources). Decision rules were pre-registered: all
+  four cells must pass independently, visual/replay blockers fail a cell first
+  (`FAIL` outranks `NOT_COMPARABLE`), no model/allocator pooling and no
+  multiplicity correction; fold-specific plans induce within-fold correlation,
+  so the six paired differences are resampling units without an independence
+  claim. `policy="gradient"` **remains experimental**, defaults stay unchanged
+  (`policy="observer"` default in Python, `fixed_role`/`replay` on CLI/YAML), and
+  **no quality-superiority claim is made**. Numeric paired improvements below are
+  investigation diagnostics only and must not be cited as a gate result.
+
+  | cell (`gradient_*` vs matched `observer_*`) | verdict | mean imp. | aggregate imp. | wins/losses/ties (required wins) | 95% bootstrap CI | sign-test `p` | checks (mean / agg / CI-low / wins) |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | `flux:score` | FAIL | 0.06324 | 0.07515 | 5 / 1 / 0 (4) | [-0.01429, 0.15225] | 0.21875 | T / T / F / T |
+  | `flux:density` | FAIL | 0.10586 | 0.10996 | 6 / 0 / 0 (4) | [0.05917, 0.14991] | 0.03125 | T / T / T / T |
+  | `qwen:score` | FAIL | 0.15424 | 0.15678 | 6 / 0 / 0 (4) | [0.07625, 0.22869] | 0.03125 | T / T / T / T |
+  | `qwen:density` | FAIL | 0.08423 | 0.08136 | 5 / 1 / 0 (4) | [0.01772, 0.15099] | 0.21875 | T / T / T / T |
+
+  All four numeric sub-checks passed in three cells (`flux:density`, `qwen:score`
+  and `qwen:density`), and `flux:score` passed three of four (failing
+  `bootstrap_lower_bound` with CI95 lower bound `< 0`); `flux:score` and
+  `qwen:density` also had sign-test `p = 0.21875`. Numeric statistics never
+  override the pre-registered visual/structural or replay gates.
+
+  **Image quality and local-diff / visual gate evidence.** `e2e` rendered the six
+  mixed/low-precision arms (`all_low`, `fixed_role`, `observer_score`,
+  `observer_density`, `gradient_score`, `gradient_density`; 36 candidate PNGs per
+  model). `bf16` golden images are the reference assets themselves, and the
+  `bf16` policy's `eval` velocity self-check gave `rel_l2_agg == 0.0` on all 6
+  cases per model; the two nominal observer secondary arms
+  (`observer_score_nominal`, `observer_density_nominal`) run `eval` velocity
+  comparison only and never enter `e2e` (`verdict = "SECONDARY_REFERENCE"`, while
+  `bf16` rows carry `"REFERENCE"` — the runner's row verdict vocabulary extends
+  the gate labels `PASS`/`CONDITIONAL_PASS`/`FAIL` with those two reference
+  labels). Note a frozen-runner display artifact: `report.md`'s
+  `## Per-model image quality` table prints `inf (bitwise identical)` with
+  `inf_rows=0` on the `bf16` and `*_nominal` rows, although their `results.json`
+  rows have `psnr=null`, `psnr_inf=false` and `candidate_path=null` because those
+  rows produced no `e2e` image; do not read that label as a measured image PSNR
+  or an `e2e` bitwise comparison (for `bf16` identity rely on the `eval`
+  `rel_l2_agg == 0.0` self-check and the A/A checks below).
+
+  | model / `e2e` arm | PSNR min | PSNR median | PSNR max | SSIM median | `within_all_low_tolerance` (PSNR & SSIM not worse than `all_low`) |
+  | --- | --- | --- | --- | --- | --- |
+  | FLUX `all_low` (tolerance baseline) | 18.1973 | 20.4014 | 25.9687 | 0.8618 | baseline (`null`) |
+  | FLUX `fixed_role` | 18.3182 | 20.6122 | 24.8656 | 0.8541 | 3/6 |
+  | FLUX `observer_score` | 19.0195 | 22.5133 | 29.2027 | 0.8916 | 5/6 |
+  | FLUX `observer_density` | 18.1887 | 22.8105 | 25.9755 | 0.8818 | 5/6 |
+  | FLUX `gradient_score` | 17.3221 | 19.9855 | 22.7790 | 0.8330 | 1/6 |
+  | FLUX `gradient_density` | 18.9472 | 21.5922 | 24.4231 | 0.8558 | 4/6 |
+  | Qwen `all_low` (tolerance baseline) | 18.5721 | 23.3471 | 28.6415 | 0.8841 | baseline (`null`) |
+  | Qwen `fixed_role` | 18.5198 | 23.3967 | 28.6962 | 0.8784 | 3/6 |
+  | Qwen `observer_score` | 18.6551 | 24.3559 | 30.4153 | 0.8881 | 4/6 |
+  | Qwen `observer_density` | 18.4315 | 25.7641 | 32.5822 | 0.9093 | 4/6 |
+  | Qwen `gradient_score` | 18.6277 | 25.1974 | 27.9296 | 0.9095 | 4/6 |
+  | Qwen `gradient_density` | 18.8136 | 19.5885 | 24.0479 | 0.8947 | 1/6 |
+
+  All 72 `local_diff_gate/<arm>__<fold>_<case>` directories (10 reviewed
+  `pixel`+`detail` regions each, `topk=5`) have complete `review.json` files
+  (`overall_verdict` plus exact 10 `regions_reviewed`); the local-diff gate audit
+  recorded `strict_review_errors=[]` and `format_completeness_ok=true`. With
+  `check_local_diff_gate.py` (the external local-diff gate script used by the
+  campaign, outside this repository), both its code and the recorded return codes
+  confirm `conditional_pass` passes with and without `--require-pass`: a directory
+  with `overall_verdict == "fail"` returns `2` without `--require-pass` and `1` with
+  it (`1` on contract violations).
+  The per-arm `conditional_pass` / `fail` directory counts (out of 6 each) were:
+
+  - FLUX (totals: 31 `conditional_pass`, 5 `fail`): `all_low` 5/1, `fixed_role` 6/0,
+    `observer_score` 5/1, `observer_density` 5/1, `gradient_score` 4/2,
+    `gradient_density` 6/0. `--require-pass` return codes: 12 gradient dirs `1`,
+    6 `gradient_score` dirs `1`, 6 `gradient_density` dirs `0`, 12 observer dirs
+    `1`, and full 36 dirs without `--require-pass` `2`.
+  - Qwen (totals: 25 `conditional_pass`, 11 `fail`): `all_low` 4/2, `fixed_role`
+    5/1, `observer_score` 3/3, `observer_density` 4/2, `gradient_score` 4/2,
+    `gradient_density` 5/1. `--require-pass` return codes: 12 gradient dirs `1`,
+    6 `gradient_score` dirs `1`, 6 `gradient_density` dirs `1`, 12 observer dirs
+    `1`, and full 36 dirs without `--require-pass` `2`.
+
+  Visual review (`visual_review.json`, `visual_review_completed=true`) confirmed
+  structural defects in `gradient_*` arms, recorded as model `blocking_items`
+  (2 entries on FLUX, 3 on Qwen):
+
+  - FLUX: `gradient_score__F0_P0S0` (the open tabletop book from the BF16 golden
+    is entirely absent on the candidate table) and `gradient_score__F1_P1S1` (the
+    single `HELLO WORLD` wooden sign block is replaced by two stacked separate
+    blocks with a step ledge). `flux:density` still failed on model-wide visual
+    blockers plus 6 machine tolerance blockers even though its own 6
+    `gradient_density` local-diff directories were `conditional_pass`.
+  - Qwen: `gradient_density__F0_P0S0` and `gradient_score__F0_P0S0` (reference
+    cup/saucer missing on candidate) and `gradient_score__F1_P1S0` (an extra round
+    base disc added under a post).
+
+  Per the pre-registered attribution rule only confirmed `gradient_*` structural
+  defects (or BF16/replay integrity failures) entered model `blocking_items`;
+  confirmed baseline/observer defects are disclosed in `visual_review.json`
+  `notes` and `review.json` (for example Qwen `all_low` gibberish text on a blank
+  board, `observer_score` repeated `WORLD` line, and `observer_score` shelf pitcher
+  replaced by a picture frame). Because model `blocking_items` is non-empty on both
+  models, every non-reference/non-secondary row verdict is `FAIL` (`report.md` has
+  zero `PASS` or `CONDITIONAL_PASS` rows; `bf16` is `REFERENCE` and nominal arms are
+  `SECONDARY_REFERENCE`). Each gate cell's `blocking_items` also merges machine
+  `worse than all-low` blockers from `observer_<alloc>`, `gradient_<alloc>` and
+  `fixed_role` arms: total cell blocker counts are 11 (`flux:score` = 2 visual +
+  9 machine), 8 (`flux:density` = 2 + 6), 10 (`qwen:score` = 3 + 7) and 13
+  (`qwen:density` = 3 + 10).
+
+  **A/A, exact replay, consistency and determinism disclosures.**
+
+  - A/A pre-checks (`assets`) gave `aa_zero=true` with pairwise velocity and image
+    max absolute difference `0.0` on both models. Exact-plan `replay` in fresh
+    subprocesses (`replay/replay_manifest.json`, 18 plans x 2 cases per model)
+    verified `replay_max_abs_diff=0.0`, `replay_psnr_inf=true`, `image_ssim=1.0`,
+    `velocity_zero=true`, `sets_identical_verified=true` and
+    `calibration_callback_used=false` on every case and plan. Cell
+    `identical_plan=false` only means gradient and observer plans selected
+    different layer sets, not a replay mismatch. FLUX has no KV cache
+    (`use_kv_cache_applicable=false`, `use_kv_cache=null`) and `max_sequence_length=512`
+    applied; Qwen runs the non-stock `use_kv_cache=False` configuration with
+    `max_sequence_length=512` recorded as requested-parameter provenance only
+    (never applied: `stock_pipeline_parameter_unavailable`), so Qwen memory/time
+    numbers are meaningful only inside that KV-off session.
+  - S1 `consistency` on SM120 landed below the `[0.7, 1.3]` window on every fold
+    (window not widened; `warn` triggered everywhere). Because both allocators
+    share one S1 run per fold, the value is identical for `score` and `density`:
+    FLUX F0 `0.587209`, F1 `0.593821`, F2 `0.542879` (full precision
+    `0.5872091694018591` / `0.5938213888505143` / `0.5428792344990669`); Qwen F0
+    `0.495339`, F1 `0.443397`, F2 `0.447590` (full precision
+    `0.49533856569345824` / `0.4433974292138637` / `0.4475899577268888`). These
+    supersede earlier rough `0.57–0.69` estimates.
+  - Cross-process gradient S1 on SM120 is **not bitwise reproducible across
+    processes**: an archived independent F0 `gradient_score` run compared against
+    the formal campaign F0 run (`archived_f0_equivalence_proof.json` `ok=false`)
+    had `exact_plan_equal=false`, `exact_report_equal=false` and report
+    `float_max_abs_diff=0.00956`, while `layer_scores` correlated at Pearson
+    `r=0.99999367` (median relative difference `0.1387%`, `selected_params`
+    unchanged at `2359296000`, selected high-layer count `97` vs `96` with 89
+    intersection). By contrast cross-process observer plans/reports were bitwise
+    equal (`exact_plan_equal=true`, `float_max_abs_diff=0.0`), and within one
+    process one shared S1 run produced bitwise identical outputs for both
+    gradient allocators (`shared_internal_s1_outputs_identical=true`). A
+    pre-held-out cross-process equality gate therefore aborted fail-closed
+    (`ABORT_PROOF_FAILED p1=1`) **before any held-out `eval` started**, without
+    relaxing tolerances; the S3 equivalence check was then formally verified by a
+    pre-held-out external methodology (observer cross-process bitwise equality
+    plus reconstructing the gradient calibration result from the formal saved F0
+    `report.json["gradient"]` and replaying it into both public `cache_dit.quantize`
+    and the shared builder, yielding four zero-stripped-field equalities with
+    `fields_stripped_in_any_comparison=[]`, both models `ok=true` and unchanged
+    formal plans) before any held-out marker existed. Within the campaign itself,
+    `eval`, `e2e` and `replay` all used the fixed saved exact plans, so
+    cross-process S1 variance did not enter paired gate comparisons.
+  - Between `eval` completion and the first `e2e` output, the campaign hit a
+    crash-only runner bug: `stage_e2e` nulls `pipe.transformer` before calling
+    `replace_transformer_bf16`, which then failed with `AttributeError` deriving
+    `type(old).from_pretrained` (first attempt failed before any image was
+    written; its `all_ok=false` summary is preserved). A crash-only fix to
+    `replace_transformer_bf16` in the external runner `models.py` (resolving the
+    transformer class from `model_index.json`) was logged in a formal `RUNBOOK.md`
+    addendum. Frozen `campaign.py`, `plans.py`, `harness.py` and
+    `implementation_plan.md` were untouched, and all 12 baseline `sha256sum -c`
+    files (`campaign.py`, `plans.py`, `harness.py`, `cases.json`, both
+    `eval_results.json`, both `_done_eval.json` markers, both `plan_manifest.json`
+    and both `asset_manifest.json`) stayed byte-identical; `eval` was
+    skipped natively by its matching `stage_digest` (never `--force`); all 14
+    stage markers (7 stages x 2 models) match their recomputed digests. Post-fix
+    `replay` velocity digests equal pre-fix `eval` velocity digests on **36/36
+    (FLUX) and 36/36 (Qwen)** cases. Honest limitation: the pre-fix `models.py` file
+    was not separately archived on disk, so a line-by-line file diff of that one
+    runner file is unavailable; non-interference is established by the 36/36
+    velocity-digest equality, unchanged baseline hashes and native `stage_digest`
+    skip. After `bench` ran (`bench` markers 21:59:43 FLUX / 21:59:58 Qwen,
+    after the first `aggregate` marker at 21:59:07), a final `aggregate_combined`
+    at 22:00 rewrote combined `results.json` and `report.md` (so combined `report.md`
+    contains `## Benchmark` even though the `_done_aggregate.json` timestamp
+    predates `bench`).
+
+  **Benchmark and memory footprint outcome (zero benchmarked performance
+  evidence).**
+
+  - A pre-results scope amendment (made before any held-out result existed)
+    restricted `bench` to `eager_replay`; `compile_replay`, `cache_v1_replay`,
+    `cache_v2_replay`, `offload_replay` and `distributed_replay` are all explicitly
+    `NOT_RUN` (`implemented=false` with recorded reasons). Under the
+    pre-registered selection rules, non-gradient rows were excluded for
+    `quality_blocker` (model visual blockers) and gradient rows for
+    `gradient_gate_not_passed`: both models recorded `selected=[]`,
+    `selected_arms=[]` and `entries=[]`, with all 12 excluded entries per model
+    (`8` `quality_blocker` + `4` `gradient_gate_not_passed`; configured
+    `repetitions=5` never timed anything). **This campaign therefore has zero
+    benchmarked latency or throughput measurements for any arm — gradient or
+    non-gradient (`fixed_role`/`observer`/`all_low` included) — and makes no
+    latency, speedup, compile, cache, offload or distributed performance claim.**
+    Operational `e2e_stats.wall_seconds` fields record unbenchmarked batch stage
+    wall times and are not reported as latency results.
+  - Recorded calibration resource ledger (`resource_ledger` over shared S0-S3
+    calibration and selection runs; deduplicated by shared run, `GiB` rounded to
+    two decimals): one observer calibration and one gradient calibration ran per
+    fold and were shared by both allocators, so `wall_seconds`, CUDA peaks and RSS
+    repeat across derived arms and are **non-additive**
+    (`wall_seconds_additive_across_arms=false`,
+    `peak_stats_additive_across_arms=false`).
+
+  | model / policy | per-fold calibration wall (`F0` / `F1` / `F2`, s) | CUDA `max_allocated` | CUDA `max_reserved` | `rss_after` range (GiB, includes mmap pages) |
+  | --- | --- | --- | --- | --- |
+  | FLUX `gradient` (shared) | 2723.21 / 2559.86 / 2562.51 | 31.60 GiB | 54.31 GiB | 91.26–114.30 |
+  | FLUX `observer` (shared) | 51.02 / 51.20 / 51.81 | 37.77 GiB | 40.17 GiB | 88.90–113.59 |
+  | FLUX `fixed_role` | 1.26 / 1.26 / 1.23 | 31.60 GiB | 31.77 GiB | 88.90–113.59 |
+  | Qwen `gradient` (shared) | 3420.38 / 3300.60 / 3220.70 | 30.29 GiB | 48.43 GiB | 2.62–3.19 |
+  | Qwen `observer` (shared) | 38.59 / 38.86 / 39.07 | 53.41 GiB | 56.70 GiB | 2.44–3.11 |
+  | Qwen `fixed_role` | 4.84 / 4.64 / 4.71 | 30.29 GiB | 30.65 GiB | 2.44–2.93 |
+
+  Source checkpoint safetensors total `57,879,650,818` bytes (53.90 GiB, FLUX) and
+  `33,115,613,408` bytes (30.84 GiB, Qwen). Operational `e2e` CUDA memory peaks
+  (`e2e_stats`, 6 cases per arm, memory footprint only — not timing evidence)
+  were `cuda_max_allocated` 17.99 GiB for `all_low` and `18.95–18.96 GiB` for the
+  other five arms on FLUX (`cuda_max_reserved` `35.43–35.58 GiB`), and 27.49 GiB
+  for `all_low` and `28.05–28.06 GiB` for the other five arms on Qwen
+  (`cuda_max_reserved` `37.77–37.85 GiB`).
 
 Export the exact plan once, then replay it without calibration or substring routing:
 
@@ -1008,6 +1335,59 @@ cache-dit-convert MODEL_DIR --save-dir OUTPUT_DIR \
 cache-dit-convert MODEL_DIR --save-dir OUTPUT_DIR \
   --quantize-config 'nvfp4,cache_dit,auto_precision=plan_path=auto_precision.json'
 ```
+
+Streaming conversion (`cache-dit-convert ... --streaming`) is a separate code path
+from in-memory `quantize`. Passing a configured `auto_precision` block (including
+`auto_precision={"plan_path": ...}` replay) to streaming is rejected for every
+policy (`Streaming conversion does not run live auto_precision calibration`).
+Exact-plan replay on streaming uses the dedicated `--auto-precision-plan JSON`
+flag (which requires `--streaming`) instead:
+
+- `--auto-precision-plan` cannot be combined with SVDQ streaming (`config.is_svdq()`)
+  or with an `exact_targets` mapping. Like all streaming conversions, it requires
+  a CUDA device (compute capability major `12` / SM120 checked when
+  `torch.cuda.is_available()`) and `--torch-dtype bfloat16`, and
+  `--streaming` does not support `--workflow`/Modular sources, text-encoder
+  quantization, fused MLP post-passes or quantization observers.
+- The source plan must target exactly one transformer component in
+  `model_index.json` and its `model.class` (`"module:qualname"`) must match that
+  component class. `low_quant_type` must equal the conversion `quant_type`, and
+  the source plan's `topology.world_size` must be `1` or the target baked TP degree
+  (`--parallel-config tp=N`, default `1` when TP is not baked).
+- Exact-plan streaming replays onto ordinary `nn.Linear` inner linears only: any
+  `candidate_layers` name that is missing or resolves to a grouped, custom or
+  fused module fails closed, as does any `high_layers` target that fails
+  `native_layer_support`. Linears not named in `low_layers`/`high_layers` stay in
+  BF16. The source plan's `candidate_layers`, `supported_low_layers`,
+  `candidate_fingerprint` and (when present) `layer_metadata` are verified against
+  the planned meta shell, and `fp4_kwargs` (when present) must match the
+  conversion config's recipe. Source `report` is checked only for JSON safety; the
+  gradient report schema re-validation described above is not run on streaming
+  plan ingestion.
+- The manifest `component_manifest.json` records a strict `auto_precision` plan
+  rebuilt for the **written checkpoint** (`topology.world_size` set to the baked
+  TP degree, `layer_metadata` from the planned shell, `fp4_kwargs` from the
+  conversion config and `report` carried from the source plan). The public
+  component loader (`load_quantized_component`, shared by the pipeline loader)
+  schema-validates this recorded plan and checks it against the loaded shell
+  geometry/support and native layer map. The recorded plan is also
+  hashed into the binding `config_digest` (so `--resume` with a different plan
+  fails closed against the journal) and into the Phase-A cross-rank
+  `auto_precision_digest` check. Conversion `provenance["auto_precision"]` records
+  `format_version`, `match`, `model_class`, `candidate_fingerprint`,
+  `source_world_size` (source plan topology) and `checkpoint_world_size` (baked
+  conversion topology).
+
+Streaming resource bounds are an engineering property, not a model-quality or
+latency claim: streaming reads source safetensors slice by slice, quantizes one
+layer at a time without materializing a float transformer and bounds output shard
+sizes with `--streaming-output-shard-size` (default `4GiB`). Unit coverage of
+streaming `--auto-precision-plan` uses tiny meta shells (for example `dim=32` toy
+transformers in `tests/quantization/test_streaming_convert.py`) and proves schema,
+geometry, digest and resume binding only — it never measures real-weight peak
+memory, image quality or latency, and is distinct both from metadata-only checks
+and from full-scale (482B-class TP8) payload conversion and pipeline inference
+acceptance.
 
 ## Per-Layer Accuracy Observers (diagnostics, OFF by default)
 
