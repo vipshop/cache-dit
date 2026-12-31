@@ -117,8 +117,10 @@ class Magi2FormalTensorParallelismPlanner(TensorParallelismPlanner):
         f"got {type(transformer).__name__}. Its grouped-linear / MoE-head layout cannot be "
         "expressed as a DTensor `parallelize_module` plan.")
     tp_size = _validate_formal_topology(parallelism_config)
-    validate_formal_tp_geometry(
-      transformer.block_config, tp_size, require_formal_tp=True, sp_size=1)
+    validate_formal_tp_geometry(transformer.block_config,
+                                tp_size,
+                                require_formal_tp=True,
+                                sp_size=1)
     tp_mesh = self.mesh(parallelism_config=parallelism_config)
     group = tp_mesh.get_group() if hasattr(tp_mesh, "get_group") else tp_mesh
     set_magi2_groups(tp_group=group)

@@ -121,8 +121,8 @@ def test_preview_semantics_are_distinct_from_formal_semantics():
 
   packed = torch.tensor([[0.5, 0.25, -1.0, 3.0]])
   gate, up = packed[..., ::2], packed[..., 1::2]
-  expected = gate.clamp(max=7.0) * torch.sigmoid(1.702 * gate.clamp(max=7.0)) * (
-    up.clamp(-7.0, 7.0) + 1.0)
+  expected = gate.clamp(max=7.0) * torch.sigmoid(
+    1.702 * gate.clamp(max=7.0)) * (up.clamp(-7.0, 7.0) + 1.0)
   torch.testing.assert_close(preview_layers.swiglu7(packed), expected, atol=0, rtol=0)
 
   config = Magi2PreviewConfig(
