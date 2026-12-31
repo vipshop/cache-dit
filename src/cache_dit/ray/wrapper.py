@@ -123,21 +123,33 @@ def enable_ray_module_parallelism(
 def disable_ray_module_parallelism(transformer: torch.nn.Module | ModelMixin) -> None:
   """Restore a transformer patched by :func:`enable_ray_module_parallelism`.
 
+  The local wrapper state is always restored, even when the engine shutdown raises, so a dead Ray
+  worker cannot leave the transformer proxied and stuck as already enabled.
+
   :param transformer: Transformer module that may own a Ray engine.
   """
 
   engine = getattr(transformer, "_cache_dit_ray_engine", None)
+  # Restore `.to` before the engine shuts down: `RayParallelEngine.shutdown` restores the
+  # main-process device through this very method, and the proxied stub would swallow the move.
   if hasattr(transformer, "_cache_dit_ray_original_to"):
     transformer.to = transformer._cache_dit_ray_original_to
     del transformer._cache_dit_ray_original_to
-  if engine is not None:
-    engine.shutdown()
-    del transformer._cache_dit_ray_engine
-  if hasattr(transformer, "_cache_dit_ray_original_forward"):
-    transformer.forward = transformer._cache_dit_ray_original_forward
-    del transformer._cache_dit_ray_original_forward
-  if hasattr(transformer, "_cache_dit_ray_enabled"):
-    del transformer._cache_dit_ray_enabled
+  try:
+    if engine is not None:
+      engine.shutdown()
+  except Exception as e:
+    logger.warning(f"Failed to shutdown the Ray module engine for "
+                   f"{transformer.__class__.__name__}; restoring the local transformer state "
+                   f"anyway: {e}")
+  finally:
+    if hasattr(transformer, "_cache_dit_ray_engine"):
+      del transformer._cache_dit_ray_engine
+    if hasattr(transformer, "_cache_dit_ray_original_forward"):
+      transformer.forward = transformer._cache_dit_ray_original_forward
+      del transformer._cache_dit_ray_original_forward
+    if hasattr(transformer, "_cache_dit_ray_enabled"):
+      del transformer._cache_dit_ray_enabled
 
 
 def enable_ray_pipeline_parallelism(
@@ -184,16 +196,25 @@ def enable_ray_pipeline_parallelism(
 def disable_ray_pipeline_parallelism(pipe: DiffusionPipeline) -> None:
   """Restore a pipeline patched by :func:`enable_ray_pipeline_parallelism`.
 
+  The local wrapper state is always restored, even when the engine shutdown raises, so a dead Ray
+  worker cannot leave the pipeline on the wrapper subclass and stuck as already enabled.
+
   :param pipe: Pipeline that may own a Ray pipeline engine.
   """
 
   engine = getattr(pipe, "_cache_dit_ray_pipeline_engine", None)
-  if engine is not None:
-    engine.shutdown()
-    del pipe._cache_dit_ray_pipeline_engine
-  original_class = getattr(pipe, "_cache_dit_ray_pipeline_original_class", None)
-  if original_class is not None:
-    pipe.__class__ = original_class
-    del pipe._cache_dit_ray_pipeline_original_class
-  if hasattr(pipe, "_cache_dit_ray_pipeline_enabled"):
-    del pipe._cache_dit_ray_pipeline_enabled
+  try:
+    if engine is not None:
+      engine.shutdown()
+  except Exception as e:
+    logger.warning(f"Failed to shutdown the Ray pipeline engine for "
+                   f"{pipe.__class__.__name__}; restoring the local pipeline state anyway: {e}")
+  finally:
+    if hasattr(pipe, "_cache_dit_ray_pipeline_engine"):
+      del pipe._cache_dit_ray_pipeline_engine
+    original_class = getattr(pipe, "_cache_dit_ray_pipeline_original_class", None)
+    if original_class is not None:
+      pipe.__class__ = original_class
+      del pipe._cache_dit_ray_pipeline_original_class
+    if hasattr(pipe, "_cache_dit_ray_pipeline_enabled"):
+      del pipe._cache_dit_ray_pipeline_enabled
