@@ -143,7 +143,9 @@ class _ContextParallelConfig:
     offload hook is installed. Context parallelism is not diffusers tensor parallelism, so pure
     CP returns `None`; a hybrid CP + TP model records its tensor-parallel config through
     :meth:`mark_tensor_parallel_active`, which keeps diffusers' tensor-parallel offload guard
-    rejecting the hybrid layout instead of silently letting it through.
+    rejecting the hybrid layout instead of silently letting it through. The returned object is a
+    cache-dit `ParallelismConfig` or `None`; this duck-type contract only guarantees the
+    `is not None` check performed by diffusers today.
     """
 
     return getattr(self, "_cache_dit_tensor_parallel_config", None)

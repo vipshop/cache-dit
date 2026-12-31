@@ -434,7 +434,8 @@ offload. The combinations below were verified on FLUX.1-dev (`1024x1024`, 28 ste
 
 Offload saves device memory at the cost of host-device transfers: on the measured FLUX.1-dev
 `1024x1024` / 28-step run, CP2 inference took 8.21s without offload versus 20.53s (layerwise) and
-20.83s (model CPU offload); combine it with caching for speed-sensitive low-memory runs.
+20.83s (model CPU offload) (mean of 2 timed runs after 1 warmup, single prompt, seed 0); combine it
+with caching for speed-sensitive low-memory runs.
 
 Only the Ulysses + offload combinations above are verified. Hybrid context + tensor parallelism is
 still rejected for `--offload-config 'cpu_offload'` by diffusers' tensor-parallel guard (cache-dit

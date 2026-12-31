@@ -1194,3 +1194,45 @@ def test_cp_config_is_not_treated_as_tensor_parallel_by_diffusers():
   with pytest.raises(ValueError, match="sharded with tensor parallelism"):
     DiffusionPipeline._maybe_raise_error_if_tensor_parallel_active(
       _PipeView(cp_module, hybrid_module))
+
+
+def test_parallelize_transformer_marks_hybrid_tp_on_cp_config(monkeypatch):
+  """Real parallelize_transformer records TP on CP config only for hybrid CP + TP."""
+  from diffusers.hooks.tensor_parallel import _is_tensor_parallel, _raise_if_tensor_parallel
+  from cache_dit.distributed.backend import ParallelismBackend
+  from cache_dit.distributed.context_parallel.config import _ContextParallelConfig
+  from cache_dit.distributed.config import ParallelismConfig
+  from cache_dit.distributed.transformers import dispatch as transformer_dispatch
+
+  def _fake_cp_parallelize(transformer, parallelism_config):
+    transformer._parallel_config = _ContextParallelConfig(
+      ulysses_degree=parallelism_config.ulysses_size)
+    return transformer
+
+  monkeypatch.setattr(transformer_dispatch, "_parallelize_transformer_cp", _fake_cp_parallelize)
+  monkeypatch.setattr(
+    transformer_dispatch,
+    "_parallelize_transformer_tp",
+    lambda transformer, parallelism_config, *, tp_apply=None: transformer,
+  )
+
+  hybrid_config = ParallelismConfig(tp_size=2)
+  hybrid_config.ulysses_size = 2
+  hybrid_config.backend = ParallelismBackend.NATIVE_HYBRID
+  assert hybrid_config.tp_enabled() and hybrid_config.cp_enabled()
+  hybrid_module = torch.nn.Linear(2, 2)
+  result = transformer_dispatch.parallelize_transformer(hybrid_module, hybrid_config)
+  assert result is hybrid_module
+  assert isinstance(hybrid_module._parallel_config, _ContextParallelConfig)
+  assert hybrid_module._parallel_config.tensor_parallel_config is hybrid_config
+  assert _is_tensor_parallel(hybrid_module) is True
+  with pytest.raises(ValueError, match="sharded with tensor parallelism"):
+    _raise_if_tensor_parallel(hybrid_module, "be CPU-offloaded (model or sequential)", "reason")
+
+  pure_cp_config = ParallelismConfig(ulysses_size=2)
+  assert pure_cp_config.cp_enabled() and not pure_cp_config.tp_enabled()
+  pure_module = torch.nn.Linear(2, 2)
+  transformer_dispatch.parallelize_transformer(pure_module, pure_cp_config)
+  assert isinstance(pure_module._parallel_config, _ContextParallelConfig)
+  assert pure_module._parallel_config.tensor_parallel_config is None
+  assert _is_tensor_parallel(pure_module) is False
