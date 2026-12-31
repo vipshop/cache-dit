@@ -480,9 +480,13 @@ def test_svdq_runtime_tp2_baked_colwise_local_checkpoints(tmp_path: Path) -> Non
 def test_svdq_runtime_tp2_keeps_tp1_accuracy(tmp_path: Path) -> None:
   """TP2 accuracy must not degrade against the TP1 reference for any family.
 
-  Measured sm120 TP1 rel-L2/cosine for weight-smoothed DQ (768x384 weight): int4 0.123, nvfp4 0.117,
-  fp8 0.031, w4a8 0.092, w6a6 0.033, w1a4 0.431, w2a4 0.243, w3a4 0.172. Splitting the same math
-  across two ranks may only shift these by measurement noise.
+  The gate compares each TP2 colwise rank against the TP1 reference measured in the same run
+  (`tp1_rel_l2`/`tp1_cosine`) and allows 5% extra rel-L2 plus a 0.005 cosine drop for
+  rank-local quantization noise. Rank-32 reference measurements for the 384->768 layer at
+  sm120 are TP1 fp8 0.0334/0.9994, w4a8 0.0989/0.9951, w6a6 0.0354/0.9994, w1a4
+  0.4608/0.8877, w2a4 0.2626/0.9653, w3a4 0.1860/0.9827, and TP2 col/row stays within ~2%
+  rel-L2 of those (for example TP2 col w1a4 0.4418/0.8973); the per-family TP1 references at
+  the rotated matrix ranks are recorded in the PR evidence table.
   """
 
   ranks = _family_ranks()
