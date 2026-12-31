@@ -980,7 +980,7 @@ def compute_local_weight_span(
 
   normalized = _normalize_svdq_precision(precision)
   span_dtype = math_dtype if normalized in ("int4", "nvfp4") else torch.float32
-  if weight.ndim != 2 or weight.shape[0] == 0:
+  if weight.ndim != 2 or weight.numel() == 0:
     raise ValueError("compute_local_weight_span requires a non-empty 2-D weight slab, got shape "
                      f"{tuple(weight.shape)}.")
   resolved_device = weight.device if device is None else device
@@ -995,7 +995,7 @@ def _compute_weight_span(
   math_dtype: torch.dtype,
   colwise_tp_group: dist.ProcessGroup | None = None,
   *,
-  precision: str = "int4",
+  precision: str,
 ) -> torch.Tensor:
   return compute_local_weight_span(
     weight,
@@ -1010,6 +1010,7 @@ def _resolve_svdq_smooth_scale(
   weight: torch.Tensor,
   activation_span: torch.Tensor | None,
   *,
+  precision: str,
   quant_mode: str,
   smooth_strategy: str,
   in_features: int,
@@ -1028,6 +1029,7 @@ def _resolve_svdq_smooth_scale(
 
   :param weight: Floating-point weight matrix on the target device.
   :param activation_span: Optional per-input-channel activation maxima.
+  :param precision: Required SVDQ precision spelling; it selects the weight-span reduction dtype.
   :param quant_mode: Either `"ptq"` or `"dq"`.
   :param smooth_strategy: Smoothing strategy used to derive the returned scale.
   :param in_features: Logical input width of the source linear layer.
@@ -1056,7 +1058,7 @@ def _resolve_svdq_smooth_scale(
   def resolve_weight_span() -> torch.Tensor:
     if precomputed_weight_span is not None:
       return precomputed_weight_span.to(device=device, dtype=math_dtype)
-    return _compute_weight_span(weight, math_dtype, colwise_tp_group)
+    return _compute_weight_span(weight, math_dtype, colwise_tp_group, precision=precision)
 
   if smooth_strategy == "weight":
     if quant_mode != "dq":
@@ -1415,6 +1417,7 @@ def _quantize_from_activation_span(
   smooth_scale = _resolve_svdq_smooth_scale(
     weight,
     activation_span,
+    precision=precision,
     quant_mode=quant_mode,
     smooth_strategy=smooth_strategy,
     in_features=local_in_features,

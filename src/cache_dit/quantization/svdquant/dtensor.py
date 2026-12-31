@@ -462,7 +462,7 @@ class SVDQW4A4ShardLinear(SVDQW4A4Linear):
     """Collect a full CPU state_dict for save and report whether this rank writes."""
 
     return gather_padded_svdq_state_dict(self,
-                                         family="w4a4",
+                                         family=self._svdq_shard_family,
                                          mode="colwise" if self._tp_spec.is_colwise else "rowwise",
                                          tp_size=self._tp_spec.tp_size,
                                          tp_rank=self._tp_spec.tp_rank,

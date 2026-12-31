@@ -2139,7 +2139,10 @@ def _resolve_few_shot_smooth_scales(
     colwise_tp_group = (target_module.runtime.tp_group
                         if _is_tp_linear(target_module, "ColumnParallelLinear")
                         and target_module.runtime.tp_size > 1 else None)
-    weight_span = _compute_weight_span(weight, math_dtype, colwise_tp_group)
+    weight_span = _compute_weight_span(weight,
+                                       math_dtype,
+                                       colwise_tp_group,
+                                       precision=context.precision)
     smooth_scale, smooth_scale_orig = _apply_few_shot_relaxation(
       activation_span,
       weight_span,

@@ -293,7 +293,7 @@ def _run_case(case: dict, rank: int, world: int, mesh, group, out_dir: str) -> d
   smooth_info = {}
   for layer in case["layers"]:
     if layer["shard"] == "col":
-      inner = _inner_linear(quantized, layer["name"])
+      inner = _inner_linear(quantized, _layer_plan_key(case, layer))
       smooth = getattr(inner, "smooth_factor", None)
       if smooth is None:
         continue

@@ -1799,6 +1799,7 @@ def test_svdq_dq_weight_and_weight_inv_bias_difficulty_in_opposite_directions() 
   weight_smooth = svdq_quantizer._resolve_svdq_smooth_scale(
     weight,
     None,
+    precision="int4",
     quant_mode="dq",
     smooth_strategy="weight",
     in_features=linear.in_features,
@@ -1810,6 +1811,7 @@ def test_svdq_dq_weight_and_weight_inv_bias_difficulty_in_opposite_directions() 
   weight_inv_smooth = svdq_quantizer._resolve_svdq_smooth_scale(
     weight,
     None,
+    precision="int4",
     quant_mode="dq",
     smooth_strategy="weight_inv",
     in_features=linear.in_features,

@@ -612,11 +612,16 @@ def test_weight_span_requires_precision_and_keeps_family_dtype_rule() -> None:
   for precision in ("fp8", "w8a8", "w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4"):
     span = compute_local_weight_span(weight, precision=precision, math_dtype=math_dtype)
     assert span.dtype == torch.float32
-  # The W4A4-only helper keeps its pre-existing `math_dtype` reduction rule.
-  assert _compute_weight_span(weight, math_dtype).dtype == math_dtype
+  # The internal wrapper requires explicit precision and applies the same family dtype rule.
+  assert _compute_weight_span(weight, math_dtype, precision="int4").dtype == math_dtype
+  assert _compute_weight_span(weight, math_dtype, precision="w6a6").dtype == torch.float32
   with pytest.raises(TypeError):
     compute_local_weight_span(weight, math_dtype=math_dtype)
+  with pytest.raises(TypeError):
+    _compute_weight_span(weight, math_dtype)
   with pytest.raises(ValueError, match="non-empty"):
     compute_local_weight_span(torch.empty(0, 16), precision="int4")
+  with pytest.raises(ValueError, match="non-empty"):
+    compute_local_weight_span(torch.empty(16, 0), precision="w4a8")
   with pytest.raises(ValueError, match="non-empty"):
     compute_local_weight_span(torch.empty(16), precision="int4")

@@ -353,16 +353,24 @@ def _launch_worker_failure(tmp_path: Path, cases: list[dict], world: int, tag: s
     if not torchrun.is_file():
       pytest.skip("The current interpreter's torchrun binary is unavailable.")
     env["CUDA_VISIBLE_DEVICES"] = visible
-    command = [
-      str(torchrun), f"--nproc_per_node={world}", f"--master_port={_free_port()}",
-      str(_WORKER)
-    ]
   else:
     env["CUDA_VISIBLE_DEVICES"] = os.getenv("CACHE_DIT_SVDQ_TP_TEST_CUDA_VISIBLE_DEVICES_SINGLE",
                                             "0")
-    command = [sys.executable, str(_WORKER)]
-  _clear_results(out_dir, world)
-  completed = _run_guarded(command, env)
+  attempts = 4 if world > 1 else 1
+  for attempt in range(attempts):
+    _clear_results(out_dir, world)
+    if world > 1:
+      command = [
+        str(torchrun), f"--nproc_per_node={world}", f"--master_port={_free_port()}",
+        str(_WORKER)
+      ]
+    else:
+      command = [sys.executable, str(_WORKER)]
+    completed = _run_guarded(command, env)
+    if completed.returncode == 0 or attempt == attempts - 1:
+      break
+    if "EADDRINUSE" not in completed.stderr + completed.stdout:
+      break
   assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
   errors = []
   for rank in range(world):
@@ -763,3 +771,30 @@ def test_svdq_runtime_tp2_root_linear_paths(tmp_path: Path) -> None:
     tag="native-root",
   )
   assert "apply_tensor_parallel_plan" in failure or "bare root" in failure
+
+
+@needs_two_svdq_gpus
+def test_svdq_runtime_tp2_w4a8_nonzero_rank(tmp_path: Path) -> None:
+  """Online TP2 W4A8 at non-zero rank 32 works for native/legacy, col/row and all smooth modes."""
+  combos = [("dq", "identity"), ("dq", "weight"), ("dq", "weight_inv"), ("ptq", "activation")]
+  cases = []
+  for impl in ("native", "legacy"):
+    for shard in ("col", "row"):
+      for mode, smooth in combos:
+        cases.append(
+          _single_layer_case(
+            f"w4a8-{impl}-{shard}-{mode}-{smooth}-r32",
+            impl,
+            "w4a8",
+            rank=32,
+            mode=mode,
+            smooth=smooth,
+            shard=shard,
+            in_features=384,
+            out_features=768,
+            bias=not (smooth == "weight_inv"),
+            save=True,
+          ))
+  results = _launch_worker(tmp_path, cases, world=2, tag="w4a8-r32")
+  for case in cases:
+    _assert_case(results, case, 2, max_rel_l2=0.25, min_cosine=0.95)
