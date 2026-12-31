@@ -1,16 +1,17 @@
 # Shared CPU test dependency installer with base site-packages reuse across runs and PRs.
 # Optional `einops` / `accelerate` inputs cover non-minimal lanes; minimal lanes leave them 'false'.
-# Inner step ids and outputs (meta, restore_site_packages, verify_restored, full_install) are local
+# Inner step ids and outputs (meta, restore_site_packages, verify_restored, full_install,
+# verify_pytest) are local
 # to this composite action and are NOT exposed in calling jobs' `steps` context (declare `outputs:`
 # on this action if a caller ever needs them). Callers that gate later steps on install success must
 # put `id: install_deps` on the calling `uses:` step and check `steps.install_deps.outcome`.
 # `restore-keys` is an intentional prefix match: `-U` on the non-exact branch upgrades versions on
 # top of a restored prefix cache, but does not remove packages deleted from pyproject.toml.
-# Exact-hit verification (isolated venv with pre-existing editable cache_dit, then bin/pytest and
-# bin/cache-dit-* removed to mimic purelib/platlib-only restore): the two exact-hit commands below
-# rebuild bin/pytest, bin/py.test and all four bin/cache-dit-* entry points in ~3s (pip always
-# rebuilds and reinstalls local path `-e .`), and force-reinstall on pytest is required because
-# plain `pip install` skips already-satisfied packages and never recreates missing bin/ scripts.
+# Entry-point rebuild: only site-packages is archived (bin/ is not). Both the exact-hit refresh
+# and `full_install` (cold misses AND prefix restores, where `cache-hit` is 'false') must therefore
+# force-reinstall pytest so bin/pytest and bin/py.test are rebuilt; plain `pip install -U` skips
+# already-satisfied pytest in restored site-packages and leaves bin/pytest missing (exit 127).
+# Editable `pip install -e .` always reinstalls and rebuilds all bin/cache-dit-* entry points.
 name: Install CPU test dependencies
 description: >-
   Install CPU-only torch, pytest>=9.1, build tools and cache-dit with site-packages
@@ -80,13 +81,22 @@ runs:
       shell: bash
       run: |
         python -m pip install -U pip
-        python -m pip install -U "pytest>=9.1"
+        python -m pip install -U --force-reinstall "pytest>=9.1"
         python -m pip install -U torch torchvision --index-url https://download.pytorch.org/whl/cpu
         python -m pip install -U packaging wheel ninja cmake setuptools setuptools_scm
         python -m pip install -e . --no-build-isolation
 
+    - name: Verify pytest console script is available
+      id: verify_pytest
+      shell: bash
+      run: |
+        SCRIPTS="$(python -c 'import sysconfig; print(sysconfig.get_paths()["scripts"])')"
+        test -x "$SCRIPTS/pytest" || { echo "::error::bin/pytest missing or not executable at $SCRIPTS after install"; exit 1; }
+        "$SCRIPTS/pytest" --version
+        pytest --version
+
     - name: Save base site-packages cache
-      if: ${{ success() && github.event_name != 'pull_request' && steps.full_install.outcome == 'success' }}
+      if: ${{ success() && github.event_name != 'pull_request' && steps.full_install.outcome == 'success' && steps.verify_pytest.outcome == 'success' }}
       uses: actions/cache/save@v4
       with:
         path: ${{ steps.meta.outputs.site-packages }}
