@@ -229,3 +229,84 @@ def test_compile_vae_disables_cudagraphs_for_tiled_or_sliced_vae(
       compile_vae(pipe, mode="reduce-overhead")
     assert all(c.kwargs["mode"] is None and c.kwargs["options"] == {"triton.cudagraphs": False}
                for c in mock_r.call_args_list)
+
+
+@pytest.mark.parametrize("torch_version,capture_scalar_outputs", [
+  ("2.8.0", False),
+  ("2.9.0+cu128", False),
+  ("2.10.0rc1", False),
+  ("2.10.0", True),
+  ("2.10.0+cu132", True),
+  ("2.12.0", True),
+  ("2.15.0+cu132", True),
+])
+def test_ulysses_anything_capture_scalar_outputs_gate_follows_pep440_versions(
+  monkeypatch,
+  torch_version,
+  capture_scalar_outputs,
+) -> None:
+  # `>= 2.10.0` must be a PEP 440 comparison: local tags (+cu132) stay on the release
+  # side while 2.9.0+cu128 and 2.10.0rc1 stay below it.
+  monkeypatch.setattr(torch, "__version__", torch_version)
+  fake = SimpleNamespace(triton=SimpleNamespace(), graph_partition=True)
+  monkeypatch.setitem(sys.modules, "torch._inductor.config", fake)
+  monkeypatch.setattr(torch._inductor, "config", fake)
+  with torch._dynamo.config.patch(capture_scalar_outputs=False):
+    set_compile_configs(ulysses_anything=True, descent_tuning=False)
+    assert torch._dynamo.config.capture_scalar_outputs is capture_scalar_outputs
+
+
+@pytest.mark.parametrize("torch_version,override,expected", [
+  ("2.8.0", True, True),
+  ("2.15.0+cu132", False, False),
+])
+def test_ulysses_anything_capture_scalar_outputs_explicit_override_wins(
+  monkeypatch,
+  torch_version,
+  override,
+  expected,
+) -> None:
+  monkeypatch.setattr(torch, "__version__", torch_version)
+  fake = SimpleNamespace(triton=SimpleNamespace(), graph_partition=True)
+  monkeypatch.setitem(sys.modules, "torch._inductor.config", fake)
+  monkeypatch.setattr(torch._inductor, "config", fake)
+  with torch._dynamo.config.patch(capture_scalar_outputs=not expected):
+    set_compile_configs(ulysses_anything=True,
+                        capture_scalar_outputs=override,
+                        descent_tuning=False)
+    assert torch._dynamo.config.capture_scalar_outputs is expected
+
+
+@pytest.mark.parametrize("diffusers_version,legacy_plan", [
+  ("0.36.0", True),
+  ("0.36.0.dev0", True),
+  ("0.36.1", False),
+  ("0.37.0", False),
+  ("0.40.0", False),
+])
+def test_qwen_image_cp_plan_gate_follows_pep440_versions(
+  monkeypatch,
+  diffusers_version,
+  legacy_plan,
+) -> None:
+  import diffusers
+
+  from cache_dit.distributed.transformers.qwen_image import QwenImageContextParallelismPlanner
+
+  # `diffusers <= 0.36.0` selects the legacy root-level plan; newer releases shard
+  # block zero and per-block text masks (diffusers PR #12702). Prereleases such as
+  # 0.36.0.dev0 sort below 0.36.0 under PEP 440, so they keep the legacy plan.
+  monkeypatch.setattr(diffusers, "__version__", diffusers_version)
+  config = SimpleNamespace(ring_size=1, ulysses_async=False)
+  plan = QwenImageContextParallelismPlanner()._apply(parallelism_config=config)
+  if legacy_plan:
+    assert set(plan) == {"", "pos_embed", "proj_out"}
+    assert set(plan[""]) == {
+      "hidden_states",
+      "encoder_hidden_states",
+      "encoder_hidden_states_mask",
+    }
+  else:
+    assert set(plan) == {"transformer_blocks.0", "transformer_blocks.*", "pos_embed", "proj_out"}
+    assert set(plan["transformer_blocks.0"]) == {"hidden_states", "encoder_hidden_states"}
+    assert set(plan["transformer_blocks.*"]) == {"encoder_hidden_states_mask"}

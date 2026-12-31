@@ -1,5 +1,6 @@
 import torch
 import torch.distributed as dist
+from packaging.version import Version
 from typing import Optional
 from ..envs import ENV
 from ..platforms import current_platform
@@ -76,7 +77,8 @@ def set_compile_configs(
         # Graph break from `Tensor.item()`, consider setting:
         # torch._dynamo.config.capture_scalar_outputs = True
         if ulysses_anything:
-          capture_scalar_outputs = True if torch.__version__ >= "2.10.0" else False
+          # PEP 440 comparison: string ordering would rank "2.9.0+cu128" above "2.10.0".
+          capture_scalar_outputs = Version(torch.__version__) >= Version("2.10.0")
           if capture_scalar_outputs:
             logger.info("Ulysses Anything Attention is enabled. "
                         "Auto set capture_scalar_outputs as True "
