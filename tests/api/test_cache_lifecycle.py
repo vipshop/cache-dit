@@ -15,6 +15,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import types
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -3811,3 +3813,284 @@ def test_find_match_blocks_all_empty_modulelists_raises_readable_value_error():
   assert str(excinfo.value).endswith("Empty ModuleList attributes were ignored: blocks.")
   warn_msgs = [r.getMessage() for r in records]
   assert warn_msgs == ["Ignoring empty ModuleList attributes during block matching: blocks."]
+
+
+# R14: Ray wrapper teardown restores local state when actor shutdown fails.
+
+
+class _RayTeardownSource:
+  """Stand-in for the main-process transformer, recording `.to(device)` restores."""
+
+  def __init__(self):
+    self.moves = []
+
+  def to(self, device):
+    self.moves.append(device)
+    return self
+
+
+class _RayTeardownPipe:
+  """Minimal callable whose class `enable_ray_pipeline_parallelism` swaps."""
+
+  def __call__(self, value):
+    return ("original", value)
+
+
+class _RayShutdownActor:
+  """Fake Ray actor whose `shutdown.remote()` returns a reference token."""
+
+  def __init__(self, name):
+    self.name = name
+    self.shutdown_remote_calls = 0
+    self.shutdown = SimpleNamespace(remote=self._shutdown_remote)
+
+  def _shutdown_remote(self):
+    self.shutdown_remote_calls += 1
+    return f"ref:{self.name}"
+
+
+def _ray_parallel_config():
+  from cache_dit import ParallelismConfig
+
+  return ParallelismConfig(ulysses_size=2, use_ray=True)
+
+
+@pytest.fixture
+def ray_engine_module(monkeypatch):
+  """Import `cache_dit.ray.engine` without requiring the optional `ray` package."""
+
+  if importlib.util.find_spec("ray") is None:
+    monkeypatch.setitem(sys.modules, "ray", types.ModuleType("ray"))
+  from cache_dit.ray import engine as ray_engine
+
+  return ray_engine
+
+
+@pytest.fixture
+def fake_ray_engines(ray_engine_module, monkeypatch):
+  """Swap the engine classes so wrapper enable/disable never starts a Ray cluster."""
+
+  state = {"fail_shutdown": True, "created": []}
+
+  class _FakeEngine:
+
+    def __init__(self, *args, **kwargs):
+      self.world_size = 2
+      self.shutdown_calls = 0
+      state["created"].append(self)
+
+    def shutdown(self):
+      self.shutdown_calls += 1
+      if state["fail_shutdown"]:
+        raise RuntimeError("RayActorError: worker died (OOM)")
+
+  monkeypatch.setattr(ray_engine_module, "RayParallelEngine", _FakeEngine)
+  monkeypatch.setattr(ray_engine_module, "RayPipelineEngine", _FakeEngine)
+  return state
+
+
+def _ray_parallel_engine_stub(ray_engine_module, *, actors, timeout=None, auto_shutdown=True):
+  engine = object.__new__(ray_engine_module.RayParallelEngine)
+  engine._actors = list(actors)
+  engine.parallelism_config = SimpleNamespace(ray_shutdown_timeout_s=timeout,
+                                              ray_auto_shutdown=auto_shutdown)
+  engine._ray_initialized_by_engine = True
+  engine._source_transformer = None
+  engine._source_device = None
+  engine._transfer_dir = None
+  return engine
+
+
+def test_ray_module_disable_restores_the_transformer_after_engine_shutdown_error(fake_ray_engines):
+  from cache_dit.ray import wrapper
+
+  transformer = _transformer()
+  hidden_states = torch.ones(1, 4, 8)
+  encoder_hidden_states = torch.ones(1, 4, 8)
+  with torch.no_grad():
+    expected = transformer(hidden_states=hidden_states,
+                           encoder_hidden_states=encoder_hidden_states,
+                           return_dict=False)
+  original_forward = transformer.forward
+  original_to = transformer.to
+  config = _ray_parallel_config()
+
+  assert wrapper.enable_ray_module_parallelism(transformer, config) is transformer
+  assert getattr(transformer, "_cache_dit_ray_enabled", False)
+  engine = fake_ray_engines["created"][-1]
+  assert transformer._cache_dit_ray_engine is engine
+
+  with _capture_logger_records(wrapper.logger) as records:
+    wrapper.disable_ray_module_parallelism(transformer)
+
+  assert engine.shutdown_calls == 1
+  messages = [r.getMessage() for r in records]
+  assert any("worker died (OOM)" in message for message in messages), messages
+  # A failed engine shutdown must not leak any wrapper state or the proxied methods.
+  assert not hasattr(transformer, "_cache_dit_ray_enabled")
+  assert not hasattr(transformer, "_cache_dit_ray_engine")
+  assert not hasattr(transformer, "_cache_dit_ray_original_forward")
+  assert not hasattr(transformer, "_cache_dit_ray_original_to")
+  assert transformer.forward == original_forward
+  assert transformer.to == original_to
+  with torch.no_grad():
+    restored = transformer(hidden_states=hidden_states,
+                           encoder_hidden_states=encoder_hidden_states,
+                           return_dict=False)
+  assert torch.equal(restored, expected)
+
+  # The restored transformer must be enable-able again instead of being skipped.
+  with _capture_logger_records(wrapper.logger) as records:
+    wrapper.enable_ray_module_parallelism(transformer, config)
+  assert [m for m in (r.getMessage() for r in records) if "already enabled" in m] == []
+  assert len(fake_ray_engines["created"]) == 2
+  assert transformer._cache_dit_ray_engine is fake_ray_engines["created"][-1]
+  assert getattr(transformer, "_cache_dit_ray_enabled", False)
+  wrapper.disable_ray_module_parallelism(transformer)
+  assert not hasattr(transformer, "_cache_dit_ray_enabled")
+
+
+def test_ray_pipeline_disable_restores_the_class_after_engine_shutdown_error(fake_ray_engines):
+  from cache_dit.ray import wrapper
+
+  pipe = _RayTeardownPipe()
+  original_class = pipe.__class__
+  config = _ray_parallel_config()
+  wrapper.enable_ray_pipeline_parallelism(pipe, config)
+  engine = fake_ray_engines["created"][-1]
+  assert pipe.__class__ is not original_class
+  assert getattr(pipe, "_cache_dit_ray_pipeline_enabled", False)
+  assert pipe._cache_dit_ray_pipeline_engine is engine
+
+  with _capture_logger_records(wrapper.logger) as records:
+    wrapper.disable_ray_pipeline_parallelism(pipe)
+
+  assert engine.shutdown_calls == 1
+  assert any("worker died (OOM)" in r.getMessage() for r in records)
+  assert pipe.__class__ is original_class
+  assert not hasattr(pipe, "_cache_dit_ray_pipeline_enabled")
+  assert not hasattr(pipe, "_cache_dit_ray_pipeline_engine")
+  assert not hasattr(pipe, "_cache_dit_ray_pipeline_original_class")
+  assert pipe("x") == ("original", "x")
+
+  with _capture_logger_records(wrapper.logger) as records:
+    wrapper.enable_ray_pipeline_parallelism(pipe, config)
+  assert [m for m in (r.getMessage() for r in records) if "already enabled" in m] == []
+  assert pipe.__class__ is not original_class
+  assert len(fake_ray_engines["created"]) == 2
+  wrapper.disable_ray_pipeline_parallelism(pipe)
+  assert pipe.__class__ is original_class
+
+
+def test_ray_disable_normal_shutdown_keeps_a_quiet_and_idempotent_restore(fake_ray_engines):
+  from cache_dit.ray import wrapper
+
+  fake_ray_engines["fail_shutdown"] = False
+  config = _ray_parallel_config()
+  transformer = _transformer()
+  wrapper.enable_ray_module_parallelism(transformer, config)
+  engine = fake_ray_engines["created"][-1]
+  with _capture_logger_records(wrapper.logger) as records:
+    wrapper.disable_ray_module_parallelism(transformer)
+  assert engine.shutdown_calls == 1
+  assert [r for r in records if r.levelno >= logging.WARNING] == []
+  assert not _cache_dit_attributes(transformer)
+  wrapper.disable_ray_module_parallelism(transformer)
+  assert engine.shutdown_calls == 1
+
+  pipe = _RayTeardownPipe()
+  original_class = pipe.__class__
+  wrapper.enable_ray_pipeline_parallelism(pipe, config)
+  pipe_engine = fake_ray_engines["created"][-1]
+  with _capture_logger_records(wrapper.logger) as records:
+    wrapper.disable_ray_pipeline_parallelism(pipe)
+  assert pipe_engine.shutdown_calls == 1
+  assert pipe.__class__ is original_class
+  assert [r for r in records if r.levelno >= logging.WARNING] == []
+  wrapper.disable_ray_pipeline_parallelism(pipe)
+  assert pipe_engine.shutdown_calls == 1
+
+
+def test_ray_parallel_engine_shutdown_cleans_up_after_actor_error(ray_engine_module, monkeypatch):
+  killed = []
+  shutdown = mock.Mock()
+  get = mock.Mock(side_effect=RuntimeError("RayActorError: worker died (OOM)"))
+  fake_ray = SimpleNamespace(get=get, kill=killed.append, shutdown=shutdown)
+  monkeypatch.setattr(ray_engine_module, "ray", fake_ray)
+  monkeypatch.setattr(ray_engine_module, "maybe_empty_cache", lambda: None)
+  actors = [_RayShutdownActor("rank0"), _RayShutdownActor("rank1")]
+  source = _RayTeardownSource()
+  engine = _ray_parallel_engine_stub(ray_engine_module, actors=actors, timeout=None)
+  engine._source_transformer = source
+  engine._source_device = torch.device("cuda", 0)
+
+  with pytest.raises(RuntimeError, match="worker died"):
+    engine.shutdown()
+
+  # timeout=None keeps the original unbounded wait over every shutdown reference.
+  assert get.call_args.args[0] == ["ref:rank0", "ref:rank1"]
+  assert killed == actors
+  assert engine._actors == []
+  shutdown.assert_called_once_with()
+  assert engine._ray_initialized_by_engine is False
+  assert source.moves == [torch.device("cuda", 0)]
+  assert engine._source_device is None
+
+
+def test_ray_parallel_engine_shutdown_timeout_kills_pending_actors(ray_engine_module, monkeypatch):
+  actors = [_RayShutdownActor("rank0"), _RayShutdownActor("rank1")]
+  killed = []
+  wait = mock.Mock(return_value=(["ref:rank0"], ["ref:rank1"]))
+  get = mock.Mock(return_value=["ok"])
+  fake_ray = SimpleNamespace(get=get, kill=killed.append, wait=wait, shutdown=mock.Mock())
+  monkeypatch.setattr(ray_engine_module, "ray", fake_ray)
+  engine = _ray_parallel_engine_stub(ray_engine_module,
+                                     actors=actors,
+                                     timeout=0.5,
+                                     auto_shutdown=False)
+
+  with _capture_logger_records(ray_engine_module.logger) as records:
+    engine.shutdown()
+
+  wait.assert_called_once_with(["ref:rank0", "ref:rank1"], num_returns=2, timeout=0.5)
+  assert get.call_args.args[0] == ["ref:rank0"]
+  assert killed == actors
+  assert engine._actors == []
+  fake_ray.shutdown.assert_not_called()
+  assert any("Timed out waiting for 1 Ray worker(s) to shutdown" in r.getMessage()
+             for r in records), [r.getMessage() for r in records]
+
+
+def test_ray_parallel_engine_shutdown_success_is_idempotent(ray_engine_module, monkeypatch,
+                                                            tmp_path):
+  actors = [_RayShutdownActor("rank0"), _RayShutdownActor("rank1")]
+  killed = []
+  get = mock.Mock(return_value=["ok", "ok"])
+  shutdown = mock.Mock()
+  fake_ray = SimpleNamespace(get=get, kill=killed.append, shutdown=shutdown)
+  monkeypatch.setattr(ray_engine_module, "ray", fake_ray)
+  monkeypatch.setattr(ray_engine_module, "maybe_empty_cache", lambda: None)
+  source = _RayTeardownSource()
+  transfer_dir = tmp_path / "ray-transfer"
+  transfer_dir.mkdir()
+  (transfer_dir / "transformer.safetensors").write_bytes(b"weights")
+  engine = _ray_parallel_engine_stub(ray_engine_module, actors=actors, timeout=None)
+  engine._source_transformer = source
+  engine._source_device = torch.device("cuda", 1)
+  engine._transfer_dir = transfer_dir
+
+  engine.shutdown()
+
+  assert [actor.shutdown_remote_calls for actor in actors] == [1, 1]
+  assert killed == actors
+  assert engine._actors == []
+  shutdown.assert_called_once_with()
+  assert source.moves == [torch.device("cuda", 1)]
+  assert engine._source_device is None
+  assert not transfer_dir.exists()
+  assert engine._transfer_dir is None
+
+  engine.shutdown()
+  assert len(killed) == 2
+  shutdown.assert_called_once_with()
+  assert source.moves == [torch.device("cuda", 1)]

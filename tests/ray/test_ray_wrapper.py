@@ -506,6 +506,118 @@ def test_ray_engine_shutdown_cleans_up_after_actor_error() -> None:
   assert engine._actors == []
 
 
+def _bare_parallel_engine(actors, *, timeout=None, auto_shutdown=True):
+  from cache_dit.ray.engine import RayParallelEngine
+
+  engine = object.__new__(RayParallelEngine)
+  engine._actors = list(actors)
+  engine.parallelism_config = SimpleNamespace(ray_shutdown_timeout_s=timeout,
+                                              ray_auto_shutdown=auto_shutdown)
+  engine._ray_initialized_by_engine = True
+  engine._source_transformer = None
+  engine._source_device = None
+  engine._transfer_dir = None
+  return engine
+
+
+def _shutdown_actors() -> list[SimpleNamespace]:
+  return [
+    SimpleNamespace(shutdown=SimpleNamespace(remote=lambda: "rank0")),
+    SimpleNamespace(shutdown=SimpleNamespace(remote=lambda: "rank1")),
+  ]
+
+
+def test_ray_parallel_engine_shutdown_cleans_up_after_actor_error() -> None:
+  engine = _bare_parallel_engine(_shutdown_actors())
+  with (patch("cache_dit.ray.engine.ray.get",
+              side_effect=RuntimeError("RayActorError: worker died (OOM)")) as
+        get, patch("cache_dit.ray.engine.ray.kill") as
+        kill, patch("cache_dit.ray.engine.ray.shutdown") as shutdown):
+    with pytest.raises(RuntimeError, match="worker died"):
+      engine.shutdown()
+  get.assert_called_once_with(["rank0", "rank1"])
+  assert kill.call_count == 2
+  shutdown.assert_called_once_with()
+  assert engine._actors == []
+  assert engine._ray_initialized_by_engine is False
+
+
+def test_ray_parallel_engine_shutdown_timeout_kills_pending_actors() -> None:
+  engine = _bare_parallel_engine(_shutdown_actors(), timeout=1.0, auto_shutdown=False)
+  with (patch("cache_dit.ray.engine.ray.wait", return_value=(["rank0"], ["rank1"])) as
+        wait, patch("cache_dit.ray.engine.ray.get",
+                    return_value=["ok"]) as get, patch("cache_dit.ray.engine.ray.kill") as
+        kill, patch("cache_dit.ray.engine.ray.shutdown") as shutdown):
+    engine.shutdown()
+  wait.assert_called_once_with(["rank0", "rank1"], num_returns=2, timeout=1.0)
+  get.assert_called_once_with(["rank0"])
+  assert kill.call_count == 2
+  shutdown.assert_not_called()
+  assert engine._actors == []
+
+
+def test_ray_parallel_engine_shutdown_success_is_idempotent(tmp_path: Path) -> None:
+
+  class _Source:
+
+    def __init__(self) -> None:
+      self.moves = []
+
+    def to(self, device):
+      self.moves.append(device)
+      return self
+
+  source = _Source()
+  transfer_dir = tmp_path / "transfer"
+  transfer_dir.mkdir()
+  (transfer_dir / "transformer.safetensors").write_bytes(b"weights")
+  engine = _bare_parallel_engine(_shutdown_actors())
+  engine._source_transformer = source
+  engine._source_device = torch.device("cuda", 0)
+  engine._transfer_dir = transfer_dir
+  with (patch("cache_dit.ray.engine.ray.get", return_value=["ok", "ok"]),
+        patch("cache_dit.ray.engine.ray.kill") as kill, patch("cache_dit.ray.engine.ray.shutdown")
+        as shutdown, patch("cache_dit.ray.engine.maybe_empty_cache") as empty_cache):
+    engine.shutdown()
+    assert kill.call_count == 2
+    shutdown.assert_called_once_with()
+    assert source.moves == [torch.device("cuda", 0)]
+    assert engine._source_device is None
+    assert not transfer_dir.exists()
+    assert engine._transfer_dir is None
+    empty_cache.assert_called_once_with()
+    engine.shutdown()
+  assert kill.call_count == 2
+  shutdown.assert_called_once_with()
+  assert source.moves == [torch.device("cuda", 0)]
+
+
+def test_ray_wrapper_recovers_after_a_dead_worker_shutdown_error() -> None:
+  """A worker dying outside cache-dit must not leave the wrapper stuck enabled."""
+  hidden_states = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+  transformer = _toy_transformer()
+  baseline = transformer(hidden_states)
+  config = _toy_parallel_config()
+  cache_dit.enable_cache(transformer, parallelism_config=config)
+  engine = transformer._cache_dit_ray_engine
+  ray.kill(engine._actors[0], no_restart=True)
+
+  cache_dit.disable_cache(transformer)
+
+  assert not hasattr(transformer, "_cache_dit_ray_enabled")
+  assert not hasattr(transformer, "_cache_dit_ray_engine")
+  assert not hasattr(transformer, "_cache_dit_ray_original_forward")
+  assert not hasattr(transformer, "_cache_dit_ray_original_to")
+  torch.testing.assert_close(transformer(hidden_states), baseline)
+
+  cache_dit.enable_cache(transformer, parallelism_config=config)
+  assert getattr(transformer, "_cache_dit_ray_enabled", False)
+  assert transformer._cache_dit_ray_engine is not engine
+  torch.testing.assert_close(transformer(hidden_states), baseline)
+  cache_dit.disable_cache(transformer)
+  assert not hasattr(transformer, "_cache_dit_ray_enabled")
+
+
 def test_ray_worker_materializes_generator_spec() -> None:
   from cache_dit.ray.worker import RayPipelineWorker
 
