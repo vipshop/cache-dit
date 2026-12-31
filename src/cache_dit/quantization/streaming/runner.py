@@ -29,7 +29,6 @@ from ..serialization import (
   component_checkpoint_dir,
 )
 from .binding import (
-  SUPPORTED_NATIVE_QUANT_TYPES,
   ComponentBinding,
   CopyJob,
   LinearJob,
@@ -56,6 +55,7 @@ from .magi2 import (
 )
 from .support import (
   SUPPORTED_STREAMING_DESCRIPTION,
+  streaming_dtype_error,
   streaming_quant_supported,
 )
 from .svdq import (
@@ -63,8 +63,9 @@ from .svdq import (
   SVDQ_STREAMING_FORMAT_VERSION,
   SvdqJobContext,
   colwise_spans_digest,
-  compute_svdq_colwise_weight_span,
+  local_svdq_colwise_weight_span,
   quantize_svdq_local_linear,
+  reduce_svdq_colwise_weight_span,
   svdq_colwise_span_spec,
   svdq_entry_manifest_view,
   svdq_quant_type_details,
@@ -432,7 +433,7 @@ def _validate_exact_target_components(
 
 def _validate_streaming_runtime(args: Any) -> tuple[torch.dtype, int]:
   if getattr(args, "torch_dtype", "bfloat16") != "bfloat16":
-    raise ValueError("Streaming conversion requires --torch-dtype bfloat16.")
+    raise ValueError(streaming_dtype_error(getattr(args, "torch_dtype", "bfloat16")))
   shard_size = getattr(args, "streaming_output_shard_size", None)
   if shard_size is None:
     shard_size = DEFAULT_STREAMING_SHARD_SIZE
@@ -445,9 +446,8 @@ def _validate_streaming_config(config: QuantizeConfig) -> None:
   if config.backend is None or getattr(config.backend, "name", str(config.backend)) != "CACHE_DIT":
     raise ValueError(f"Streaming conversion requires backend='cache_dit', got "
                      f"{getattr(config.backend, 'name', config.backend)!r}.")
-  if not config.is_svdq() and config.quant_type not in SUPPORTED_NATIVE_QUANT_TYPES:
-    raise ValueError(f"Streaming conversion supports native FP8/NVFP4 quant types "
-                     f"{sorted(SUPPORTED_NATIVE_QUANT_TYPES)}, got {config.quant_type!r}.")
+  # `streaming_quant_supported` is the single source of truth for the accepted quant types, so a
+  # config rejected here can never be accepted by the CLI gates (or the other way round).
   kind = _serialization_kind(config)
   supported, reason = streaming_quant_supported(config, serialization_kind=kind)
   if not supported:
@@ -925,6 +925,48 @@ def _conversion_resource_report(
   }
 
 
+def _require_tp_group_success(
+  dist: Any,
+  colwise_tp_group: Any,
+  *,
+  label: str,
+  local_error: str | None,
+) -> None:
+  """Fail on every rank when any rank failed to prepare one colwise span input.
+
+  The status exchange reaches the whole TP group before any rank enters a span ``all_reduce``, so
+  a rank whose local read, shape check or allocation failed reports the failure to its peers
+  instead of leaving them blocked in a collective that can never complete.
+
+  :param dist: Initialized ``torch.distributed`` module, or ``None`` to import it on demand. A
+    missing module never skips the exchange while a TP group is present, so a caller that forgets
+    it cannot silently reintroduce the asymmetric-collective hang.
+  :param colwise_tp_group: TP process group, or ``None`` when no reduction is needed.
+  :param label: Phase label naming the component in the error message.
+  :param local_error: ``None`` when this rank prepared its input, else the error summary.
+  :raises RuntimeError: If this rank or any peer rank failed.
+  """
+
+  if colwise_tp_group is None:
+    if local_error is not None:
+      raise RuntimeError(f"Streaming conversion {label} failed: {local_error}")
+    return
+  module = dist
+  if module is None:
+    import torch.distributed
+
+    module = torch.distributed
+  if not module.is_initialized():
+    if local_error is not None:
+      raise RuntimeError(f"Streaming conversion {label} failed: {local_error}")
+    return
+  gathered: list[Any] = [None] * int(colwise_tp_group.size())
+  module.all_gather_object(gathered, {"error": local_error or ""}, group=colwise_tp_group)
+  errors = [f"rank{index}: {item['error']}" for index, item in enumerate(gathered) if item["error"]]
+  if errors:
+    raise RuntimeError(f"Streaming conversion {label} failed on " + "; ".join(errors))
+
+
 def _reduce_svdq_colwise_spans(
   *,
   bindings: Mapping[str, ComponentBinding],
@@ -932,18 +974,24 @@ def _reduce_svdq_colwise_spans(
   source_indexes: Mapping[str, Any],
   device: torch.device,
   colwise_tp_group: Any,
+  dist: Any = None,
 ) -> tuple[dict[tuple[str, str], torch.Tensor], dict[str, str], dict[str, dict[str, Any]]]:
   """MAX-reduce every colwise SVDQ layer's weight span once, before the conversion phase.
 
   The reduction runs for all components and all layers on every rank in a fixed order and never
-  consults per-rank journal state, so the collective sequence is rank-invariant. Each component's
-  spans are hashed in job order into the digest recorded in the journal.
+  consults per-rank journal state, so the collective sequence is rank-invariant. Each layer's
+  rank-local read and shape check happens first and its status is exchanged across the TP group
+  before the span ``all_reduce``, so a rank-local failure raises on every rank instead of
+  deadlocking the group. Each component's spans are hashed in job order into the digest recorded
+  in the journal.
 
   :param bindings: Component bindings keyed by component name.
   :param component_names: Component order used by the conversion.
   :param source_indexes: Source weight indexes keyed by component name.
   :param device: Device the span arithmetic runs on.
   :param colwise_tp_group: TP process group, or ``None`` for single-rank conversion.
+  :param dist: Initialized ``torch.distributed`` module of the TP group, or ``None`` to let the
+    status exchange import it on demand.
   :returns: ``(spans, digests, stats)`` keyed by ``(component, layer)``/component.
   """
 
@@ -954,30 +1002,48 @@ def _reduce_svdq_colwise_spans(
     binding = bindings[name]
     started = time.monotonic()
     reader = SourceReader(source_indexes[name])
+    label = f"svdq colwise weight span of component {name!r}"
     read_bytes = 0
     component_spans: list[tuple[str, torch.Tensor]] = []
     try:
-      for job in binding.jobs:
-        if not isinstance(job, LinearJob) or job.svdq_entry is None:
-          continue
-        span_spec = svdq_colwise_span_spec(job.svdq_entry, job.shard_mode)
-        if span_spec is None:
-          continue
-        precision, math_dtype = span_spec
-        read_bytes += reader.read_bytes(job.weight_source_key, job.weight_slices)
-        local_weight = reader.read(job.weight_source_key, job.weight_slices)
-        expected_shape = (int(job.local_shape[1]), int(job.local_shape[0]))
-        if tuple(local_weight.shape) != expected_shape:
-          raise ValueError(f"Source weight slices for SVDQ colwise layer {job.path!r} produced "
-                           f"shape {tuple(local_weight.shape)}, expected {expected_shape}.")
-        span = compute_svdq_colwise_weight_span(
-          local_weight.to(device=device, dtype=torch.bfloat16),
-          precision=precision,
-          math_dtype=math_dtype,
-          colwise_tp_group=colwise_tp_group,
-          device=device,
-        )
-        del local_weight
+      pending: list[tuple[LinearJob, str, torch.dtype]] = []
+      prepare_error: str | None = None
+      try:
+        for job in binding.jobs:
+          if not isinstance(job, LinearJob) or job.svdq_entry is None:
+            continue
+          span_spec = svdq_colwise_span_spec(job.svdq_entry, job.shard_mode)
+          if span_spec is None:
+            continue
+          pending.append((job, span_spec[0], span_spec[1]))
+      except Exception as exc:
+        prepare_error = f"{type(exc).__name__}: {exc}"
+      _require_tp_group_success(dist,
+                                colwise_tp_group,
+                                label=f"{label} plan",
+                                local_error=prepare_error)
+      for job, precision, math_dtype in pending:
+        local_error = None
+        local_span: torch.Tensor | None = None
+        try:
+          read_bytes += reader.read_bytes(job.weight_source_key, job.weight_slices)
+          local_weight = reader.read(job.weight_source_key, job.weight_slices)
+          expected_shape = (int(job.local_shape[1]), int(job.local_shape[0]))
+          if tuple(local_weight.shape) != expected_shape:
+            raise ValueError(f"Source weight slices for SVDQ colwise layer {job.path!r} produced "
+                             f"shape {tuple(local_weight.shape)}, expected {expected_shape}.")
+          local_span = local_svdq_colwise_weight_span(
+            local_weight.to(device=device, dtype=torch.bfloat16),
+            precision=precision,
+            math_dtype=math_dtype,
+            device=device,
+          )
+          del local_weight
+        except Exception as exc:
+          local_error = f"{job.path!r}: {type(exc).__name__}: {exc}"
+        _require_tp_group_success(dist, colwise_tp_group, label=label, local_error=local_error)
+        assert local_span is not None
+        span = reduce_svdq_colwise_weight_span(local_span, colwise_tp_group=colwise_tp_group)
         spans[(name, job.path)] = span
         component_spans.append((job.path, span))
     finally:
@@ -994,14 +1060,23 @@ def _reduce_svdq_colwise_spans(
 def _phase_e0_colwise_check(
   component_dir: Path,
   expected_digest: str,
+  *,
+  resume: bool = True,
 ) -> None:
   """Reject a stale journal whose recorded colwise smooth span digest differs.
 
+  A fresh run never compares the digest: Phase D owns the "artifacts already exist" guard, so a
+  leftover directory reports the actionable ``pass --resume`` error instead of a digest mismatch
+  that names a resume the caller never asked for.
+
   :param component_dir: Component checkpoint directory that may already hold a journal.
   :param expected_digest: Digest the current run would record.
+  :param resume: Whether this run resumes an existing checkpoint.
   :raises ValueError: If a journal exists with a different ``colwise_spans`` digest.
   """
 
+  if not resume:
+    return
   if not component_dir.is_dir():
     return
   existing = StreamingJournal.load(component_dir)
@@ -1018,6 +1093,7 @@ def _svdq_manifest_block(
   config: QuantizeConfig,
   *,
   colwise_spans_sha256: str | None,
+  quantize_device: str,
 ) -> dict[str, Any]:
   """Build the ``manifest["svdq"]`` block from the binding's SVDQ layer records.
 
@@ -1025,6 +1101,9 @@ def _svdq_manifest_block(
   :param config: Quantization config of the run.
   :param colwise_spans_sha256: Digest of the reduced colwise weight spans, or ``None`` for
     non-SVDQ runs.
+  :param quantize_device: Device type the conversion actually quantized on. Streaming decomposes
+    and packs on its compute device, so this replaces the requested ``quantize_device`` value and
+    the recorded provenance never claims a device the run did not use.
   :returns: The manifest block, or an empty mapping when the binding carries no SVDQ layers.
   """
 
@@ -1041,6 +1120,8 @@ def _svdq_manifest_block(
     return {}
   details = svdq_quant_type_details(str(config.quant_type))
   tp_size = int(getattr(binding, "tp_size", 1) or 1)
+  resolved_svdq_kwargs = dict(config.get_svdq_kwargs())
+  resolved_svdq_kwargs["quantize_device"] = str(quantize_device)
   return {
     "format_version": SVDQ_STREAMING_FORMAT_VERSION,
     "tp_mode": "native" if tp_size > 1 else "none",
@@ -1049,7 +1130,7 @@ def _svdq_manifest_block(
     "canonical_quant_type": details["canonical_quant_type"],
     "canonical_precision": details["canonical_precision"],
     "precision_aliases": dict(SVDQ_PRECISION_ALIASES),
-    "resolved_svdq_kwargs": dict(config.get_svdq_kwargs()),
+    "resolved_svdq_kwargs": resolved_svdq_kwargs,
     "sidecar_sha256": None,
     "colwise_spans_sha256": colwise_spans_sha256,
     "layers": layers,
@@ -1065,6 +1146,7 @@ def _component_manifest(
   journal: StreamingJournal,
   shard_size_bytes: int,
   colwise_spans_sha256: str | None = None,
+  quantize_device: str = "cuda",
 ) -> dict[str, Any]:
   files = journal.files
   manifest: dict[str, Any] = {
@@ -1098,7 +1180,10 @@ def _component_manifest(
     manifest["magi2_packed"] = build_magi2_packed_component_block(binding.packed_layers)
     manifest.pop("native_layers")
     manifest.pop("storage_dtypes")
-  svdq_block = _svdq_manifest_block(binding, config, colwise_spans_sha256=colwise_spans_sha256)
+  svdq_block = _svdq_manifest_block(binding,
+                                    config,
+                                    colwise_spans_sha256=colwise_spans_sha256,
+                                    quantize_device=quantize_device)
   if svdq_block:
     manifest["svdq"] = svdq_block
     manifest["quantized_layers"] = list(svdq_block["layers"])
@@ -1121,6 +1206,7 @@ def _write_component_artifacts(
   journal: StreamingJournal,
   shard_size_bytes: int,
   colwise_spans_sha256: str | None = None,
+  quantize_device: str = "cuda",
 ) -> dict[str, Any]:
   files = journal.files
   write_index(component_dir, files)
@@ -1133,6 +1219,7 @@ def _write_component_artifacts(
     journal=journal,
     shard_size_bytes=shard_size_bytes,
     colwise_spans_sha256=colwise_spans_sha256,
+    quantize_device=quantize_device,
   )
   write_json_atomic(component_dir / _COMPONENT_MANIFEST, manifest)
   return manifest
@@ -1171,6 +1258,9 @@ def _convert_one_component(
   started = time.monotonic()
   component_context = (dataclasses.replace(svdq_context, component=component)
                        if svdq_context is not None else None)
+  # Streaming decomposes and packs on `device`, so that device is the SVDQ quantize device the
+  # manifest has to record.
+  quantize_device = str(torch.device(device).type)
   existing_keys: set[str] = set(state["existing_keys"])
   initial_existing_keys = set(existing_keys)
   completed_resume = bool(state["completed"])
@@ -1190,6 +1280,7 @@ def _convert_one_component(
       journal=journal,
       shard_size_bytes=shard_size_bytes,
       colwise_spans_sha256=colwise_spans_sha256,
+      quantize_device=quantize_device,
     )
     stats = {
       "rank":
@@ -1322,6 +1413,7 @@ def _convert_one_component(
     journal=journal,
     shard_size_bytes=shard_size_bytes,
     colwise_spans_sha256=colwise_spans_sha256,
+    quantize_device=quantize_device,
   )
   stats = {
     "rank":
@@ -1848,6 +1940,7 @@ def run_streaming_conversion(
                       for name in component_names},
       device=device,
       colwise_tp_group=colwise_tp_group,
+      dist=dist,
     )
     colwise_spans.update(spans)
     colwise_spans_digests.update(digests)
@@ -1855,7 +1948,7 @@ def run_streaming_conversion(
     component_rank = rank if tp_size > 1 else 0
     for name in component_names:
       component_dir = component_checkpoint_dir(save_dir, name, component_tp, component_rank)
-      _phase_e0_colwise_check(component_dir, digests[name])
+      _phase_e0_colwise_check(component_dir, digests[name], resume=resume)
       colwise_span_stats[name] = {
         "source_bytes": stats[name]["source_bytes"],
         "seconds": stats[name]["seconds"],

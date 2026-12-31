@@ -1158,15 +1158,36 @@ def _save_svdq_component(
 def _streaming_svdq_plan_layer(
   tp_plan: Mapping[str, Any],
   layer: str,
+  shard_mode: str,
 ) -> Mapping[str, Any]:
-  """Return the recorded TP plan entry of one streaming SVDQ layer."""
+  """Return the recorded TP plan entry of one streaming SVDQ layer.
+
+  Conversion records the linears a TP planner shards and leaves every other linear out of
+  ``tp_plan["layers"]``: those layers are replicated, so the checkpoint stores their full widths
+  and the loader keeps them at full width. A layer the checkpoint recorded as sharded must have a
+  plan entry, otherwise the plan and the stored shard geometry disagree.
+
+  :param tp_plan: Recorded TP plan of the component.
+  :param layer: Full module path of the SVDQ layer.
+  :param shard_mode: Normalized shard mode recorded in the layer entry.
+  :returns: The plan entry of the layer, or a synthetic ``replicate`` entry.
+  :raises ValueError: If a sharded layer has no plan entry.
+  :raises NotImplementedError: If the plan entry packs multiple projections.
+  """
 
   spec = (tp_plan.get("layers") or {}).get(layer)
   if spec is None:
-    raise ValueError(f"Streaming SVDQ checkpoint has no tp_plan entry for {layer!r}.")
+    if shard_mode != "replicate":
+      raise ValueError(f"Streaming SVDQ checkpoint records {layer!r} as {shard_mode!r} but its "
+                       "tp_plan has no entry for it.")
+    return {"mode": "replicate"}
   if len(_geometry.layer_packed_blocks(spec)) > 1:
     raise NotImplementedError("Streaming SVDQ checkpoints do not support packed_blocks "
                               f"{spec.get('packed_blocks')!r} at {layer!r}.")
+  plan_mode = _geometry.normalize_shard_mode(spec.get("mode"))
+  if plan_mode != shard_mode:
+    raise ValueError(f"Streaming SVDQ layer {layer!r} records shard mode {shard_mode!r} but its "
+                     f"tp_plan entry records {spec.get('mode')!r}.")
   return spec
 
 
@@ -1183,11 +1204,18 @@ def _streaming_svdq_local_shape(
 
   local_in = int(entry["local_in_features"])
   local_out = int(entry["local_out_features"])
+  if "shard_mode" not in entry:
+    raise ValueError(f"Streaming SVDQ layer {layer!r} records no shard mode, so its local geometry "
+                     "cannot be verified against the tp_plan.")
+  shard_mode = _geometry.normalize_shard_mode(entry.get("shard_mode"))
   if tp_mode != "native":
+    if shard_mode != "replicate":
+      raise ValueError(f"Streaming SVDQ checkpoint records {layer!r} as {shard_mode!r} but the "
+                       "component was converted without TP.")
     return local_in, local_out
   if tp_plan is None:
     raise ValueError(f"Streaming SVDQ TP checkpoint requires a recorded tp_plan at {layer!r}.")
-  spec = _streaming_svdq_plan_layer(tp_plan, layer)
+  spec = _streaming_svdq_plan_layer(tp_plan, layer, shard_mode)
   full_in = int(spec.get("full_in_features") or local_in)
   full_out = int(spec.get("full_out_features") or local_out)
   expected_in, expected_out = _geometry.local_linear_shape(
@@ -1220,15 +1248,19 @@ def _validate_streaming_svdq_entry(
   """Validate one SVDQ layer record against the family's meta runtime layout.
 
   :returns: The verified local ``(in_features, out_features)`` of the layer.
-  :raises ValueError: If the record disagrees with the family's meta ``state_dict()`` layout.
+  :raises ValueError: If the record disagrees with the family's meta ``state_dict()`` layout or
+    with the family provenance the loader would otherwise silently recompute.
   """
 
   from .streaming.svdq import (
     build_svdq_meta_module,
     svdq_buffer_specs,
+    svdq_packed_a4_selection,
+    svdq_packed_layout_id,
     svdq_padded_features,
     svdq_quant_type_details,
     svdq_serialize_prefix,
+    svdq_weight_bits,
   )
 
   precision = str(entry.get("precision") or "")
@@ -1244,6 +1276,26 @@ def _validate_streaming_svdq_entry(
   if details["precision"] != precision or details["canonical_precision"] != canonical:
     raise ValueError(f"Streaming SVDQ layer {layer!r} quant_type {entry.get('quant_type')!r} does "
                      "not match its recorded precision.")
+  if int(entry.get("rank", -1)) != int(details["rank"]):
+    raise ValueError(f"Streaming SVDQ layer {layer!r} records rank {entry.get('rank')!r} but its "
+                     f"quant_type {entry.get('quant_type')!r} implies rank {details['rank']}.")
+  if int(entry.get("weight_bits", -1)) != svdq_weight_bits(canonical):
+    raise ValueError(f"Streaming SVDQ layer {layer!r} records weight_bits "
+                     f"{entry.get('weight_bits')!r} but the {canonical} family stores "
+                     f"{svdq_weight_bits(canonical)} bits.")
+  expected_layout = svdq_packed_layout_id(canonical)
+  if str(entry.get("packed_layout_id") or "") != expected_layout:
+    raise ValueError(f"Streaming SVDQ layer {layer!r} records packed_layout_id "
+                     f"{entry.get('packed_layout_id')!r}, expected {expected_layout!r}.")
+  # The packed stage/group selection changes the stored tensor layout, so a recorded value the
+  # loader would replace with the component's kwargs has to fail here instead of loading silently.
+  packed_stages, packed_inner_group = svdq_packed_a4_selection(canonical, svdq_kwargs)
+  if entry.get("packed_a4_stages") != packed_stages:
+    raise ValueError(f"Streaming SVDQ layer {layer!r} records packed_a4_stages "
+                     f"{entry.get('packed_a4_stages')!r}, expected {packed_stages!r}.")
+  if entry.get("packed_a4_inner_group") != packed_inner_group:
+    raise ValueError(f"Streaming SVDQ layer {layer!r} records packed_a4_inner_group "
+                     f"{entry.get('packed_a4_inner_group')!r}, expected {packed_inner_group!r}.")
   local_in, local_out = _streaming_svdq_local_shape(
     layer=layer,
     entry=entry,
@@ -1252,6 +1304,10 @@ def _validate_streaming_svdq_entry(
     tp_rank=tp_rank,
     tp_mode=tp_mode,
   )
+  expected_source_bias = local_out if bool(entry["has_bias"]) else 0
+  if int(entry.get("source_bias_features", -1)) != expected_source_bias:
+    raise ValueError(f"Streaming SVDQ layer {layer!r} records source_bias_features "
+                     f"{entry.get('source_bias_features')!r}, expected {expected_source_bias}.")
   meta = build_svdq_meta_module(
     precision=precision,
     in_features=local_in,
@@ -1332,6 +1388,72 @@ class _StreamingShardFiles:
     )
 
 
+def _validate_streaming_svdq_block(block: Mapping[str, Any], component_dir: Path) -> None:
+  """Validate the component-wide provenance of a streaming SVDQ manifest block.
+
+  :param block: ``manifest["svdq"]`` of the component.
+  :param component_dir: Component checkpoint directory used in error messages.
+  :raises ValueError: If the recorded quant type, aliases or span digest are inconsistent.
+  """
+
+  from .streaming.svdq import SVDQ_PRECISION_ALIASES, svdq_quant_type_details
+  details = svdq_quant_type_details(str(block.get("quant_type") or ""))
+  for key in ("canonical_quant_type", "canonical_precision"):
+    if str(block.get(key) or "") != str(details[key]):
+      raise ValueError(f"Streaming SVDQ manifest at {component_dir} records {key} "
+                       f"{block.get(key)!r}, but its quant_type {block.get('quant_type')!r} "
+                       f"implies {details[key]!r}.")
+  aliases = block.get("precision_aliases")
+  if not isinstance(aliases, Mapping):
+    raise ValueError(f"Streaming SVDQ manifest at {component_dir} records no precision_aliases "
+                     "mapping.")
+  for alias, precision in aliases.items():
+    if SVDQ_PRECISION_ALIASES.get(str(alias)) != str(precision):
+      raise ValueError(f"Streaming SVDQ manifest at {component_dir} records the unknown precision "
+                       f"alias {alias!r} -> {precision!r}.")
+  digest = block.get("colwise_spans_sha256")
+  if digest is not None and (not isinstance(digest, str) or len(digest) != 64
+                             or any(char not in "0123456789abcdef" for char in digest)):
+    raise ValueError(f"Streaming SVDQ manifest at {component_dir} records an invalid "
+                     f"colwise_spans_sha256 {digest!r}.")
+
+
+def _streaming_svdq_runtime_kwargs(
+  block: Mapping[str, Any],
+  restored_config: QuantizeConfig,
+) -> dict[str, Any]:
+  """Merge the serialized SVDQ kwargs with the runtime-only override request.
+
+  Mirrors :func:`~cache_dit.quantization.svdquant.ptq.load_svdq`: the serialized kwargs are the
+  base, and only the runtime dispatch choices (`runtime_kernel`, `lora_layout`) can be overridden
+  because every other kwarg changes the stored tensors. The merged dictionary is re-validated with
+  the same cross-checks a freshly built config clears.
+
+  :param block: ``manifest["svdq"]`` of the component.
+  :param restored_config: Restored config snapshot carrying the requested overrides.
+  :returns: The resolved SVDQ kwargs the layer modules must be built with.
+  :raises ValueError: If the overrides are inconsistent with the serialized kwargs.
+  """
+
+  from .streaming.svdq import svdq_quant_type_details
+  from .svdquant.ptq import _validate_svdq_runtime_kwargs
+
+  requested = restored_config.get_svdq_kwargs()
+  svdq_kwargs = dict(block.get("resolved_svdq_kwargs") or requested)
+  for runtime_key in ("runtime_kernel", "lora_layout"):
+    requested_value = requested.get(runtime_key)
+    if requested_value is None:
+      continue
+    serialized_value = svdq_kwargs.get(runtime_key)
+    if serialized_value != requested_value:
+      logger.info("Overriding the serialized SVDQ %s=%r with the requested %r.", runtime_key,
+                  serialized_value, requested_value)
+    svdq_kwargs[runtime_key] = requested_value
+  rank = int(svdq_quant_type_details(str(block.get("quant_type") or ""))["rank"])
+  _validate_svdq_runtime_kwargs(svdq_kwargs, rank)
+  return svdq_kwargs
+
+
 def _load_streaming_svdq_component(
   module: nn.Module,
   component_dir: Path,
@@ -1348,6 +1470,11 @@ def _load_streaming_svdq_component(
   monolithic checkpoint, never densifies and never re-quantizes. Every tensor streams through
   ``safe_open.get_slice``, is hashed against the streaming index, and is assigned into the exact
   runtime class the family would have produced online.
+
+  The manifest, layout and index preflight runs before the shell is touched. Per-tensor shape and
+  SHA-256 verification happens while each tensor streams, which is the bounded-memory trade-off
+  the native streaming loader makes as well: a late mismatch can therefore raise after earlier
+  layers were already replaced.
 
   :param module: Config-built float shell with global dimensions.
   :param component_dir: Component checkpoint directory holding the streaming artifacts.
@@ -1372,12 +1499,14 @@ def _load_streaming_svdq_component(
     _svdq_local_linear_type,
   )
   from ..distributed.context_parallel.hooks import HookRegistry
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
   block = manifest.get("svdq")
   if not isinstance(block, Mapping):
     raise ValueError(f"Streaming SVDQ manifest at {component_dir} has no svdq block.")
   if block.get("format_version") != SVDQ_STREAMING_FORMAT_VERSION:
     raise ValueError(f"Unsupported streaming SVDQ format_version at {component_dir}: "
                      f"{block.get('format_version')!r}.")
+  _validate_streaming_svdq_block(block, component_dir)
   layers = block.get("layers")
   if not isinstance(layers, Mapping) or not layers:
     raise ValueError(f"Streaming SVDQ manifest at {component_dir} has no svdq layers.")
@@ -1393,7 +1522,7 @@ def _load_streaming_svdq_component(
     raise ValueError(f"Streaming SVDQ manifest at {component_dir} records quant_type "
                      f"{quant_type!r} but its config snapshot records "
                      f"{restored_config.quant_type!r}.")
-  svdq_kwargs = dict(block.get("resolved_svdq_kwargs") or restored_config.get_svdq_kwargs())
+  svdq_kwargs = _streaming_svdq_runtime_kwargs(block, restored_config)
   if not restored_config.is_svdq_dq():
     raise ValueError("Streaming SVDQ checkpoints capture dynamic quantization only; "
                      f"{quant_type!r} is not a `_dq` type.")
@@ -1436,6 +1565,13 @@ def _load_streaming_svdq_component(
       tp_rank=int(tp_rank),
       tp_mode=tp_mode,
     )
+  for layer in layers:
+    target = module if layer == "" else _get_named_submodule(module, layer)
+    if isinstance(target, TensorParallelLinear):
+      raise ValueError(
+        "Streaming SVDQ checkpoints load into a float shell before apply_tp_plan; got a "
+        f"tensor-parallel wrapper at {layer!r}. Load into the compact shell and let "
+        "apply_tp_plan wrap the local shards.")
 
   index = _validate_streaming_spec_metadata(manifest, component_dir)
   key_map = _tp_saved_key_mapping(module, tp_plan)
@@ -1470,10 +1606,10 @@ def _load_streaming_svdq_component(
   reader = _StreamingShardFiles(component_dir, key_to_file)
   hashed: set[str] = set()
   loaded_layers: list[str] = []
-  from .native_guard import native_component_load
 
   try:
     for layer, entry in layers.items():
+      target_module = module if layer == "" else _get_named_submodule(module, layer)
       payload: dict[str, torch.Tensor] = {}
       for buffer_name in entry["buffers"]:
         index_key = f"{entry['serialize_prefix']}.{buffer_name}"
@@ -1488,22 +1624,20 @@ def _load_streaming_svdq_component(
         payload[buffer_name] = tensor
         del tensor
       local_in, local_out = local_shapes[layer]
-      with native_component_load():
-        quantized_module = _build_local_svdq_module(
-          linear_type=_svdq_local_linear_type(str(entry["precision"])),
-          precision=str(entry["precision"]),
-          in_features=local_in,
-          out_features=local_out,
-          rank=int(entry["rank"]),
-          bias=bool(entry["has_bias"]),
-          torch_dtype=torch_dtype,
-          device=device,
-          svdq_kwargs=svdq_kwargs,
-        )
-        quantized_module.load_state_dict(payload, strict=True)
+      quantized_module = _build_local_svdq_module(
+        linear_type=_svdq_local_linear_type(str(entry["precision"])),
+        precision=str(entry["precision"]),
+        in_features=local_in,
+        out_features=local_out,
+        rank=int(entry["rank"]),
+        bias=bool(entry["has_bias"]),
+        torch_dtype=torch_dtype,
+        device=device,
+        svdq_kwargs=svdq_kwargs,
+      )
+      quantized_module.load_state_dict(payload, strict=True)
       del payload
       _apply_identity_smooth_flag(quantized_module, svdq_kwargs, str(entry["precision"]))
-      target_module = module if layer == "" else _get_named_submodule(module, layer)
       HookRegistry.transfer_hooks(target_module, quantized_module)
       if layer == "":
         module = quantized_module
@@ -1548,12 +1682,14 @@ def _load_streaming_svdq_component(
     exclude_layers=list(manifest["quantize_config"].get("exclude_layers") or []),
     svdq_kwargs=svdq_kwargs,
     checkpoint_path=None,
+    quantize_config=restored_config,
   )
+  # Streaming provenance of the loaded component: which per-rank shard this module holds and the
+  # shared colwise span digest the conversion recorded for it.
   module._svdq_streaming = {
     "tp_mode": tp_mode,
     "tp_size": tp_size,
     "tp_rank": int(tp_rank),
-    "sidecar_sha256": block.get("sidecar_sha256"),
     "colwise_spans_sha256": block.get("colwise_spans_sha256"),
   }
   return module.eval()
@@ -2198,6 +2334,36 @@ def _magi2_streaming_rank_dir(
   return selected
 
 
+def _validate_svdq_component_tp(component_dir: Path, component: str, stored_tp: int) -> None:
+  """Cross-check one SVDQ component's recorded TP geometry against the pipeline manifest.
+
+  A directory that pairs a tp=4 component with a tp=2 pipeline manifest would otherwise feed
+  per-rank shards of the wrong degree into the loader; the component block records its own TP
+  geometry, so the mismatch fails here instead of surfacing as a shape error mid-load.
+
+  :param component_dir: Component checkpoint directory holding ``component_manifest.json``.
+  :param component: Pipeline component name used in error messages.
+  :param stored_tp: TP degree recorded by the pipeline manifest.
+  :raises ValueError: If the component's recorded TP geometry disagrees with the pipeline.
+  """
+
+  manifest_path = component_dir / _COMPONENT_MANIFEST
+  if not manifest_path.is_file():
+    return
+  block = _read_json(manifest_path).get("svdq")
+  if not isinstance(block, Mapping):
+    return
+  component_tp = int(block.get("tp_size", 1) or 1)
+  if component_tp != int(stored_tp):
+    raise ValueError(f"SVDQ component {component!r} records tp_size={component_tp} but the "
+                     f"pipeline manifest records tp_size={stored_tp}; re-convert the pipeline "
+                     "with a single TP degree.")
+  expected_mode = "native" if component_tp > 1 else "none"
+  if str(block.get("tp_mode") or "none") != expected_mode:
+    raise ValueError(f"SVDQ component {component!r} records tp_mode={block.get('tp_mode')!r} for "
+                     f"tp_size={component_tp}, expected {expected_mode!r}.")
+
+
 def load_quantized_pipeline_components(
   model_path: str | os.PathLike[str],
   *,
@@ -2240,6 +2406,8 @@ def load_quantized_pipeline_components(
       if not sharded or stored_tp != 8:
         raise ValueError(f"Packed MAGI-2 component {name!r} requires a baked TP8 checkpoint.")
       component_dir = _magi2_streaming_rank_dir(manifest, model_path, name, tp_rank)
+    if entry.get("serialization") == "svdq":
+      _validate_svdq_component_tp(component_dir, name, stored_tp)
     cls = _resolve_class(str(entry["class"]))
     config_path = _quantized_artifact_path(model_path, entry["config"])
     config = _load_component_config(cls, config_path)

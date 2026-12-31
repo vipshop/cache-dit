@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 __all__ = [
+  "SUPPORTED_STREAMING_DESCRIPTION",
+  "SVDQ_PTQ_STREAMING_REASON",
   "BindingRecord",
   "ComponentBinding",
   "CopyJob",
@@ -26,6 +28,8 @@ __all__ = [
 ]
 
 _EXPORTS = {
+  "SUPPORTED_STREAMING_DESCRIPTION": (".support", "SUPPORTED_STREAMING_DESCRIPTION"),
+  "SVDQ_PTQ_STREAMING_REASON": (".support", "SVDQ_PTQ_STREAMING_REASON"),
   "BindingRecord": (".binding", "BindingRecord"),
   "ComponentBinding": (".binding", "ComponentBinding"),
   "CopyJob": (".binding", "CopyJob"),

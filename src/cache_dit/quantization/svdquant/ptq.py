@@ -1722,6 +1722,38 @@ def _build_local_svdq_module(
   )
 
 
+def _validate_svdq_runtime_kwargs(svdq_kwargs: dict[str, Any], rank: int) -> None:
+  """Re-check runtime-only SVDQ kwargs against the rules a fresh config enforces.
+
+  `runtime_kernel` and `lora_layout` are pure runtime dispatch choices, so an explicit request wins
+  over the serialized value, but the merged dictionary can pair a runtime with an option it
+  forbids (for example a FlashInfer runtime with `fused_mlp=True`). Both the online loader and the
+  streaming loader call this after merging so an override can never bypass those cross-checks.
+
+  :param svdq_kwargs: Merged SVDQ kwargs the layer modules are built with.
+  :param rank: Low-rank residual rank of the checkpoint.
+  :raises ValueError: If the requested runtime kernel is invalid for this rank or option set.
+  """
+
+  runtime_kernel = str(svdq_kwargs.get("runtime_kernel") or "")
+  if not runtime_kernel.startswith("flashinfer"):
+    return
+  from ...kernels.flashinfer import chain_for_runtime
+  from ...kernels.flashinfer import check_chain_support
+
+  if rank == 0 or rank % 32 != 0:
+    raise ValueError(f"svdq_kwargs['runtime_kernel'] = {runtime_kernel!r} requires rank > 0 and a "
+                     f"multiple of 32; got rank={rank}.")
+  check_chain_support(chain_for_runtime(runtime_kernel), rank)
+  if svdq_kwargs.get("fused_mlp"):
+    raise ValueError(f"svdq_kwargs['runtime_kernel'] = {runtime_kernel!r} is not supported "
+                     "with svdq_kwargs['fused_mlp'] = True; the fused MLP passes consume the "
+                     "native packs.")
+  if svdq_kwargs.get("layerwise_offload"):
+    raise ValueError(f"svdq_kwargs['runtime_kernel'] = {runtime_kernel!r} is not supported "
+                     "with svdq_kwargs['layerwise_offload'] = True.")
+
+
 def _apply_identity_smooth_flag(
   quantized_module: nn.Module,
   svdq_kwargs: dict[str, Any],
@@ -2340,23 +2372,7 @@ def load_svdq(
     # The override above can pair a runtime with a serialized option it forbids (for example
     # a FlashInfer runtime with a serialized `fused_mlp=True`), so the merged dictionary has to
     # clear the same cross-checks as a freshly built config.
-    runtime_kernel = svdq_kwargs.get("runtime_kernel") or ""
-    if runtime_kernel.startswith("flashinfer"):
-      from ...kernels.flashinfer import chain_for_runtime
-      from ...kernels.flashinfer import check_chain_support
-
-      if rank == 0 or rank % 32 != 0:
-        raise ValueError(
-          f"svdq_kwargs['runtime_kernel'] = {runtime_kernel!r} requires rank > 0 and a multiple "
-          f"of 32; got rank={rank}.")
-      check_chain_support(chain_for_runtime(runtime_kernel), rank)
-      if svdq_kwargs.get("fused_mlp"):
-        raise ValueError(f"svdq_kwargs['runtime_kernel'] = {runtime_kernel!r} is not supported "
-                         "with svdq_kwargs['fused_mlp'] = True; the fused MLP passes consume the "
-                         "native packs.")
-      if svdq_kwargs.get("layerwise_offload"):
-        raise ValueError(f"svdq_kwargs['runtime_kernel'] = {runtime_kernel!r} is not supported "
-                         "with svdq_kwargs['layerwise_offload'] = True.")
+    _validate_svdq_runtime_kwargs(svdq_kwargs, rank)
 
   load_device = (torch.device(device)
                  if device is not None else _infer_module_execution_device(module))

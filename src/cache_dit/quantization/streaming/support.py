@@ -25,6 +25,20 @@ SVDQ_PTQ_STREAMING_REASON = ("PTQ streaming arrives with calibration_spans_path 
 SUPPORTED_STREAMING_DESCRIPTION = ("native FP8/NVFP4 streaming conversion and SVDQ dynamic "
                                    "quantization (_dq) for every SVDQ family; SVDQ PTQ streaming "
                                    "needs calibration_spans_path support and is not available yet")
+# `quantize_device` values a streaming SVDQ run accepts: streaming quantizes on the compute device
+# it was handed, so `cpu` would be recorded as provenance while the math ran elsewhere.
+_STREAMING_SVDQ_QUANTIZE_DEVICES = frozenset({None, "auto", "cuda"})
+
+
+def streaming_dtype_error(torch_dtype: Any) -> str:
+  """Return the shared error text for a non-BF16 streaming conversion dtype.
+
+  :param torch_dtype: Requested dtype, either a CLI name or a ``torch.dtype``.
+  :returns: One message shared by the CLI gate, the config gate and the binding.
+  """
+
+  return (f"Streaming conversion requires bfloat16 weights (--torch-dtype bfloat16), got "
+          f"{torch_dtype!r}.")
 
 
 def _native_streaming_kind(config: Any) -> str | None:
@@ -50,6 +64,11 @@ def svdq_streaming_dq_supported(config: Any) -> tuple[bool, str]:
                    "cannot be streamed offline.")
   if svdq_kwargs.get("fused_mlp", False):
     return False, "streaming conversion does not support fused MLP post-passes."
+  quantize_device = svdq_kwargs.get("quantize_device")
+  if quantize_device not in _STREAMING_SVDQ_QUANTIZE_DEVICES:
+    return False, (f"SVDQ quantize_device={quantize_device!r} is not supported by streaming "
+                   "conversion, which always decomposes and packs on the device it runs on; drop "
+                   "the override or use 'auto'/'cuda'.")
   return True, ""
 
 
@@ -111,6 +130,7 @@ __all__ = [
   "SUPPORTED_STREAMING_DESCRIPTION",
   "SVDQ_PTQ_STREAMING_REASON",
   "streaming_quant_supported",
+  "streaming_dtype_error",
   "streaming_svdq_supported",
   "svdq_streaming_dq_supported",
   "svdq_streaming_ptq_supported",

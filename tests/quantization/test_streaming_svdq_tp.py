@@ -20,6 +20,7 @@ import torch
 from tests.quantization.test_streaming_svdq import (
   ALL_DQ_TYPES,
   CANONICAL_DQ_TYPES,
+  _svdq_config,
   _write_source_model,
 )
 
@@ -188,8 +189,15 @@ def test_streaming_svdq_tp1_state_and_forward_parity(tmp_path: Path, quant_type:
 def test_streaming_svdq_tp2_per_rank_parity(tmp_path: Path, quant_type: str, smooth: str) -> None:
   """TP2 per-rank local modules match online native TP for every family and smooth strategy."""
 
+  from cache_dit.quantization.native_select import select_svdq_targets
+  from cache_dit.quantization.svdquant.ptq import SVDQPTQContext
+
   root = tmp_path / "model"
-  _write_source_model(root)
+  model = _write_source_model(root)
+  config = _svdq_config(quant_type, svdq_kwargs={"smooth_strategy": smooth})
+  # The conversion quantizes exactly the layers online quantization would repack.
+  assert set(select_svdq_targets(model, config)) == set(
+    SVDQPTQContext.from_config(model, config).candidate_layer_names)
   completed, results, _ = _run_worker(tmp_path,
                                       root,
                                       tp=2,

@@ -2102,8 +2102,13 @@ Boundaries of this release:
 - Streaming SVDQ supports dynamic quantization (`_dq`) only. Streaming PTQ needs a
   caller-supplied calibration-spans source that is not part of this release, so a streaming PTQ
   request is rejected up front with an explicit message instead of failing inside quantization.
+  The `--quantize-config` parameter table lists SVDQ `_dq` types only, so a PTQ spelling is
+  already rejected while the parameters are parsed.
 - `smooth_strategy=few_shot`, `fused_mlp=True`, `--auto-precision-plan`, quantization observers,
-  `serialize_to`, `calibrate_fn`, and component-scoped `components_to_quantize` are rejected.
+  `serialize_to`, `calibrate_fn`, `quantize_device=cpu`, and component-scoped
+  `components_to_quantize` are rejected. Streaming decomposes and packs on the device it runs on,
+  so it records that device in `manifest["svdq"]["resolved_svdq_kwargs"]["quantize_device"]`
+  instead of an override it would not honour.
 - `--save-dir` must equal `MODEL_DIR`; the source directory is never rewritten.
 - `--resume` reuses every recorded shard, re-hashes the existing tensors it recomputes, and fails
   closed on any digest, geometry or provenance mismatch.
@@ -2112,17 +2117,26 @@ An SVDQ streaming component stores the quantized tensors of every layer in the s
 so direct loading never densifies, re-quantizes or replays a planner. `component_manifest.json`
 records the whole layer provenance in `manifest["svdq"]`: canonical precision and quant type,
 resolved SVDQ kwargs, the per-layer buffer layout (`buffers` with `shape`, `dtype` and
-`parameter`/`buffer` ownership), `serialize_prefix`, packed stage/group selections, the padded
-feature widths, and the digests of the calibration sidecar (`sidecar_sha256`, `null` in this
-release) and of the shared colwise smooth spans (`colwise_spans_sha256`). Loading re-derives the
-expected layout from a `device="meta"` runtime module of the family and rejects any mismatch before
-touching the model.
+`parameter`/`buffer` ownership), `serialize_prefix`, shard mode, packed stage/group selections, the
+padded feature widths, and the digests of the calibration sidecar (`sidecar_sha256`, `null` in this
+release) and of the shared colwise smooth spans (`colwise_spans_sha256`).
+
+Loading verifies the manifest, the per-layer layout and the streaming index before it touches the
+model, so an inconsistent checkpoint fails without mutating anything. Per-tensor shapes and SHA-256
+digests are verified while each tensor streams, which is the same bounded-memory trade-off the
+native streaming loader makes: a corrupt tensor raises when its layer is read, which can be after
+earlier layers were already replaced.
 
 Column-sharded layers whose smooth factor depends on the weight need a shared span across the TP
 group. Streaming computes that span once, before the conversion phase, with the same
 `compute_local_weight_span` helper the online path uses, so every rank derives an identical smooth
-factor while the conversion phase itself issues no collective. The journal records the span digest
-as `digests.colwise_spans` and resume compares it before any per-tensor work.
+factor while the conversion phase itself issues no collective. Every rank reports its local read
+and shape-check result to the TP group before any span `all_reduce`, so a rank that fails locally
+raises on all ranks instead of leaving its peers blocked in a collective. The journal records the
+span digest as `digests.colwise_spans` and resume compares it before any per-tensor work; a fresh
+run never compares it, so a leftover directory still reports the "artifacts already exist" error.
+Journals written before the optional `digests.sidecar` and `digests.colwise_spans` keys existed
+keep resuming, and native streaming journals record both as `null`.
 
 ```bash
 # Stream a FLUX transformer in place with SVDQ NVFP4 dynamic quantization and a baked TP2 layout

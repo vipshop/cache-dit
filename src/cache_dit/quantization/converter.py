@@ -247,6 +247,12 @@ def _reject_streaming_svdq_ptq(args: argparse.Namespace, parser: argparse.Argume
   any ``QuantizeConfig`` is built for ``--streaming``, so a PTQ request reports the boundary
   instead of the missing calibration callback, and non-streaming ordering is untouched.
 
+  Note that the ``--quantize-config`` parameter table lists SVDQ ``_dq`` quant types only, so a
+  PTQ spelling never reaches this gate from the CLI: it is rejected while the parameter table is
+  parsed. The gate still owns the boundary for callers that resolve a quant type some other way,
+  and the streaming support predicate rejects the same configs, so a non-``_dq`` request can never
+  slip through the CLI or the API.
+
   :param args: Parsed conversion arguments with resolved ``quantize_type``.
   :param parser: Converter argument parser used for the user-facing error.
   """

@@ -37,6 +37,7 @@ from .journal import (
   tensor_nbytes,
   validate_relative_artifact_name,
 )
+from .support import streaming_dtype_error
 from .svdq import (
   build_svdq_layer_entry,
   svdq_entry_structural_view,
@@ -1118,8 +1119,7 @@ def build_binding(
   if not 0 <= tp_rank < tp_size:
     raise ValueError(f"tp_rank {tp_rank} is outside [0, {tp_size}).")
   if torch_dtype != torch.bfloat16:
-    raise ValueError(f"Streaming native FP8/NVFP4 conversion requires torch_dtype=bfloat16, got "
-                     f"{torch_dtype}.")
+    raise ValueError(streaming_dtype_error(torch_dtype))
   plan: Mapping[str, Any] | None = None
   plan_layers: dict[str, Mapping[str, Any]] = {}
   if tp_size > 1:
@@ -1368,7 +1368,9 @@ def build_binding(
     if path in svdq_target_names:
       # Every SVDQ buffer of the layer is emitted from one quantization job: the target layout
       # comes from a meta runtime module of the family, and the source bias keeps its logical
-      # length while the target bias carries the family's padded width.
+      # length while the target bias carries the family's padded width. The shard mode is
+      # recorded beside the layout so the loader can tell a replicated layer (no tp_plan entry)
+      # from a sharded one whose tp_plan entry went missing.
       svdq_entry = build_svdq_layer_entry(
         quant_type=str(config.quant_type),
         svdq_kwargs=config.get_svdq_kwargs(),
@@ -1377,6 +1379,7 @@ def build_binding(
         bias=source_bias is not None,
         torch_dtype=torch.bfloat16,
       )
+      svdq_entry["shard_mode"] = shard_mode
       buffers = dict(svdq_entry["buffers"])
       if ("bias" in buffers) != (source_bias is not None):
         raise ValueError(f"SVDQ layer {path!r} declares bias={source_bias is not None} but the "

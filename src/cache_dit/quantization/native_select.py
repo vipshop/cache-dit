@@ -215,11 +215,14 @@ def svdq_candidate_regions(module: nn.Module, config) -> list[tuple[str, nn.Modu
 
   Online SVDQ quantization keeps the legacy scope rule, which differs from
   :func:`resolve_native_regions`: the root module is never treated as a repeated block and a
-  missing ``repeated_blocks`` declaration falls back to whole-module quantization.
+  missing ``repeated_blocks`` declaration falls back to whole-module quantization. A declared
+  ``repeated_blocks`` class that matches nothing fails closed with the same error online
+  quantization raises, so an offline run never silently widens to the whole model.
 
   :param module: Module to scan.
   :param config: SVDQ quantization config providing ``repeated_blocks``.
   :returns: Non-empty list of ``(prefix, region)`` pairs.
+  :raises ValueError: If ``regional_quantize`` names block classes the module does not contain.
   """
 
   repeated_blocks = getattr(module, "_repeated_blocks",
@@ -227,8 +230,10 @@ def svdq_candidate_regions(module: nn.Module, config) -> list[tuple[str, nn.Modu
   if config.regional_quantize and repeated_blocks:
     regions = [(name, submodule) for name, submodule in module.named_modules()
                if name and submodule.__class__.__name__ in repeated_blocks]
-    if regions:
-      return regions
+    if not regions:
+      raise ValueError(f"Regional SVDQ PTQ failed because repeated block classes {repeated_blocks} "
+                       "were not found in the target module.")
+    return regions
   return [("", module)]
 
 
@@ -243,7 +248,8 @@ def select_svdq_targets(module: nn.Module, config) -> list[str]:
   :param module: Module or ``device="meta"`` shell to scan.
   :param config: SVDQ quantization config.
   :returns: Candidate full module names in scan order.
-  :raises ValueError: If no candidate survives the filter, exclude and geometry rules.
+  :raises ValueError: If the declared repeated blocks are missing, or if no candidate survives
+    the filter, exclude and geometry rules.
   """
 
   from .shard import iter_quantizable_linears

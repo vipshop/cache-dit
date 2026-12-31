@@ -55,6 +55,11 @@ _SVDQ_WEIGHT_BITS: dict[str, int] = {
 }
 _PACKED_A4_PRECISIONS = ("w1a4", "w2a4", "w3a4")
 _W4A4_PRECISIONS = ("int4", "nvfp4")
+# Smooth strategies that consume a weight span. `weight` and `weight_inv` are the two weight-only
+# DQ strategies; `activation` is PTQ-only (a DQ config rejects it in `QuantizeConfig`) and combines
+# the activation span with the weight span, so the colwise reduction has to cover it once streaming
+# PTQ lands. A colwise `activation` layer therefore needs the shared weight span just like the DQ
+# weight strategies do.
 _COLWISE_SPAN_STRATEGIES = ("weight", "weight_inv", "activation")
 
 
@@ -101,6 +106,45 @@ def svdq_quant_type_details(quant_type: str) -> dict[str, Any]:
     "is_dq": is_dq,
     "canonical_quant_type": f"svdq_{canonical}_r{rank}{'_dq' if is_dq else ''}",
   }
+
+
+def svdq_weight_bits(canonical_precision: str) -> int:
+  """Return the stored weight bit width of one canonical SVDQ precision.
+
+  :param canonical_precision: Canonical precision such as `int4`, `fp8` or `w2a4`.
+  :returns: Weight bit width recorded in the manifest.
+  """
+
+  return _SVDQ_WEIGHT_BITS[canonical_precision]
+
+
+def svdq_packed_layout_id(canonical_precision: str) -> str:
+  """Return the stored layout identifier of one canonical SVDQ precision.
+
+  :param canonical_precision: Canonical precision such as `int4` or `w2a4`.
+  :returns: Layout identifier recorded in the manifest.
+  """
+
+  return _SVDQ_LAYOUT_IDS[canonical_precision]
+
+
+def svdq_packed_a4_selection(
+  canonical_precision: str,
+  svdq_kwargs: Mapping[str, Any],
+) -> tuple[int | None, int | None]:
+  """Return the packed A4 ``(stages, inner_group)`` selection of one family.
+
+  Every family outside the packed A4 group stores no stage selection, so both values are ``None``
+  and the manifest records that instead of an inherited kwarg.
+
+  :param canonical_precision: Canonical precision of the run.
+  :param svdq_kwargs: Resolved SVDQ kwargs carrying the packed selections.
+  :returns: ``(packed_a4_stages, packed_a4_inner_group)``.
+  """
+
+  if canonical_precision not in _PACKED_A4_PRECISIONS:
+    return None, None
+  return (int(svdq_kwargs["packed_a4_stages"]), int(svdq_kwargs["packed_a4_inner_group"]))
 
 
 def svdq_target_key(layer: str, buffer_name: str) -> str:
@@ -250,43 +294,25 @@ def build_svdq_layer_entry(
   )
   padded_in, padded_out = svdq_padded_features(meta)
   resolved_kwargs = dict(svdq_kwargs)
+  packed_stages, packed_inner_group = svdq_packed_a4_selection(canonical, resolved_kwargs)
   return {
-    "quant_type":
-    quant_type,
-    "canonical_quant_type":
-    details["canonical_quant_type"],
-    "precision":
-    details["precision"],
-    "canonical_precision":
-    canonical,
-    "rank":
-    int(details["rank"]),
-    "weight_bits":
-    _SVDQ_WEIGHT_BITS[canonical],
-    "packed_a4_stages":
-    (int(resolved_kwargs["packed_a4_stages"]) if canonical in _PACKED_A4_PRECISIONS else None),
-    "packed_a4_inner_group":
-    (int(resolved_kwargs["packed_a4_inner_group"]) if canonical in _PACKED_A4_PRECISIONS else None),
-    "local_in_features":
-    int(in_features),
-    "local_out_features":
-    int(out_features),
-    "global_in_features":
-    int(in_features),
-    "padded_in_features":
-    padded_in,
-    "padded_out_features":
-    padded_out,
-    "has_bias":
-    bool(bias),
-    "source_bias_features":
-    int(out_features) if bias else 0,
-    "packed_layout_id":
-    _SVDQ_LAYOUT_IDS[canonical],
-    "resolved_svdq_kwargs":
-    resolved_kwargs,
-    "buffers":
-    svdq_buffer_specs(meta),
+    "quant_type": quant_type,
+    "canonical_quant_type": details["canonical_quant_type"],
+    "precision": details["precision"],
+    "canonical_precision": canonical,
+    "rank": int(details["rank"]),
+    "weight_bits": svdq_weight_bits(canonical),
+    "packed_a4_stages": packed_stages,
+    "packed_a4_inner_group": packed_inner_group,
+    "local_in_features": int(in_features),
+    "local_out_features": int(out_features),
+    "padded_in_features": padded_in,
+    "padded_out_features": padded_out,
+    "has_bias": bool(bias),
+    "source_bias_features": int(out_features) if bias else 0,
+    "packed_layout_id": svdq_packed_layout_id(canonical),
+    "resolved_svdq_kwargs": resolved_kwargs,
+    "buffers": svdq_buffer_specs(meta),
   }
 
 
@@ -309,7 +335,10 @@ def svdq_entry_structural_view(entry: Mapping[str, Any]) -> dict[str, Any]:
   Local widths and buffer shapes differ per rank, so they are excluded here and validated by the
   per-rank geometry and journal metadata checks. Everything that changes what a layer means -
   family, rank, packed stages, smooth strategy, bias presence and the per-buffer
-  dtype/ownership layout - stays bound to the jobs digest.
+  dtype/ownership layout - stays bound to the jobs digest. Every rank must therefore see the
+  same view, which is why the entry records no width that could only be derived locally: a
+  "global" width computed from the rank-local slice would silently break the digest agreement on
+  an uneven split.
 
   :param entry: Per-layer record built by :func:`build_svdq_layer_entry`.
   :returns: Rank-invariant description of the entry.
@@ -362,26 +391,26 @@ def svdq_colwise_span_spec(
   return precision, math_dtype
 
 
-def compute_svdq_colwise_weight_span(
+def local_svdq_colwise_weight_span(
   local_weight: torch.Tensor,
   *,
   precision: str,
   math_dtype: torch.dtype,
-  colwise_tp_group: Any,
   device: torch.device,
 ) -> torch.Tensor:
-  """Reduce one colwise layer's weight span once across the TP group.
+  """Return one rank's colwise weight span without reducing it across the TP group.
 
-  The shared helper performs the ``all_reduce(MAX)`` itself, so callers must never reduce the
-  returned span again. Both the online native and the streaming paths therefore produce the same
-  shared smooth factor from the same arithmetic.
+  The span arithmetic is exactly the shared :func:`~cache_dit.quantization.svdquant.quantizer.
+  compute_local_weight_span` arithmetic for a single rank: the helper only issues its
+  ``all_reduce(MAX)`` when it receives a process group, so passing ``None`` keeps this call local.
+  Streaming splits the two steps because a rank must be able to report a failed read or shape
+  check to its peers *before* any rank enters the span collective.
 
   :param local_weight: Local floating-point weight slab shaped ``[local_out, local_in]``.
   :param precision: Canonical SVDQ family precision.
   :param math_dtype: Family span reduction dtype.
-  :param colwise_tp_group: TP process group, or ``None`` for single-rank runs.
   :param device: Device holding the weight slab.
-  :returns: The shared 1-D weight span.
+  :returns: The rank-local 1-D weight span.
   """
 
   from ..svdquant.quantizer import compute_local_weight_span
@@ -390,9 +419,36 @@ def compute_svdq_colwise_weight_span(
     local_weight,
     precision=precision,
     math_dtype=math_dtype,
-    colwise_tp_group=colwise_tp_group,
+    colwise_tp_group=None,
     device=device,
   )
+
+
+def reduce_svdq_colwise_weight_span(
+  span: torch.Tensor,
+  *,
+  colwise_tp_group: Any,
+) -> torch.Tensor:
+  """MAX-reduce one colwise weight span across the TP group exactly once.
+
+  This is the second half of the online ``compute_local_weight_span(..., colwise_tp_group=group)``
+  call: a single ``all_reduce(MAX)`` over the span. A single-rank run keeps the local span
+  untouched, and a MAX over one rank is that same local value, so both paths record the identical
+  span digest.
+
+  :param span: Rank-local span produced by :func:`local_svdq_colwise_weight_span`.
+  :param colwise_tp_group: TP process group, or ``None`` for single-rank runs.
+  :returns: The shared 1-D weight span.
+  """
+
+  if colwise_tp_group is None:
+    return span
+  import torch.distributed as dist
+
+  if not dist.is_initialized():
+    return span
+  dist.all_reduce(span, op=dist.ReduceOp.MAX, group=colwise_tp_group)
+  return span
 
 
 def colwise_spans_digest(
@@ -536,14 +592,18 @@ __all__ = [
   "build_svdq_layer_entry",
   "build_svdq_meta_module",
   "colwise_spans_digest",
-  "compute_svdq_colwise_weight_span",
+  "local_svdq_colwise_weight_span",
   "quantize_svdq_local_linear",
+  "reduce_svdq_colwise_weight_span",
   "svdq_buffer_specs",
   "svdq_colwise_span_spec",
   "svdq_entry_manifest_view",
   "svdq_entry_structural_view",
+  "svdq_packed_a4_selection",
+  "svdq_packed_layout_id",
   "svdq_padded_features",
   "svdq_quant_type_details",
   "svdq_serialize_prefix",
   "svdq_target_key",
+  "svdq_weight_bits",
 ]
