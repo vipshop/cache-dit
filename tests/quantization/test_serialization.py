@@ -944,6 +944,45 @@ def test_native_fp4_reload_reapplies_fused_mlp_passes(work_dir: Path, monkeypatc
   assert restored._quantize_config.fp4_fused_mlp is True
 
 
+def test_native_fp4_fused_mlp_reloads_from_training_shell(work_dir: Path, monkeypatch) -> None:
+  """Fresh float shells default to training mode but must still reinstall inference fusion."""
+
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  class SwiGLUToy(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.proj = nn.Linear(64, 128, bias=False, dtype=torch.bfloat16)
+      self.gate_layer = nn.Linear(64, 128, bias=False, dtype=torch.bfloat16)
+      self.out = nn.Linear(128, 64, bias=False, dtype=torch.bfloat16)
+      self.activation_fn = nn.SiLU()
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+      return self.out(self.activation_fn(self.gate_layer(hidden_states)) * self.proj(hidden_states))
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", lambda *_args, **_kwargs: True)
+  config = _native_config("nvfp4", fp4_fused_mlp=True)
+  source = SwiGLUToy()
+  for name in ("proj", "gate_layer", "out"):
+    layer = getattr(source, name)
+    quantized = NVFP4Linear.from_linear_meta(layer)
+    quantized.qweight.zero_()
+    quantized.wscales.zero_()
+    quantized.wglobal_scales.zero_()
+    setattr(source, name, quantized)
+
+  component_dir = work_dir / "fp4_training_shell"
+  save_quantized_component(source, component_dir, "transformer", config)
+  shell = SwiGLUToy()
+  assert shell.training
+  restored = load_quantized_component(shell, component_dir)
+
+  assert not restored.training
+  assert restored._fp4_fused_mlp_targets["swiglu"] == 1
+  assert hasattr(restored, "_fp4_original_forward")
+
+
 @requires_native_fp8
 def test_native_fp8_fused_mlp_survives_reload(work_dir: Path) -> None:
   """A fused GELU MLP is patched again after reload and produces identical outputs."""
