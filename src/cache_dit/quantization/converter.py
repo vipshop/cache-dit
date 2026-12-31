@@ -198,19 +198,28 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
   if args.quantize_fields.get("backend") == "mindiesd":
     parser.error("MindIE-SD W8A8 is online-only. Use --quantize-config w8a8_npu at inference time.")
   _resolve_convert_parallelism(args, parser)
+  _reject_streaming_svdq_ptq(args, parser)
   if args.tp_size > 1:
     from .config import is_offline_svdq_dq_tp_supported
     from .serialization import _serialization_kind
+    from .streaming.support import SUPPORTED_STREAMING_DESCRIPTION
+    from .streaming.support import streaming_quant_supported
 
     config = build_quantize_config(args)
     kind = _serialization_kind(config)
-    allowed = kind in ("native_fp8", "native_fp4") or (
-      kind == "torchao" and config.quant_type.startswith("nvfp4")) or (
-        kind == "svdq" and is_offline_svdq_dq_tp_supported(config.quant_type))
-    if not allowed:
-      parser.error("--parallel-config currently supports TorchAO NVFP4, native FP8/NVFP4, and "
-                   "SVDQ DQ checkpoints whose family has a verified baked TP conversion; convert "
-                   "without it and use TP at serve time for other quantization types.")
+    if args.streaming:
+      allowed = streaming_quant_supported(config, serialization_kind=kind)[0]
+      if not allowed:
+        parser.error(f"--streaming --parallel-config supports {SUPPORTED_STREAMING_DESCRIPTION}; "
+                     f"{config.quant_type!r} cannot be streamed at tp={args.tp_size}.")
+    else:
+      allowed = kind in ("native_fp8", "native_fp4") or (
+        kind == "torchao" and config.quant_type.startswith("nvfp4")) or (
+          kind == "svdq" and is_offline_svdq_dq_tp_supported(config.quant_type))
+      if not allowed:
+        parser.error("--parallel-config currently supports TorchAO NVFP4, native FP8/NVFP4, and "
+                     "SVDQ DQ checkpoints whose family has a verified baked TP conversion; convert "
+                     "without it and use TP at serve time for other quantization types.")
   _resolve_streaming_args(args, parser)
   if args.quantize_type is not None and args.quantize_type.startswith("svdq"):
     if not args.quantize_type.endswith("_dq"):
@@ -229,6 +238,34 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.torch_dtype != "bfloat16":
       parser.error(f"{args.quantize_type} requires --torch-dtype bfloat16.")
   return args
+
+
+def _reject_streaming_svdq_ptq(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+  """Fail closed on streaming SVDQ PTQ before the config constructor runs.
+
+  Streaming SVDQ conversion is dynamic-quantization only in this release. The check runs before
+  any ``QuantizeConfig`` is built for ``--streaming``, so a PTQ request reports the boundary
+  instead of the missing calibration callback, and non-streaming ordering is untouched.
+
+  Note that the ``--quantize-config`` parameter table lists SVDQ ``_dq`` quant types only, so a
+  PTQ spelling never reaches this gate from the CLI: it is rejected while the parameter table is
+  parsed. The gate still owns the boundary for callers that resolve a quant type some other way,
+  and the streaming support predicate rejects the same configs, so a non-``_dq`` request can never
+  slip through the CLI or the API.
+
+  :param args: Parsed conversion arguments with resolved ``quantize_type``.
+  :param parser: Converter argument parser used for the user-facing error.
+  """
+
+  quant_type = args.quantize_type
+  if not args.streaming or quant_type is None or not quant_type.startswith("svdq"):
+    return
+  if quant_type.endswith("_dq"):
+    return
+  parser.error("--streaming supports SVDQ dynamic quantization (_dq) only in this release: "
+               "streaming PTQ requires calibration_spans_path support, which arrives in a "
+               "follow-up release. Pass an SVDQ `_dq` config, or quantize PTQ online with "
+               "QuantizeConfig(calibrate_fn=...).")
 
 
 def _resolve_streaming_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -256,13 +293,15 @@ def _resolve_streaming_args(args: argparse.Namespace, parser: argparse.ArgumentP
   if args.torch_dtype != "bfloat16":
     parser.error("--streaming requires --torch-dtype bfloat16.")
   from .serialization import _serialization_kind
+  from .streaming.support import SUPPORTED_STREAMING_DESCRIPTION
+  from .streaming.support import streaming_quant_supported
 
   config = build_quantize_config(args)
   kind = _serialization_kind(config)
-  if kind not in ("native_fp8", "native_fp4"):
-    parser.error(
-      "--streaming requires explicit cache-dit native FP8/NVFP4 quantization, for "
-      "example --quantize-config 'nvfp4,cache_dit' or 'float8_per_row,backend=cache_dit'.")
+  supported, reason = streaming_quant_supported(config, serialization_kind=kind)
+  if not supported:
+    parser.error(f"--streaming cannot convert {config.quant_type!r}: {reason} Streaming "
+                 f"conversion covers {SUPPORTED_STREAMING_DESCRIPTION}.")
   source, _, in_place = _resolve_paths(args.model_path, args.save_dir)
   if not in_place:
     parser.error("--streaming converts in place; pass --save-dir equal to MODEL_DIR.")

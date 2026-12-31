@@ -1,4 +1,4 @@
-# Risk taxonomy — eight ways a cache-dit change breaks a downstream
+# Risk taxonomy — nine ways a cache-dit change breaks a downstream
 
 Ordered by how often it bites and how expensive it is to notice. Every entry carries a real instance, so
 you can pattern-match instead of re-deriving the failure mode.
@@ -86,3 +86,35 @@ anything**. Downstreams that pass a real pipeline must rebuild the adapter or re
 `summary(module)` returns **one entry per context**, observed as 2 for a single transformer and stable
 across refreshes — do not index `[0]`. The owned-mismatch warning is de-duplicated per class name, so a
 counter that expects one line per `enable_cache` call will undercount.
+
+## R9 — private Taylor state writes, manager monkeypatches, and `CachedBlocks.forward` bypass
+
+SGLang's `python/sglang/multimodal_gen/runtime/cache/magi2_cache.py` binds deeper than public
+`enable_cache` APIs:
+
+- It replaces `context_manager.get_calibrator` and `mark_step_begin` on the instance
+  (`magi2_cache.py:302-338`) and relies on `set_Bn_buffer` / `get_Bn_buffer` continuing to route through
+  `self.get_calibrator()` (`cache-dit/src/cache_dit/caching/cache_contexts/cache_manager.py:1411-1474`).
+  If upstream reads `ctx.calibrator` directly, SGLang's modality split is silently bypassed.
+- Its prefetched static-SCM path (`magi2_cache.py:909-969`) bypasses `CachedBlocks.forward`, calls
+  `call_Fn_blocks`, iterates `block._Mn_blocks()` directly, computes residuals itself, and writes
+  `state.state["dY_current"][1] = None` and `state.state["dY_prev"] = [None] * state.order`
+  (`:950-967`). The order-1 writes are numerically neutral on current `TaylorSeerState` but rely on a
+  private dict/list layout and `update()` overwrite order.
+- Its modality-id pre-hook is registered on the **original** `transformer.blocks[0]` at `on_mount`
+  (`:342-348`) and reads positional `args[1]` as modality ids. cache-dit only swaps `transformer.blocks`
+  to the wrapper inside `transformer.forward` via `ExitStack` (`cache_adapter.py:1153-1189`) and restores
+  it on exit; the wrapper's `call_Fn_blocks` calls the original inner block as
+  `block(hidden_states, *args, **kwargs)` (`pattern_3_4_5.py:221-236`) with `ids` second, so `args[1]` is
+  `sorted_ids` (verified by `probe_magi2.py` check 11 on non-prefetch forwards). If ids stop arriving,
+  `_ensure_layout` silently sets `_vid_end = seq_len` (`:198-209`), turning modality-split calibration
+  into all-video Taylor without raising.
+- External calibrator state stored on `cm` instead of `ctx.calibrator` is not fully covered by pass
+  snapshots introduced in v1.5.12 (#1603): injected exceptions on modern cache-dit restore context
+  counters while leaving the external calibrator's `current_step` and `_ts_state` advanced.
+
+Version boundaries verified with `scripts/probe_magi2.py`: `#1114` (continuous cache streak) in v1.5.3
+affects dynamic policy (covered static SCM returns earlier); `#1508` (static mask cold-start guard and
+past-mask fallback) in v1.5.10 changes `can_cache` outcomes; `#1603` (pass snapshot) in v1.5.12 changes
+exception recovery only partially. See `references/magi2-compatibility.md` for the current matrix and
+probe commands.

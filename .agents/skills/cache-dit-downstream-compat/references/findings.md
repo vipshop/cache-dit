@@ -78,3 +78,11 @@ sglang's `_CUSTOM_BLOCK_ADAPTER_SPECS`, vllm-omni's `_cache_dit_adapter_config` 
 | `cache_dit.attention._interface` | `cache_dit.attention.interface` |
 | `cache_dit.kernels._svdquant` | `cache_dit.kernels.svdquant` |
 | `cache_dit.quantization.svdq_is_available()` | `cache_dit.kernels.cuda_ext_is_available()` |
+
+## Later audits
+
+- 2026-12-31 — SGLang `runtime/cache/magi2_cache.py` private-state and monkeypatch audit: see
+  `magi2-compatibility.md` for the touch-surface table, CPU probe script, current matrix (`v1.3.0`,
+  `v1.5.1`, `v1.5.14`, and `main` at `32901aea`), and
+  [sgl-project/sglang#62745](https://github.com/sgl-project/sglang/pull/62745) boundary. This is a
+  separate dated entry; the 2026-11-13 snapshot above is intentionally unchanged.
