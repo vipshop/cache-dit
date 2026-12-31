@@ -49,12 +49,28 @@ class VideoJob:
 class VideoJobManager:
   """Own local video jobs while sharing the server's single inference lock."""
 
-  def __init__(self, engine: Any):
+  def __init__(
+    self,
+    engine: Any,
+    *,
+    max_history: int = 256,
+    max_queue_depth: Optional[int] = None,
+    shutdown_grace_timeout_s: Optional[float] = 5.0,
+  ):
+    if max_history < 1:
+      raise ValueError("max_history must be a positive integer.")
+    if max_queue_depth is not None and max_queue_depth < 1:
+      raise ValueError("max_queue_depth must be a positive integer or None.")
+    if shutdown_grace_timeout_s is not None and shutdown_grace_timeout_s < 0:
+      raise ValueError("shutdown_grace_timeout_s must be non-negative or None.")
     self.engine = engine
     self.model = engine.model
     self.mapper = engine.mapper
     self.output_dir = Path(engine.store.output_dir) / "videos"
     self.output_dir.mkdir(parents=True, exist_ok=True)
+    self.max_history = max_history
+    self.max_queue_depth = max_queue_depth
+    self.shutdown_grace_timeout_s = shutdown_grace_timeout_s
     self._jobs: dict[str, VideoJob] = {}
     self._sequence = 0
     self._closed = False
@@ -108,6 +124,11 @@ class VideoJobManager:
                        "The video service is closed.",
                        error_type="server_error",
                        code="engine_closed")
+    if self.max_queue_depth is not None and self._active_count() >= self.max_queue_depth:
+      raise ServeError(429,
+                       f"Video queue is full ({self.max_queue_depth} active job(s)); retry later.",
+                       error_type="rate_limit_error",
+                       code="queue_full")
     kwargs, seed, size, num_frames, fps = self.mapper.map_video(data)
     self._sequence += 1
     video_id = f"video_{uuid.uuid4().hex}"
@@ -147,6 +168,21 @@ class VideoJobManager:
         height, width = shape[:2]
     return int(width), int(height), int(num_frames)
 
+  def _active_count(self) -> int:
+    return sum(1 for job in self._jobs.values() if job.status not in ("completed", "failed"))
+
+  def _prune_terminal(self) -> None:
+    terminal = [job for job in self._jobs.values() if job.status in ("completed", "failed")]
+    overflow = len(terminal) - self.max_history
+    if overflow <= 0:
+      return
+    terminal.sort(key=lambda job: (job.created_at, job.sequence))
+    for job in terminal[:overflow]:
+      job.deleting = True
+      self._jobs.pop(job.id, None)
+      if job.active_downloads == 0:
+        job.path.unlink(missing_ok=True)
+
   async def _run(self, job: VideoJob) -> None:
     try:
       async with self.engine._lock:
@@ -156,6 +192,7 @@ class VideoJobManager:
         try:
           output, job.inference_time_s = await asyncio.shield(inference)
         except asyncio.CancelledError:
+          self._mark_cancelled(job)
           await asyncio.gather(inference, return_exceptions=True)
           raise
       width, height, job.num_frames = self._actual_geometry(output.video)
@@ -181,6 +218,19 @@ class VideoJobManager:
       job.completed_at = int(time.time())
       job.error = {"code": "inference_failed", "message": str(exc)}
       logger.exception("Video job %s failed.", job.id)
+    finally:
+      self._prune_terminal()
+
+  @staticmethod
+  def _mark_cancelled(job: VideoJob) -> None:
+    if job.status != "in_progress":
+      return
+    job.status = "failed"
+    job.completed_at = int(time.time())
+    job.error = {
+      "code": "cancelled",
+      "message": "Video job was cancelled before completion.",
+    }
 
   def retrieve(self, video_id: str) -> VideoResponse:
     """Return one job snapshot.
@@ -269,8 +319,8 @@ class VideoJobManager:
       job.path.unlink(missing_ok=True)
     return VideoDeleteResponse(id=video_id, deleted=True)
 
-  async def close(self) -> None:
-    """Cancel queued jobs, wait for active inference and stop accepting new jobs."""
+  async def close(self, grace_timeout_s: Optional[float] = None) -> None:
+    """Cancel queued jobs, wait a bounded grace period for active ones and stop accepting jobs."""
     if self._closed:
       return
     self._closed = True
@@ -278,5 +328,23 @@ class VideoJobManager:
     for job in jobs:
       if job.status == "queued" and job.task is not None:
         job.task.cancel()
-    await asyncio.gather(*(job.task for job in jobs if job.task is not None),
-                         return_exceptions=True)
+    pending = {job.task for job in jobs if job.task is not None and not job.task.done()}
+    if not pending:
+      return
+    timeout = self.shutdown_grace_timeout_s if grace_timeout_s is None else grace_timeout_s
+    if timeout is None:
+      await asyncio.wait(pending)
+      return
+    _done, pending = await asyncio.wait(pending, timeout=timeout)
+    if not pending:
+      return
+    for task in pending:
+      task.cancel()
+    _done, still_running = await asyncio.wait(
+      pending,
+      timeout=min(1.0, max(0.1, timeout * 0.2)),
+    )
+    logger.warning(
+      "Timed out waiting %.2fs for %d video job(s) to finish during shutdown; cancelled them "
+      "(%d still pending uninterruptible worker threads).", timeout, len(pending),
+      len(still_running))

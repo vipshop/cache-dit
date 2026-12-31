@@ -109,6 +109,10 @@ curl -s http://127.0.0.1:8000/v1/images/generations \
 | `--api-key` | `$CACHE_DIT_API_KEY` | 可选 Bearer token；`/health` 保持公开 |
 | `--max-image-mb` | `20` | 单图上传上限 |
 | `--public-url` | 请求 base URL | 反向代理后的外部 URL 前缀 |
+| `--max-queue-depth` | None | 活跃（queued 或 in_progress）视频 job 上限，超出时创建请求返回 HTTP 429 |
+| `--request-timeout` | None | 等待单推理槽位的最长秒数（排队等待，不含生成耗时）；超时返回 HTTP 504 |
+| `--shutdown-grace-timeout` | `5.0` | 关停时等待运行中视频 job 的宽限秒数，超时后取消 |
+| `--max-history` | `256` | 内存中保留的已完成/失败视频 job 与生成图像记录上限，超出淘汰最旧项 |
 | `--executor {ray}` | `ray` | 执行后端；当前只支持 Ray |
 | `--ray-address` | None | 已有 Ray 集群地址 |
 | `--ray-runtime-env` | None | 传给 `ray.init` 的 JSON |

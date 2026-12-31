@@ -6,6 +6,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 from PIL import Image
 
@@ -28,6 +29,8 @@ class OutputRecord:
   created: int
   seed: int
   output_format: str
+  active_downloads: int = 0
+  deleting: bool = False
 
   @property
   def media_type(self) -> str:
@@ -35,11 +38,14 @@ class OutputRecord:
 
 
 class OutputStore:
-  """Store generated images on disk with a small in-memory index."""
+  """Store generated images on disk with a bounded in-memory index."""
 
-  def __init__(self, output_dir: str):
+  def __init__(self, output_dir: str, max_records: Optional[int] = 256):
+    if max_records is not None and max_records < 1:
+      raise ValueError("max_records must be a positive integer or None.")
     self.output_dir = Path(output_dir)
     self.output_dir.mkdir(parents=True, exist_ok=True)
+    self.max_records = max_records
     self._records: dict[str, OutputRecord] = {}
 
   def save(self, image: Image.Image, *, output_format: str, seed: int, size: str,
@@ -62,9 +68,10 @@ class OutputStore:
     buffer = io.BytesIO()
     image.save(buffer, format=pil_format, **save_kwargs)
     payload = buffer.getvalue()
+    token = uuid.uuid4().hex
     record = OutputRecord(
-      id=f"img_{uuid.uuid4().hex}",
-      path=self.output_dir / f"img_{uuid.uuid4().hex}{extension}",
+      id=f"img_{token}",
+      path=self.output_dir / f"img_{token}{extension}",
       size=size,
       created=int(time.time()),
       seed=seed,
@@ -72,8 +79,44 @@ class OutputStore:
     )
     record.path.write_bytes(payload)
     self._records[record.id] = record
+    self._prune()
     b64_json = base64.b64encode(payload).decode("ascii") if include_b64 else None
     return record, b64_json, len(payload)
+
+  def _drop(self, image_id: str) -> OutputRecord | None:
+    record = self._records.pop(image_id, None)
+    if record is None:
+      return None
+    record.deleting = True
+    if record.active_downloads == 0:
+      record.path.unlink(missing_ok=True)
+    return record
+
+  def _prune(self) -> None:
+    if self.max_records is None:
+      return
+    while len(self._records) > self.max_records:
+      self._drop(next(iter(self._records)))
+
+  def acquire_content(self, image_id: str) -> OutputRecord:
+    """Pin one stored image so eviction keeps its file until the download finishes.
+
+    :param image_id: Identifier returned in an image URL.
+    :returns: Stored output record that must be passed to :meth:`release_content`.
+    """
+    record = self.get(image_id)
+    record.active_downloads += 1
+    return record
+
+  def release_content(self, record: OutputRecord) -> None:
+    """Release one pinned download and unlink an evicted record after its last reader.
+
+    :param record: Previously acquired stored output record.
+    :returns: None.
+    """
+    record.active_downloads -= 1
+    if record.active_downloads == 0 and record.deleting:
+      record.path.unlink(missing_ok=True)
 
   def get(self, image_id: str) -> OutputRecord:
     """Return one stored image record or raise a 404 error.

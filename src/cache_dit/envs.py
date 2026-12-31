@@ -1,6 +1,19 @@
 import os
 
 
+def env_bool(name: str, default: bool = False) -> bool:
+  """Parse a boolean environment variable without raising on string values.
+
+  :param name: Environment variable name.
+  :param default: Value used when the variable is unset.
+  :returns: True for ``1``, ``true`` and ``yes`` (case-insensitive), False otherwise.
+  """
+  value = os.environ.get(name)
+  if value is None:
+    return default
+  return value.strip().lower() in ("1", "true", "yes")
+
+
 class ENV(object):
   # ENVs for cache-dit
 
@@ -66,11 +79,11 @@ class ENV(object):
   CACHE_DIT_FORCE_ONLY_RANK0_LOGGING: bool = bool(
     int(os.environ.get("CACHE_DIT_FORCE_ONLY_RANK0_LOGGING", "1")))
 
-  # Force enable loggers suppress in cache-dit by setting the environment variable to 1.
-  # By default, cache-dit DON'T suppresses some noisy loggers. Users can set this variable
-  # to 1 to suppress these loggers globally, which is recommended for better log readability.
-  CACHE_DIT_ENABLE_LOGGERS_SUPPRESS: bool = bool(
-    int(os.environ.get("CACHE_DIT_ENABLE_LOGGERS_SUPPRESS", "0")))
+  # Force enable loggers suppress in cache-dit by setting the environment variable to 1
+  # (or true/yes). By default, cache-dit DON'T suppresses some noisy loggers. Users can set
+  # this variable to suppress these loggers globally, which is recommended for better log
+  # readability.
+  CACHE_DIT_ENABLE_LOGGERS_SUPPRESS: bool = env_bool("CACHE_DIT_ENABLE_LOGGERS_SUPPRESS")
 
   # Quantization ENVs
 
