@@ -35,6 +35,14 @@ class CFGAdapter:
     if self.mode == "batch":
       # Batched adapters determine activation from the actual transformer batch.
       return None
+    if self.family == "flux":
+      # Flux is guidance-distilled: it only runs its second, negative branch
+      # when true classifier-free guidance is requested with a negative prompt
+      # (diffusers `do_true_cfg`).
+      has_neg_prompt = (values.get("negative_prompt") is not None
+                        or (values.get("negative_prompt_embeds") is not None
+                            and values.get("negative_pooled_prompt_embeds") is not None))
+      return bool(values.get("true_cfg_scale", 1.0) > 1.0 and has_neg_prompt)
     if self.family == "qwen":
       return bool(
         values.get("true_cfg_scale", 1.0) > 1.0
@@ -85,6 +93,18 @@ class CFGAdapter:
         "a callback can replace captured positive/negative conditions between steps.")
 
   def capture_prompt(self, request: Any, output: Any) -> None:
+    if self.family == "flux":
+      # Flux encode_prompt returns (embeds, pooled_projections, ids) and is
+      # called once per branch: positive first, then negative under true CFG.
+      if not isinstance(output, tuple) or len(output) != 3:
+        raise ValueError("Flux encode_prompt must return exactly three values.")
+      if any(not isinstance(item, torch.Tensor) for item in output):
+        raise ValueError("Flux encode_prompt must return three Tensors.")
+      expected = 2 if request.cfg_active else 1
+      if len(request.conditions) >= expected:
+        raise ValueError("Unexpected extra Flux encode_prompt call in one CFG request.")
+      request.conditions.append((output, None))
+      return
     if not isinstance(output, tuple) or len(output) != 2:
       raise ValueError("Sequential CFG encode_prompt must return exactly two values.")
     if self.family == "qwen":
@@ -107,7 +127,7 @@ class CFGAdapter:
       request.conditions.extend(((positive, None), (negative, None)))
 
   def ready(self, request: Any) -> None:
-    expected = (2 if request.cfg_active else 1) if self.family == "qwen" else 2
+    expected = (2 if request.cfg_active else 1) if self.family in ("qwen", "flux") else 2
     if len(request.conditions) != expected:
       raise ValueError("Missing sequential CFG conditions: call the pipeline, not its transformer.")
 
@@ -115,6 +135,17 @@ class CFGAdapter:
     """Replace only proven branch-dependent fields, preserving all shared inputs."""
     self.ready(request)
     result = dict(arguments)
+    if self.family == "flux":
+      # Flux's uncond call replaces all three text conditions of its cond call;
+      # the positional order matches the captured encode_prompt output.
+      conditions, _ = request.conditions[1]
+      for key, negative in zip(("encoder_hidden_states", "pooled_projections", "txt_ids"),
+                               conditions):
+        positive = arguments.get(key)
+        if not isinstance(positive, torch.Tensor):
+          raise ValueError(f"Flux sequential CFG requires Tensor {key}.")
+        result[key] = negative.to(device=positive.device, dtype=positive.dtype)
+      return result
     positive = arguments.get("encoder_hidden_states")
     negative, negative_mask = request.conditions[1]
     if not isinstance(positive, torch.Tensor) or not isinstance(negative, torch.Tensor):
@@ -149,6 +180,8 @@ _ADAPTERS = {
   CFGAdapter("wan", "sequential", model_names=("transformer", "transformer_2")),
   "WanImageToVideoPipeline":
   CFGAdapter("wan", "sequential", model_names=("transformer", "transformer_2")),
+  "FluxPipeline":
+  CFGAdapter("flux", "sequential"),
 }
 
 
