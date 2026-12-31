@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Copyright (c) 2026 SandAI. All Rights Reserved.
+# Adapted from vLLM-Omni: https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/diffusion/models/magi2/pipeline.py
 """Minimal public pipeline for the released 482B MAGI-2 NVFP4 TP8 checkpoint.
 
 This is deliberately separate from :class:`Magi2PreviewPipeline`. The complete
