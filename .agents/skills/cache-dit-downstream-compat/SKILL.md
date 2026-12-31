@@ -40,7 +40,10 @@ python scripts/scan_refs.py <downstream-dir> --json     # machine readable
 
 It AST-walks every `*.py` and reports `from cache_dit…import X`, `import cache_dit` + `cache_dit.<attr>`
 uses. Do not rely on `grep` alone: multi-line imports and `getattr(cache_dit, name)` are easy to miss,
-and comments/docs produce false positives. Also do not treat this scan as sufficient for SGLang's
+and comments/docs produce false positives. Skip rules apply to directory segments *relative to the scan
+root only* (`rel.parts[:-1]`): a checkout that itself lives under `.tmp/` is scanned normally — the
+root's own path never masks the tree — while real in-repo `.tmp`/`build`/`third_party` subdirectories
+are still pruned. Also do not treat this scan as sufficient for SGLang's
 `runtime/cache/magi2_cache.py`: it has one lazy `cache_dit` import but mostly reaches cache-dit through
 `context_manager` monkeypatches, duck-typed `CachedBlocks` methods, and `TaylorSeerState` dictionary
 mutations. Use `scripts/probe_magi2.py` and `references/magi2-compatibility.md` for that extension.
@@ -171,6 +174,38 @@ the **same Python class**: 1.5.1 marks the pipe class as cached. SGLang itself a
 per-instance subclasses (`cache_dit_integration.py:63-80`). Do not mistake a combined probe script's
 class-flag collision for a MAGI-2 incompatibility; isolate cases or give each its own class.
 
+## Step 4c — vLLM-Omni private cache contracts (`scripts/probe_vllm_omni.py`)
+
+Run this when auditing `vllm_omni/diffusion/cache/cachedit/`, bumping vLLM-Omni's cache-dit pin, or
+preparing a cache-dit release after `CachedAdapter` / `CachedBlocks` / context-manager /
+`FakeDiffusionPipeline` changes. vLLM-Omni imports **private** `cache_dit.caching.*` symbols (7 of
+them, including `FakeDiffusionPipeline` and `ContextNotExistError`) and its custom enablers subclass
+`CachedAdapter`, `CachedContextManager` and both `CachedBlocks_Pattern_*` classes, so the public
+`probe_api.py` surface is not enough. CPU-only, real target `cache_dit`, exit 1 on any `FAIL`:
+
+```bash
+ENV_PY="$(conda info --base)/envs/<env>/bin/python"   # explicit conda Python, not conda run
+PYTHONPATH=<cache-dit>/src CUDA_VISIBLE_DEVICES="" \
+  "$ENV_PY" scripts/probe_vllm_omni.py \
+  --label <label> --expect-root <cache-dit>/src/cache_dit \
+  [--repo <vllm-omni-checkout>] --json-out vllm-omni-compat/<label>.json
+```
+
+What it checks (9 checks): `cache_dit.__file__` under `--expect-root`; the 6 top-level + 7 private
+symbols importable; the exact kwargs vLLM-Omni passes (`summary(details=, logging=)`,
+`steps_mask(mask_policy=, total_steps=)`, `enable_cache(cache_config=, calibrator_config=)`,
+`DBCacheConfig().reset(...)` with its six keys, `CachedAdapter.apply(...)` and the
+`CachedContextManager(name=, persistent_context=)` / `CachedBlocks_Pattern_3_4_5.__init__` subclass
+faces); real `refresh_context(num_inference_steps=|cache_config=|verbose=)` calls; the enable
+lifecycle private-state contract (`FakeDiffusionPipeline` pipe, class-level `_is_cached`,
+`_context_manager` / `_context_names`, strong-hit denoise loop on an `rdt=1e9` positive control,
+`ContextNotExistError`, context cache-config write-back, `disable_cache(original_adapter)`); the
+stock `CachedAdapter.apply(...)` path; disable → delete pipe-class marker → re-enable (the
+`backend.py:422-424` dance); and, with `--repo`, resolution of every cache-dit import binding found
+in that checkout. Touch-point tables, per-checkout matrix and the owned-attribute boundary
+(`_cache_dit_targets` etc. are vLLM-Omni's own, not cache-dit's) live in
+`references/vllm-omni-compatibility.md`. Import/contract level only — it does not run a vLLM engine.
+
 ## Step 5 — run the downstream's own tests, cheapest first
 
 | downstream | command | notes |
@@ -179,7 +214,7 @@ class-flag collision for a MAGI-2 incompatibility; isolate cases or give each it
 | sglang-diffusion MAGI-2 extension | See Step 4b (`scripts/probe_magi2.py --sglang <sglang> ...`) | Real `cache-dit` + real `magi2_cache`, CPU-only; primary evidence for this file |
 | sglang MAGI-2 pure-Python smoke | `PYTHONPATH=<sglang>/python CUDA_VISIBLE_DEVICES="" python -m pytest python/sglang/multimodal_gen/test/unit/test_magi2_base.py -q -k "asym_cache_request_boundaries or modality_extrapolation_resets_on_shape_and_request_changes"` | `test_magi2_base.py:433` and `:462` only test pure-Python controller/calibrator classes and never trigger the lazy `cache-dit` import at `magi2_cache.py:84` |
 | xDiT | `CUDA_VISIBLE_DEVICES="" PYTHONPATH=<xDiT>:<stub-dir> python -m pytest tests/unit/model_executor/cache/ -q` | needs `CUDA_VISIBLE_DEVICES=""` (else `fp8_comms` hard-imports `yunchang`) plus stubs for `yunchang` / `distvae` |
-| vllm-omni | `PYTHONPATH=<vllm-omni> python -c "from vllm_omni.diffusion.cache.cachedit import backend, model_specific"` | needs real `vllm`; if absent, verify the import face symbol-by-symbol instead and say so |
+| vllm-omni | See Step 4c (`scripts/probe_vllm_omni.py --repo <vllm-omni> ...`); import-face smoke: `PYTHONPATH=<vllm-omni> python -c "from vllm_omni.diffusion.cache.cachedit import backend, model_specific"` | the smoke line needs real `vllm`; if absent, the probe's symbol-by-symbol checks are the evidence and say so |
 | TensorRT-LLM | `pytest tests/unittest/_torch/visual_gen/test_cache_dit.py` | needs `tensorrt_llm` (compiled libs + `nvtx`); when unavailable, fall back to static + probe evidence and label it |
 
 Report what you could **not** run. "Import face verified, runtime not executed" is an acceptable
@@ -225,6 +260,9 @@ options. Never report a verdict without a file:line or a probe transcript.
   and which traps each downstream already guards against.
 - `references/magi2-compatibility.md` — SGLang `magi2_cache.py` touch surface, private-state failure
   modes, current CPU-probed matrix (`v1.3.0`, `v1.5.1`, `v1.5.14`, and a dated `main` SHA), and repro
+  commands.
+- `references/vllm-omni-compatibility.md` — vLLM-Omni `cachedit/` private import face, call-face
+  kwargs, private attribute/lifecycle contract, probed matrix (`04e65ff0`, `2abb4828`), and repro
   commands.
 
 ## Traps that cost time

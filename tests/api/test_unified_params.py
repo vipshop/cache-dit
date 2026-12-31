@@ -170,3 +170,110 @@ def test_quantize_config_precision_plan_parses_via_unified_parser():
     "attn.to_q": "float8_weight_only",
     "attn.to_k": "float8_per_row",
   }
+
+
+# Guard gates for the in-repo downstream-compat skill assets (compat-vllm-omni-probe lane).
+# The scripts are git-tracked at .agents/skills/cache-dit-downstream-compat/scripts and are
+# exercised as subprocesses so the gates run in every CI venv (stdlib only, no einops).
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_COMPAT_SCRIPTS = _REPO_ROOT / ".agents" / "skills" / "cache-dit-downstream-compat" / "scripts"
+_SCAN_REFS = _COMPAT_SCRIPTS / "scan_refs.py"
+_PROBE_VLLM_OMNI = _COMPAT_SCRIPTS / "probe_vllm_omni.py"
+
+_DOWNSTREAM_IMPORT = "from cache_dit import enable_cache\n"
+
+
+def _run_scan_refs(root):
+  proc = subprocess.run(
+    [sys.executable, "-B", str(_SCAN_REFS),
+     str(root), "--json"],
+    capture_output=True,
+    text=True,
+    timeout=120,
+    check=True,
+  )
+  return json.loads(proc.stdout)
+
+
+def _probe_command(label, expect_root, json_out):
+  return [
+    sys.executable,
+    "-B",
+    str(_PROBE_VLLM_OMNI),
+    "--label",
+    label,
+    "--expect-root",
+    str(expect_root),
+    "--json-out",
+    str(json_out),
+  ]
+
+
+def _probe_env(prepend_pythonpath=None):
+  parts = [str(_REPO_ROOT / "src")]
+  if prepend_pythonpath is not None:
+    parts.insert(0, str(prepend_pythonpath))
+  env = dict(os.environ)
+  env["PYTHONPATH"] = os.pathsep.join(parts)
+  env["CUDA_VISIBLE_DEVICES"] = ""
+  env["PYTHONDONTWRITEBYTECODE"] = "1"
+  return env
+
+
+def test_scan_refs_skips_only_subdirs_relative_to_the_scan_root(tmp_path):
+  assert _SCAN_REFS.exists(), "scan_refs.py missing from the tracked skill copy"
+  plain = tmp_path / "plain_repo"
+  plain.mkdir()
+  (plain / "mod.py").write_text(_DOWNSTREAM_IMPORT, encoding="utf-8")
+  nested_root = tmp_path / ".tmp" / "nested_repo"
+  nested_root.mkdir(parents=True)
+  (nested_root / "mod.py").write_text(_DOWNSTREAM_IMPORT, encoding="utf-8")
+  (plain / ".tmp").mkdir()
+  (plain / ".tmp" / "ignored.py").write_text(_DOWNSTREAM_IMPORT, encoding="utf-8")
+
+  plain_scan = _run_scan_refs(plain)
+  nested_scan = _run_scan_refs(nested_root)
+  assert len(plain_scan["imports"]) == 1
+  assert all("ignored" not in entry[0] for entry in plain_scan["imports"])
+  assert len(nested_scan["imports"]) == len(plain_scan["imports"])
+  assert len(nested_scan["imports"]) > 0
+  for entry in nested_scan["imports"]:
+    assert entry[2] == "cache_dit" and entry[3] == "enable_cache"
+
+
+def test_probe_vllm_omni_passes_on_target_tree(tmp_path):
+  assert _PROBE_VLLM_OMNI.exists(), "probe_vllm_omni.py missing from the tracked skill copy"
+  json_out = tmp_path / "probe_base.json"
+  proc = subprocess.run(
+    _probe_command("ci-gate-base", _REPO_ROOT / "src" / "cache_dit", json_out),
+    capture_output=True,
+    text=True,
+    env=_probe_env(),
+    timeout=600,
+  )
+  assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+  report = json.loads(json_out.read_text(encoding="utf-8"))
+  assert report["counts"]["FAIL"] == 0
+
+
+def test_probe_vllm_omni_fails_on_broken_cache_dit(tmp_path):
+  assert _PROBE_VLLM_OMNI.exists(), "probe_vllm_omni.py missing from the tracked skill copy"
+  fake_src = tmp_path / "fake_src"
+  fake_pkg = fake_src / "cache_dit"
+  fake_pkg.mkdir(parents=True)
+  (fake_pkg / "__init__.py").write_text('__version__ = "0.0-fake"\n', encoding="utf-8")
+  json_out = tmp_path / "probe_fake.json"
+  proc = subprocess.run(
+    _probe_command("ci-gate-fault-injection", fake_pkg, json_out),
+    capture_output=True,
+    text=True,
+    env=_probe_env(prepend_pythonpath=fake_src),
+    timeout=600,
+  )
+  assert proc.returncode != 0, f"probe passed against a stub package:\n{proc.stdout}"

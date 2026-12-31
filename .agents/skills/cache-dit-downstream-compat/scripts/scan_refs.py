@@ -33,8 +33,11 @@ SKIP_DIRS = {
 
 
 def iter_py(root: Path):
+  # Only directory segments *relative to the scan root* are filtered. Matching absolute
+  # path parts would skip the whole tree whenever the root itself lives under a skipped
+  # directory name (e.g. a checkout cloned into `.tmp/`).
   for path in root.rglob("*.py"):
-    if any(part in SKIP_DIRS for part in path.parts):
+    if any(part in SKIP_DIRS for part in path.relative_to(root).parts[:-1]):
       continue
     yield path
 
