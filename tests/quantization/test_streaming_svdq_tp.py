@@ -129,14 +129,32 @@ def _component_dir(root: Path, tp: int = 1, rank: int = 0) -> Path:
   return path
 
 
-def _truncate_journal(comp_dir: Path, root: Path, *, key: str, delete_removed_files: bool) -> None:
-  """Drop the journal tail starting at ``key`` so a resume must recompute those shards."""
+def _partial_job_cut_index(comp_dir: Path) -> int:
+  """Return the first shard index whose cut splits one SVDQ layer's buffer set.
+
+  A layer's buffers are emitted by one job, so a cut that keeps part of them and drops the rest is
+  what makes a resume recompute a partially present job instead of a whole one.
+  """
+
+  payload = json.loads((comp_dir / "streaming_journal.json").read_text())
+  first_seen: dict[str, int] = {}
+  for index, record in enumerate(payload["files"]):
+    for item in record["tensors"]:
+      layer = item["key"].rpartition(".")[0]
+      if first_seen.setdefault(layer, index) != index:
+        return index
+  raise AssertionError("no SVDQ layer spans a streaming shard boundary in this checkpoint")
+
+
+def _truncate_journal(comp_dir: Path, root: Path, *, index: int,
+                      delete_removed_files: bool) -> None:
+  """Drop the journal tail starting at shard ``index`` so a resume must recompute those shards."""
 
   journal_path = comp_dir / "streaming_journal.json"
   payload = json.loads(journal_path.read_text())
   files = payload["files"]
-  index = next(position for position, record in enumerate(files)
-               if any(item["key"] == key for item in record["tensors"]))
+  if not 0 < index < len(files):
+    raise AssertionError(f"shard cut {index} leaves no partial journal out of {len(files)} shards")
   removed = files[index:]
   payload["files"] = files[:index]
   payload["output_bytes"] = sum(item["bytes"] for record in payload["files"]
@@ -231,10 +249,12 @@ def test_streaming_svdq_tp2_asymmetric_resume_collective_completes(tmp_path: Pat
                                       smooth=base["SMOOTH"],
                                       tag="fresh")
   _assert_rank_results(completed, results, 2)
-  layer = sorted(results[0]["loaded_types"])[0]
-  _truncate_journal(_component_dir(root, 2, 1),
+  # Cut rank 1's journal inside one layer's buffer set, so the resume keeps part of a job and has
+  # to recompute the rest instead of writing the whole checkpoint again.
+  comp_dir = _component_dir(root, 2, 1)
+  _truncate_journal(comp_dir,
                     root,
-                    key=f"{layer}.qweight",
+                    index=_partial_job_cut_index(comp_dir),
                     delete_removed_files=True)
   completed, results, _ = _run_worker(tmp_path,
                                       root,
@@ -250,6 +270,7 @@ def test_streaming_svdq_tp2_asymmetric_resume_collective_completes(tmp_path: Pat
   assert report0["completed_by_resume"] is True
   assert report1["completed_by_resume"] is False
   assert report1["recomputed_partial_jobs"] > 0
+  assert report1["resume_existing_keys"] > 0
   for rank, result in enumerate(results):
     assert result["parity"]["mismatches"] == []
 
