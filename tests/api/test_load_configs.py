@@ -397,15 +397,17 @@ def test_install_cpu_deps_composite_action_contract():
   restore_idx = next(i for i, s in enumerate(inner)
                      if str(s.get("uses", "")).startswith("actions/cache/restore@"))
   verify_restored_idx = next(i for i, s in enumerate(inner) if s.get("id") == "verify_restored")
-  exact_idx = next(i for i, s in enumerate(inner) if "--force-reinstall" in s.get("run", ""))
+  exact_idx = next(i for i, s in enumerate(inner)
+                   if str(s.get("name", "")).startswith("Refresh pytest"))
   full_idx = next(i for i, s in enumerate(inner) if s.get("id") == "full_install")
+  verify_pytest_idx = next(i for i, s in enumerate(inner) if s.get("id") == "verify_pytest")
   save_idx = next(i for i, s in enumerate(inner)
                   if str(s.get("uses", "")).startswith("actions/cache/save@"))
   einops_idx = next(i for i, s in enumerate(inner) if "inputs.einops == 'true'" in s.get("if", ""))
   accel_idx = next(i for i, s in enumerate(inner)
                    if "inputs.accelerate == 'true'" in s.get("if", ""))
 
-  assert meta_idx < restore_idx < verify_restored_idx < exact_idx < full_idx < save_idx
+  assert meta_idx < restore_idx < verify_restored_idx < exact_idx < full_idx < verify_pytest_idx < save_idx
   assert einops_idx > save_idx and accel_idx > save_idx
 
   restore = inner[restore_idx]
@@ -424,6 +426,7 @@ def test_install_cpu_deps_composite_action_contract():
   assert "steps.restore_site_packages.outputs.cache-hit == 'true'" in exact["if"]
   assert "steps.verify_restored.outcome == 'success'" in exact["if"]
   assert 'pytest>=9.1' in exact["run"] and "--no-deps -e ." in exact["run"]
+  assert '--force-reinstall --no-deps "pytest>=9.1"' in exact["run"]
 
   full = inner[full_idx]
   assert not full.get("continue-on-error", False)
@@ -431,11 +434,19 @@ def test_install_cpu_deps_composite_action_contract():
   assert "steps.restore_site_packages.outputs.cache-hit != 'true'" in full["if"]
   assert "steps.verify_restored.outcome != 'success'" in full["if"]
   assert "-U torch torchvision --index-url https://download.pytorch.org/whl/cpu" in full["run"]
-  assert '-U "pytest>=9.1"' in full["run"] and "pip install -e . --no-build-isolation" in full["run"]
+  assert '-U --force-reinstall "pytest>=9.1"' in full["run"]
+  assert "pip install -e . --no-build-isolation" in full["run"]
+
+  verify_pytest = inner[verify_pytest_idx]
+  assert verify_pytest["shell"] == "bash"
+  assert 'test -x "$SCRIPTS/pytest"' in verify_pytest["run"]
+  assert 'sysconfig.get_paths()["scripts"]' in verify_pytest["run"]
+  assert "pytest --version" in verify_pytest["run"]
 
   save = inner[save_idx]
   assert "success()" in save["if"] and "github.event_name != 'pull_request'" in save["if"]
   assert "steps.full_install.outcome == 'success'" in save["if"]
+  assert "steps.verify_pytest.outcome == 'success'" in save["if"]
   assert save["with"]["path"] == restore["with"]["path"]
   assert save["with"]["key"] == restore["with"]["key"]
 
@@ -443,5 +454,6 @@ def test_install_cpu_deps_composite_action_contract():
   assert "accelerate>=1.0" in inner[accel_idx]["run"]
   for base_run in (exact["run"], full["run"]):
     assert "einops" not in base_run and "accelerate" not in base_run
-  for non_optional in (exact, inner[einops_idx], inner[accel_idx]):
+  for non_optional in (exact, verify_pytest, inner[einops_idx], inner[accel_idx]):
     assert not non_optional.get("continue-on-error", False)
+  assert not verify_pytest.get("if")
