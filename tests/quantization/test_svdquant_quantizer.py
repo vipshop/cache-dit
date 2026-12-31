@@ -667,6 +667,70 @@ def test_svdquant_quantizer_from_smooth_scale_preserves_runtime_and_original_vec
   )
 
 
+def test_svdquant_quantizer_pads_a_partial_weight_group() -> None:
+  """An input width that ends inside a weight group quantizes through the runtime's K padding."""
+
+  for precision, in_features, group_size, groups in (
+    ("int4", 32, 64, 2),  # group 64: one real group plus the padding one
+    ("int4", 100, 64, 2),
+    ("nvfp4", 20, 16, 8),
+  ):
+    quant_in_features = ((in_features + group_size - 1) // group_size) * group_size
+    for rank in (0, 32):
+      linear = _make_cpu_linear(in_features, 64)
+      smooth = torch.linspace(0.5, 1.5, in_features, dtype=torch.float32)
+      state_dict: dict[str, torch.Tensor] = svdq_quantizer._quantize_from_smooth_scale(
+        linear,
+        smooth,
+        smooth_scale_orig=smooth.clone(),
+        rank=rank,
+        precision=precision,
+        device="cpu",
+        torch_dtype=torch.bfloat16,
+        return_state_dict=True,
+        calibrate_precision=_CALIBRATE_PRECISION,
+      )
+      ref_linear = type(linear)(quant_in_features, 64, bias=linear.bias is not None)
+      ref_linear = ref_linear.to(torch.bfloat16)
+      with torch.no_grad():
+        ref_linear.weight.zero_()
+        ref_linear.weight[:, :in_features].copy_(linear.weight.detach().to(torch.bfloat16))
+        if linear.bias is not None and ref_linear.bias is not None:
+          ref_linear.bias.copy_(linear.bias.detach().to(torch.bfloat16))
+      ref_smooth = torch.ones(quant_in_features, dtype=torch.float32)
+      ref_smooth[:in_features] = smooth
+      ref_state: dict[str, torch.Tensor] = svdq_quantizer._quantize_from_smooth_scale(
+        ref_linear,
+        ref_smooth,
+        smooth_scale_orig=ref_smooth.clone(),
+        rank=rank,
+        precision=precision,
+        device="cpu",
+        torch_dtype=torch.bfloat16,
+        return_state_dict=True,
+        calibrate_precision=_CALIBRATE_PRECISION,
+      )
+      # The runtime pads the input axis to 128, so every family keeps it in whole groups.
+      assert state_dict["qweight"].shape == (128, 64), (precision, in_features)
+      assert state_dict["wscales"].shape == (groups, 128), (precision, in_features)
+      assert state_dict["smooth_factor"].shape == (128, ), (precision, in_features)
+      assert state_dict["proj_down"].shape == (128, rank), (precision, in_features, rank)
+      assert torch.isfinite(state_dict["qweight"].float()).all()
+      assert set(state_dict) == set(ref_state)
+      for name in state_dict:
+        assert torch.equal(state_dict[name], ref_state[name]), (precision, in_features, rank, name)
+      module = SVDQW4A4Linear.from_linear(
+        linear,
+        rank=rank,
+        precision=precision,
+        torch_dtype=torch.bfloat16,
+        device="cpu",
+      )
+      incompatible = module.load_state_dict(state_dict, strict=True)
+      assert incompatible.missing_keys == []
+      assert incompatible.unexpected_keys == []
+
+
 def test_svdquant_quantizer_state_dict_loads_into_module() -> None:
   linear = _make_cpu_linear(128, 128)
   representative = [

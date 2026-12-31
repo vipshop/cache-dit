@@ -2080,6 +2080,95 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev \
   --parallel-config 'tp=2'
 ```
 
+### Bounded-memory streaming conversion (`--streaming`)
+
+`--streaming` converts in place without ever materializing a float transformer: source safetensors
+are read slice by slice through `safe_open.get_slice`, one layer is quantized at a time, and the
+result is written back as a multi-shard streaming checkpoint with a per-tensor SHA-256 index and a
+journal. Layers that stay unquantized are streamed as copies, so the float weights are never held
+at once.
+
+Supported inputs:
+
+- cache-dit native FP8/NVFP4 (`float8_per_row`, `float8_per_tensor`, `float8_per_block`,
+  `float8_weight_only`, `nvfp4`, `nvfp4_weight_only` with `backend=cache_dit`).
+- SVDQ dynamic quantization for every family: `svdq_int4_r*_dq`, `svdq_nvfp4_r*_dq`,
+  `svdq_fp8_r*_dq`/`svdq_w8a8_r*_dq`, `svdq_w4a8_r*_dq`, `svdq_w6a6_r*_dq`/`svdq_fp6_r*_dq`,
+  `svdq_w1a4_r*_dq`, `svdq_w2a4_r*_dq` and `svdq_w3a4_r*_dq`, with `smooth_strategy` of
+  `identity`, `weight` or `weight_inv`.
+
+Boundaries of this release:
+
+- Streaming SVDQ supports dynamic quantization (`_dq`) only. Streaming PTQ needs a
+  caller-supplied calibration-spans source that is not part of this release. The
+  `--quantize-config` parameter table lists SVDQ `_dq` types only, so a PTQ spelling never
+  reaches a streaming-specific gate from the public CLI: parameter parsing fails with exit status
+  1 and `ValueError: Invalid --quantize-config 'quant_type=svdq_int4_r32': expects one of [...], got 'svdq_int4_r32'.`
+  (the type-list error, not a dedicated streaming-PTQ message). The dedicated PTQ-streaming
+  rejection lives in the shared support predicate and in the converter's direct-call gate, both
+  of which are covered by unit tests.
+- `smooth_strategy=few_shot`, `fused_mlp=True`, `--auto-precision-plan`, quantization observers,
+  `serialize_to`, `calibrate_fn`, `quantize_device=cpu`, and component-scoped
+  `components_to_quantize` are rejected. Streaming decomposes and packs on the device it runs on,
+  so it records that device in `manifest["svdq"]["resolved_svdq_kwargs"]["quantize_device"]`
+  instead of an override it would not honour; every layer record repeats the same
+  `resolved_svdq_kwargs` mapping, including that device.
+- `--save-dir` must equal `MODEL_DIR`; the source directory is never rewritten.
+- `--resume` reuses every recorded shard, re-hashes the existing tensors it recomputes, and fails
+  closed on any digest, geometry or provenance mismatch.
+
+An SVDQ streaming component stores the quantized tensors of every layer in the streaming shards,
+so direct loading never densifies, re-quantizes or replays a planner. `component_manifest.json`
+records the whole layer provenance in `manifest["svdq"]`: canonical precision and quant type,
+resolved SVDQ kwargs, the per-layer buffer layout (`buffers` with `shape`, `dtype` and
+`parameter`/`buffer` ownership), `serialize_prefix`, shard mode, packed stage/group selections, the
+padded feature widths, and the digests of the calibration sidecar (`sidecar_sha256`, `null` in this
+release) and of the shared colwise smooth spans (`colwise_spans_sha256`). The span digest is the
+SHA-256 of one component's ordered `(layer, span)` list, so a component in which no layer needs a
+shared span (identity smoothing, or only rowwise and replicated layers) records the digest of an
+empty list.
+
+Loading verifies the manifest, the per-layer layout and the streaming index before it touches the
+model, so an inconsistent checkpoint fails without mutating anything. Per-tensor shapes and SHA-256
+digests are verified while each tensor streams, which is the same bounded-memory trade-off the
+native streaming loader makes: a corrupt tensor raises when its layer is read, which can be after
+earlier layers were already replaced. The same preflight rejects a manifest whose recorded
+`resolved_svdq_kwargs` no streaming conversion could have produced (`fused_mlp=True`,
+`smooth_strategy=few_shot`, or a `quantize_device` outside `null`/`auto`/`cuda`/`cpu`, the last
+being the recorded device of a CPU conversion) and a layer record whose `resolved_svdq_kwargs`
+differs from the component block. Loading only accepts `runtime_kernel` and `lora_layout`
+overrides; any other `svdq_overrides` key raises `ValueError`.
+
+Column-sharded layers whose smooth factor depends on the weight need a shared span across the TP
+group. Streaming computes that span once, before the conversion phase, with the same
+`compute_local_weight_span` helper the online path uses, so every rank derives an identical smooth
+factor while the conversion phase itself issues no collective. Every rank reports its local read
+and shape-check result to the TP group before any span `all_reduce`, so a rank that fails locally
+raises on all ranks instead of leaving its peers blocked in a collective. The journal records the
+span digest as `digests.colwise_spans` and resume compares it before any per-tensor work; a fresh
+run never compares it, so a leftover directory still reports the "artifacts already exist" error.
+On `--streaming` without `--resume` the span phase therefore reads the local colwise weights to
+compute that digest before Phase D reports the existing-artifact `FileExistsError`: the read is
+read-only and nothing is written before Phase D's collision guard, while `--resume` rejects a
+digest mismatch before recomputing any span. Journals written before the optional `digests.sidecar`
+and `digests.colwise_spans` keys existed keep resuming, and native streaming journals record both
+as `null`.
+
+```bash
+# Stream a FLUX transformer in place with SVDQ NVFP4 dynamic quantization and a baked TP2 layout
+python3 -m cache_dit.convert /path/to/FLUX.1-dev \
+  --save-dir /path/to/FLUX.1-dev \
+  --quantize-config 'svdq_nvfp4_r32_dq' \
+  --svdq-config 'smooth_strategy=weight' \
+  --streaming --streaming-output-shard-size 2GiB --parallel-config 'tp=2'
+
+# Continue an interrupted streaming conversion
+python3 -m cache_dit.convert /path/to/FLUX.1-dev \
+  --save-dir /path/to/FLUX.1-dev \
+  --quantize-config 'svdq_nvfp4_r32_dq' \
+  --streaming --resume
+```
+
 ### Copy and in-place conversion
 
 With different `MODEL_DIR` and `--save-dir` paths, the converter copies the complete source directory before loading and quantizing the copied pipeline. The copy includes unquantized weights, pipeline configs, tokenizers, schedulers, custom Python code, assets, and other workflow partitions. Hub inputs are first resolved to a complete local snapshot; the converter checks the Hub cache space before downloading it.

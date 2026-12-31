@@ -867,6 +867,7 @@ def test_ap_exact_plan_replays_only_plain_linears_and_binds_resume_digest(tmp_pa
   assert "proj_out" not in binding.native_layers
   assert binding.native_layers["proj_in"]["type"] == "QW8A16Linear"
   assert binding.auto_precision["high_layers"] == high
+  assert binding.auto_precision_source_world_size == 1
   changed_report = json.loads(json.dumps(plan))
   changed_report["report"]["policy"] = "fixed_role"
   changed = build_binding(
@@ -1254,6 +1255,173 @@ def test_build_binding_tp_geometry_slices_and_wrapper_keys(tmp_path: Path) -> No
                   tp_rank=0)
 
 
+class _RecordedPlanToy(nn.Module):
+  """Toy shell whose planned form wraps one colwise Linear and keeps one replica Linear."""
+
+  def __init__(self, *, planned: bool) -> None:
+    super().__init__()
+    if planned:
+      self.col = ColumnParallelLinear(
+        linear=nn.Linear(8, 6, bias=True, device="meta", dtype=torch.bfloat16),
+        runtime=_FakeRuntime(tp_size=2, tp_rank=0),
+        shard_spec=LinearShardSpec(mode="colwise", full_in_features=8, full_out_features=12),
+        layout=ActivationLayout(input_layout="replicate", output_layout="shard_last"),
+      )
+    else:
+      self.col = nn.Linear(8, 12, bias=True, device="meta", dtype=torch.bfloat16)
+    self.rep = nn.Linear(8, 8, bias=True, device="meta", dtype=torch.bfloat16)
+
+
+def test_recorded_auto_precision_plan_binds_checkpoint_geometry() -> None:
+  """A source replay plan is recorded as the strict AP-4 plan of the written checkpoint."""
+
+  from cache_dit.quantization.auto_precision_plan import (
+    candidate_fingerprint,
+    validate_auto_precision_plan_data,
+    validate_auto_precision_plan_snapshot,
+  )
+  from cache_dit.quantization.precision_plan import LayerMeta
+  from cache_dit.quantization.streaming.exact_plan import (
+    _recorded_checkpoint_plan,
+    validate_streaming_exact_plan,
+  )
+
+  config = _toy_config()
+  metas = {
+    "col":
+    LayerMeta(full_name="col",
+              candidate_names=("col", ),
+              num_params=12 * 8,
+              leaf_name="col",
+              parent_path="",
+              weight_shape=(12, 8),
+              shard_mode="colwise",
+              tp_size=2,
+              has_bias=True),
+    "rep":
+    LayerMeta(full_name="rep",
+              candidate_names=("rep", ),
+              num_params=8 * 8,
+              leaf_name="rep",
+              parent_path="",
+              weight_shape=(8, 8),
+              tp_size=1,
+              has_bias=True),
+  }
+  class_ref = f"{_RecordedPlanToy.__module__}:{_RecordedPlanToy.__qualname__}"
+  source_plan = {
+    "format_version": 1,
+    "match": "exact",
+    "model": {
+      "class": class_ref,
+      "candidate_fingerprint": "1" * 64,
+    },
+    "low_quant_type": "float8_per_row",
+    "high_layers": {
+      "rep": "float8_weight_only"
+    },
+    "low_layers": {
+      "col": "float8_per_row"
+    },
+    "candidate_layers": ["col", "rep"],
+    "supported_low_layers": ["col", "rep"],
+    "topology": {
+      "world_size": 1
+    },
+    "report": {
+      "policy": "observer"
+    },
+  }
+  # The source plan omits layer_metadata, so a manifest cannot restore it verbatim.
+  with pytest.raises(ValueError, match="layer_metadata must contain exactly"):
+    validate_auto_precision_plan_data(source_plan)
+  recorded = _recorded_checkpoint_plan(validate_streaming_exact_plan(source_plan),
+                                       metas,
+                                       shell=_RecordedPlanToy(planned=True),
+                                       config=config,
+                                       tp_size=2)
+  assert validate_auto_precision_plan_data(recorded) == recorded
+  assert recorded["topology"] == {"world_size": 2}
+  assert recorded["model"] == {
+    "class":
+    class_ref,
+    "candidate_fingerprint":
+    candidate_fingerprint(_RecordedPlanToy(planned=True), metas, {"world_size": 2}),
+  }
+  assert recorded["high_layers"] == {"rep": "float8_weight_only"}
+  assert recorded["low_layers"] == {"col": "float8_per_row"}
+  assert recorded["candidate_layers"] == ["col", "rep"]
+  assert recorded["supported_low_layers"] == ["col", "rep"]
+  assert recorded["fp4_kwargs"] == {}
+  assert recorded["report"] == {"policy": "observer"}
+  assert recorded["layer_metadata"] == {
+    "col": {
+      "candidate_names": ["col"],
+      "num_params": 12 * 8,
+      "weight_shape": [12, 8],
+      "low_reason": None,
+      "high_reason": None,
+      "shard_mode": "colwise",
+      "tp_size": 2,
+      "has_bias": True,
+    },
+    "rep": {
+      "candidate_names": ["rep"],
+      "num_params": 8 * 8,
+      "weight_shape": [8, 8],
+      "low_reason": None,
+      "high_reason": None,
+      "shard_mode": None,
+      "tp_size": 1,
+      "has_bias": True,
+    },
+  }
+
+  shell = _RecordedPlanToy(planned=False)
+  tp_plan = {
+    "tp_size": 2,
+    "layers": {
+      "col": {
+        "mode": "colwise",
+        "full_in_features": 8,
+        "full_out_features": 12
+      },
+    },
+    "fused_projections": [],
+  }
+  restored = validate_auto_precision_plan_snapshot(shell,
+                                                   config,
+                                                   recorded,
+                                                   topology={"world_size": 2},
+                                                   unsharded_tp_plan=tp_plan)
+  assert restored["layer_metadata"] == recorded["layer_metadata"]
+
+  geometry = json.loads(json.dumps(recorded))
+  geometry["layer_metadata"]["col"]["weight_shape"] = [13, 8]
+  with pytest.raises(ValueError, match="geometry/support changed"):
+    validate_auto_precision_plan_snapshot(shell,
+                                          config,
+                                          geometry,
+                                          topology={"world_size": 2},
+                                          unsharded_tp_plan=tp_plan)
+  sharding = json.loads(json.dumps(recorded))
+  sharding["layer_metadata"]["col"]["shard_mode"] = "rowwise"
+  with pytest.raises(ValueError, match="TP mode changed"):
+    validate_auto_precision_plan_snapshot(shell,
+                                          config,
+                                          sharding,
+                                          topology={"world_size": 2},
+                                          unsharded_tp_plan=tp_plan)
+  foreign = json.loads(json.dumps(recorded))
+  foreign["topology"] = {"world_size": 4}
+  with pytest.raises(ValueError, match="replay topology"):
+    validate_auto_precision_plan_snapshot(shell,
+                                          config,
+                                          foreign,
+                                          topology={"world_size": 2},
+                                          unsharded_tp_plan=tp_plan)
+
+
 def test_planner_config_digest_requires_a_mapping_surface() -> None:
   import cache_dit.quantization.streaming.binding as binding_mod
 
@@ -1536,9 +1704,13 @@ def test_streaming_tp1_roundtrip_spy_parity_and_reports(tmp_path: Path) -> None:
   assert component_manifest["streaming"]["file_count"] > 1
   assert len(component_manifest["streaming"]["weight_files"]) > 1
   assert component_manifest["streaming"]["index"] == INDEX_FILENAME
+  # The optional `sidecar` and `colwise_spans` digests always land so later releases can bind
+  # calibration sidecars and colwise smooth spans without changing the journal schema.
   assert set(component_manifest["streaming"]["digests"]) == {
-    "source", "config", "tp_plan", "jobs", "output"
+    "source", "config", "tp_plan", "jobs", "output", "sidecar", "colwise_spans"
   }
+  assert component_manifest["streaming"]["digests"]["sidecar"] is None
+  assert component_manifest["streaming"]["digests"]["colwise_spans"] is None
   assert (root / "quant_manifest.json").is_file()
   files = sorted(path.name for path in _component_dir(root).iterdir())
   assert "streaming_report.rank0.json" in files
@@ -2368,6 +2540,8 @@ def test_streaming_ap_exact_plan_tp2_load_resources_and_resume(tmp_path: Path) -
   assert aggregate["timing"]["quantization_seconds"] > 0
   assert aggregate["provenance"]["backend"] == "CACHE_DIT"
   assert aggregate["provenance"]["auto_precision"]["match"] == "exact"
+  assert aggregate["provenance"]["auto_precision"]["source_world_size"] == 1
+  assert aggregate["provenance"]["auto_precision"]["checkpoint_world_size"] == 2
   assert aggregate["resume_invocations"] == 0
   top_manifest = _read_json(root / "quant_manifest.json")
   assert top_manifest["streaming_report"] == "streaming_report.json"
@@ -2401,6 +2575,22 @@ def test_streaming_ap_exact_plan_tp2_load_resources_and_resume(tmp_path: Path) -
   assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
   assert all(result["ok"] is False for result in results)
   assert all("config digest changed" in result["error"] for result in results)
+
+  # The recorded plan binds the checkpoint geometry: editing it must fail the load closed.
+  plan["report"]["policy"] = "observer"
+  plan_path.write_text(json.dumps(plan), encoding="utf-8")
+  tampered_env = dict(resumed_env)
+  tampered_env["LOAD"] = "1"
+  tampered_env["EXPECT_ERROR"] = "1"
+  tampered_env["TAMPER_AUTO_PRECISION"] = "1"
+  completed, results, _ = _run_worker(tmp_path,
+                                      root,
+                                      tp=2,
+                                      env=tampered_env,
+                                      tag="ap_exact_tp2_tampered_geometry")
+  assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
+  assert all(result["ok"] is False for result in results)
+  assert all("geometry/support changed" in result["error"] for result in results)
 
 
 @requires_gpu2
