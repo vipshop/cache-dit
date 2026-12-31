@@ -118,12 +118,13 @@ def _all_gather_last_dim(tensor: torch.Tensor, spec: ShardSpec) -> torch.Tensor:
 
 def slice_rowwise_input(x: torch.Tensor, spec: ShardSpec) -> torch.Tensor:
   """Return the rank-local input slice for a rowwise TP shard."""
+  from ..distributed.tensor_parallel.layers import require_non_empty_local_chunk
   from torch.distributed.tensor import DTensor
 
   local_x = x.to_local() if isinstance(x, DTensor) else x
   if local_x.shape[-1] == spec.full_in_features:
-    chunk = (spec.full_in_features + spec.tp_size - 1) // spec.tp_size
-    return local_x[..., spec.tp_rank * chunk:(spec.tp_rank + 1) * chunk]
+    start, end = require_non_empty_local_chunk(spec.full_in_features, spec.tp_size, spec.tp_rank)
+    return local_x[..., start:end]
   return local_x
 
 

@@ -1525,8 +1525,9 @@ def _check_tp2_no_layer_negotiation(rank: int, device: torch.device,
   model._is_parallelized = True
   original = tp_overlap_mod._entry_for_layer
   # Only rank 0 fails discovery; without group negotiation rank 1 would block in the handshake.
-  with patch.object(tp_overlap_mod, "_entry_for_layer", lambda candidate: None
-                    if rank == 0 else original(candidate)):
+  # The stub keeps `_entry_for_layer`'s `(layer, name)` signature so failure messages stay named.
+  with patch.object(tp_overlap_mod, "_entry_for_layer", lambda *args: None
+                    if rank == 0 else original(*args)):
     with pytest.raises(ValueError):
       enable_tp_overlap([model])
   assert not layer.is_overlap_active()
