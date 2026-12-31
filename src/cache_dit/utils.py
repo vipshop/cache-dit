@@ -377,9 +377,11 @@ def parse_text_encoder(
   pipe: DiffusionPipeline, ) -> Tuple[Optional[torch.nn.Module], Optional[str]]:
   """Select the text encoder module and its attribute name using pipeline heuristics.
 
-  Selection order: ``text_encoder_2`` when present on non-``Hunyuan``/non-``Kandinsky``
-  pipelines (e.g. FLUX), ``text_encoder_3`` when present, ``vision_language_encoder`` on
-  ``GlmImage*`` pipelines, then ``text_encoder``; returns ``(None, None)`` if none exists.
+  Selection order: ``text_encoder_2`` when the attribute exists on non-``Hunyuan``/
+  non-``Kandinsky`` pipelines (e.g. FLUX), ``text_encoder_3`` when its attribute exists,
+  ``vision_language_encoder`` when its attribute exists on ``GlmImage*`` pipelines, then
+  ``text_encoder``. Existence uses ``hasattr`` (a present-but-``None`` attribute matches);
+  returns ``(None, None)`` when none of these attributes exist.
 
   :param pipe: The pipeline to inspect.
   :returns: ``(text_encoder_module, attribute_name)`` or ``(None, None)``.
@@ -422,10 +424,11 @@ def parse_extra_modules(
   :param extra_modules: A list of module names or actual module objects to be parsed.
   :param skip_text_encoder_override: Whether to skip the text encoder override for some special
     pipelines (e.g., FLUX). By default, it's set to False: a ``"text_encoder"`` entry delegates to
-    ``parse_text_encoder``, which applies name-based heuristics rather than counting parameters
-    (selecting ``text_encoder_2`` on non-``Hunyuan``/non-``Kandinsky`` pipelines that define it,
-    ``text_encoder_3`` when present, or ``vision_language_encoder`` on ``GlmImage*`` pipelines).
-    When set to True, the default ``text_encoder`` attribute is used directly without override.
+    ``parse_text_encoder``, which applies ``hasattr`` name-based heuristics rather than counting
+    parameters (selecting ``text_encoder_2`` on non-``Hunyuan``/non-``Kandinsky`` pipelines whose
+    ``text_encoder_2`` attribute exists, then ``text_encoder_3``, or ``vision_language_encoder``
+    on ``GlmImage*`` pipelines). When set to True, the default ``text_encoder`` attribute is used
+    directly without override.
   :returns: A list of parsed extra modules as actual module objects. If a module name is not found
     in the pipeline, it will be skipped with a warning.
   """

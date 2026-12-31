@@ -440,9 +440,11 @@ def test_vae_world_size_alias_matches_auto_encoder_world_size():
 
   cfg = ParallelismConfig(tp_size=2)
   assert cfg.strify() == "TP2"
-  assert cfg.vae_world_size == cfg.auto_encoder_world_size == 2
+  assert cfg._has_auto_encoder is False
+  assert cfg.vae_world_size == 2
   assert cfg._has_auto_encoder is True
   assert "VAEP" in cfg.strify()
+  assert cfg.auto_encoder_world_size == 2
 
 
 def test_parse_text_encoder_shared_heuristic_and_cli_wrapper():
@@ -452,6 +454,7 @@ def test_parse_text_encoder_shared_heuristic_and_cli_wrapper():
   from cache_dit.utils import parse_extra_modules, parse_text_encoder
 
   def make_pipe(name, **attrs):
+    # Uninitialized instance: ConfigMixin.__getattr__ skips missing _internal_dict.
     cls = type(name, (DiffusionPipeline, ), {})
     obj = object.__new__(cls)
     obj.__dict__.update(attrs)
