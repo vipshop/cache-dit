@@ -30,6 +30,7 @@ from ..config import ParallelismConfig
 from ..tensor_parallel import parallelize_module
 from ...utils import maybe_empty_cache
 from ..utils import shard_div_attr
+from ..weight_layout import check_weight_layout_available, record_weight_layout
 from .register import (
   ContextParallelismPlanner,
   ContextParallelismPlannerRegister,
@@ -38,6 +39,9 @@ from .register import (
 )
 
 logger = init_logger(__name__)
+
+_SWIGLU_LAYOUT = "flux2_swiglu"
+_SINGLE_BLOCK_LAYOUT = "flux2_single_block"
 
 
 @ContextParallelismPlannerRegister.register("Flux2Transformer2DModel")
@@ -158,19 +162,38 @@ class Flux2TensorParallelismPlanner(TensorParallelismPlanner):
 
   @classmethod
   def rearrange_feedforward_weight(cls, block: Flux2TransformerBlock, tp_size: int):
+    linears = (block.ff.linear_in, block.ff_context.linear_in)
+    for linear in linears:
+      check_weight_layout_available(linear, _SWIGLU_LAYOUT)
 
     block.ff.linear_in.weight.data = cls.rerangege_swiglu_weight(block.ff.linear_in.weight.data.T,
                                                                  tp_size).T
     block.ff_context.linear_in.weight.data = cls.rerangege_swiglu_weight(
       block.ff_context.linear_in.weight.data.T, tp_size).T
+    for linear in linears:
+      cls._record_swiglu_restore(linear, tp_size)
+
+  @staticmethod
+  def _record_swiglu_restore(linear: torch.nn.Linear, tp_size: int) -> None:
+
+    def _restore(linear=linear, tp_size=tp_size) -> None:
+      restored = rearrange(linear.weight.data.T, "r (h g d) -> r (g h d)", g=2, h=tp_size)
+      linear.weight.data.copy_(restored.T)
+
+    record_weight_layout(linear, _SWIGLU_LAYOUT, _restore)
 
   @classmethod
   def rearrange_singleblock_weight(cls, block: Flux2SingleTransformerBlock, tp_size: int):
     attn = block.attn
+    check_weight_layout_available(attn.to_qkv_mlp_proj, _SINGLE_BLOCK_LAYOUT)
+    check_weight_layout_available(attn.to_out, _SINGLE_BLOCK_LAYOUT)
+    inner_dim = attn.inner_dim
+    mlp_dim = attn.mlp_hidden_dim * attn.mlp_mult_factor
+    qkv_mlp_in_dim = attn.to_qkv_mlp_proj.weight.shape[1]
     to_qkv_mlp_proj_weight = attn.to_qkv_mlp_proj.weight.data.T
     qkv, mlp = torch.split(
       to_qkv_mlp_proj_weight,
-      [3 * attn.inner_dim, attn.mlp_hidden_dim * attn.mlp_mult_factor],
+      [3 * inner_dim, mlp_dim],
       dim=-1,
     )
 
@@ -187,6 +210,25 @@ class Flux2TensorParallelismPlanner(TensorParallelismPlanner):
     to_qkv_mlp_proj_weight = to_qkv_mlp_proj_weight.flatten(1)
     attn.to_qkv_mlp_proj.weight.data = to_qkv_mlp_proj_weight.T
 
+    def _restore_qkv_mlp(
+      linear=attn.to_qkv_mlp_proj,
+      tp_size=tp_size,
+      inner_dim=inner_dim,
+      mlp_dim=mlp_dim,
+      in_dim=qkv_mlp_in_dim,
+    ) -> None:
+      local = linear.weight.data.T.reshape(in_dim, tp_size, -1)
+      qkv_local = local[:, :, :(3 * inner_dim) // tp_size]
+      mlp_local = local[:, :, (3 * inner_dim) // tp_size:]
+      qkv_local = qkv_local.reshape(in_dim, tp_size, 3, inner_dim // tp_size).permute(0, 2, 1, 3)
+      qkv_local = qkv_local.reshape(in_dim, 3 * inner_dim)
+      mlp_local = mlp_local.reshape(in_dim, tp_size, 2,
+                                    (mlp_dim // 2) // tp_size).permute(0, 2, 1, 3)
+      mlp_local = mlp_local.reshape(in_dim, mlp_dim)
+      linear.weight.data.copy_(torch.cat([qkv_local, mlp_local], dim=1).T)
+
+    record_weight_layout(attn.to_qkv_mlp_proj, _SINGLE_BLOCK_LAYOUT, _restore_qkv_mlp)
+
     # rearrange out projection weight
     out_weight = attn.to_out.weight.data.T
     # FLUX.2-dev, FLUX.2-klein, divide by 4
@@ -200,6 +242,24 @@ class Flux2TensorParallelismPlanner(TensorParallelismPlanner):
     new_out_weight = torch.cat([attn_out_weight, mlp_out_weight], dim=1)
     new_out_weight = rearrange(new_out_weight, "g d c -> (g d) c")
     attn.to_out.weight.data = new_out_weight.T
+
+    def _restore_to_out(
+      linear=attn.to_out,
+      tp_size=tp_size,
+      attn_out_dim=attn_out_dim,
+      out_dim=out_weight.shape[1],
+    ) -> None:
+      chunks = linear.weight.data.T.reshape(tp_size, -1, out_dim)
+      attn_rows = attn_out_dim // tp_size
+      attn_parts = [chunks[index, :attn_rows] for index in range(tp_size)]
+      mlp_parts = [chunks[index, attn_rows:] for index in range(tp_size)]
+      restored = torch.cat(
+        [torch.cat(attn_parts, dim=0), torch.cat(mlp_parts, dim=0)],
+        dim=0,
+      )
+      linear.weight.data.copy_(restored.T)
+
+    record_weight_layout(attn.to_out, _SINGLE_BLOCK_LAYOUT, _restore_to_out)
 
   def parallelize_transformer(
     self,

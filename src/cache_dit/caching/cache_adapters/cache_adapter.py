@@ -1499,11 +1499,13 @@ class CachedAdapter:
       remove_stats,
     )
 
-    # maybe release parallelism stats without tearing down persistent tp_overlap sessions
+    # Keep `disable_cache` at its bookkeeping-only parallelism cleanup: only an explicit
+    # `remove_parallelism_stats()` undoes TP weight sharding so shutting the cache off never
+    # gathers DTensor shards or rewrites weight layouts.
     from ...distributed import remove_parallelism_stats
 
     def _release_parallelism_stats(module):
-      return remove_parallelism_stats(module, release_overlap=False)
+      return remove_parallelism_stats(module, release_overlap=False, restore_parallelism=False)
 
     cls.release_hooks(
       pipe_or_adapter,

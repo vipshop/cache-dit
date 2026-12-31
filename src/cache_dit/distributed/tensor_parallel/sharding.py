@@ -722,10 +722,12 @@ def parallelize_module(
 
   if _LEGACY_DTENSOR_TP.get():
     from torch.distributed.tensor.parallel import parallelize_module as torch_parallelize_module
+    from ..teardown import record_legacy_distribution
 
-    return torch_parallelize_module(module,
-                                    device_mesh=device_mesh,
-                                    parallelize_plan=parallelize_plan)
+    with record_legacy_distribution(module):
+      return torch_parallelize_module(module,
+                                      device_mesh=device_mesh,
+                                      parallelize_plan=parallelize_plan)
 
   plan = convert_legacy_parallel_styles(parallelize_plan, module)
   apply_tensor_parallel_plan(module,

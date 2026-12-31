@@ -128,6 +128,15 @@ def _enable_context_parallelism(
     )
   cp_plan = cp_plan if cp_plan is not None else model._cp_plan
 
+  # Re-enabling context parallelism on an owner that still carries the previous CP hooks would
+  # collide on the stable hook names; detach the old hooks before installing the new ones.
+  if (getattr(model, "_cp_config", None) is not None
+      or getattr(model, "_parallel_config", None) is not None):
+    from .sharding import _remove_context_parallel
+
+    _remove_context_parallel(model, getattr(model, "_cp_plan", None))
+  model._cp_plan = cp_plan
+
   uaa_cache = _install_uaa_split_cache(model, config)
 
   # `_cp_config` is the primary cache-dit runtime attribute. `_parallel_config`
