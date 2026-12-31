@@ -40,7 +40,10 @@ python scripts/scan_refs.py <downstream-dir> --json     # machine readable
 
 It AST-walks every `*.py` and reports `from cache_dit…import X`, `import cache_dit` + `cache_dit.<attr>`
 uses. Do not rely on `grep` alone: multi-line imports and `getattr(cache_dit, name)` are easy to miss,
-and comments/docs produce false positives.
+and comments/docs produce false positives. Also do not treat this scan as sufficient for SGLang's
+`runtime/cache/magi2_cache.py`: it has one lazy `cache_dit` import but mostly reaches cache-dit through
+`context_manager` monkeypatches, duck-typed `CachedBlocks` methods, and `TaylorSeerState` dictionary
+mutations. Use `scripts/probe_magi2.py` and `references/magi2-compatibility.md` for that extension.
 
 ## Step 2 — resolve every symbol on the target revision
 
@@ -128,11 +131,53 @@ downstreams depend on:
   switch to the return value. `disable_cache(returned)` and `summary(returned)` need the returned
   adapter.
 
+## Step 4b — SGLang MAGI-2 private contracts (`scripts/probe_magi2.py`)
+
+Run this when auditing `sglang/.../runtime/cache/magi2_cache.py`, bumping SGLang's cache-dit pin, or
+preparing a cache-dit release after TaylorSeer, SCM, `CachedBlocks`, or context-manager refactors.
+It is CPU-only and uses the real target `cache_dit`, never a stubbed module. It requires an explicit
+expectation profile so a lost modern guard cannot silently pass as legacy `CHANGED`:
+
+```bash
+ENV_PY="$(conda info --base)/envs/<env>/bin/python"   # explicit conda Python, not conda run
+PYTHONPATH=<cache-dit>/src:<sglang>/python CUDA_VISIBLE_DEVICES="" \
+  "$ENV_PY" scripts/probe_magi2.py \
+  --sglang <sglang> --label <label> --expect modern \
+  --expect-root <cache-dit>/src/cache_dit --json-out <cache-dit>/.tmp/magi2-compat/<label>.json
+```
+
+Use `--expect legacy` for pre-v1.5.10 targets such as `v1.3.0` and `v1.5.1`, and `--expect modern` for
+`v1.5.14` and current `main`. Archive snapshots print `cache_dit.__version__ == "unknown version"`;
+trust tag/SHA plus the script's `cache_dit.__file__` check under `--expect-root`, not `__version__`.
+The script exits 1 on any `FAIL` **or any status that differs from the selected expectation** (and
+`NOT_RUN` counts toward `mismatches` when imports fail).
+
+What it checks (11 checks): internal signatures and derivative ladder shape; an independent pure-Python
+Taylor oracle on a nonlinear signal comparing non-`None` `d[1]`/`d[2]` and tuned `alpha1`/`beta2`
+sensitivity; modality layout and state dtypes with active `d[1]` checks; real
+`CachedBlocks_Pattern_3_4_5` mounting and `_prefetched_cache_step` with proven cache hits and no stock
+`set_Fn_buffer` writes; asymmetric KV splice/wrappers; release and LIFO disable restoration; static
+cold-start and past-mask semantics; external-calibrator rollback on injected exceptions; the
+missing-modality-id all-video fallback (a deliberate behavior pin); and SGLang's real high-level
+`enable_cache_on_transformer`/`refresh_context_on_transformer`/`disable_cache_on_transformer` plus
+`prepare()` guards and non-prefetch pre-hook capture with `_pending_ids` cleared before each call.
+`exception_external_calibrator_rollback` and `missing_modality_ids_fallback` are behavior pins — if a
+future cache-dit changes them (even by fixing a caveat), the mismatch is intentional so the expectations
+and `references/magi2-compatibility.md` matrix are reviewed together. Current per-version matrices and
+exact commit SHA outcomes are in `references/magi2-compatibility.md`.
+
+Also note that `BlockAdapter` mount reuse can fail on `cache-dit 1.5.1` when a probe repeatedly mounts
+the **same Python class**: 1.5.1 marks the pipe class as cached. SGLang itself avoids this by creating
+per-instance subclasses (`cache_dit_integration.py:63-80`). Do not mistake a combined probe script's
+class-flag collision for a MAGI-2 incompatibility; isolate cases or give each its own class.
+
 ## Step 5 — run the downstream's own tests, cheapest first
 
 | downstream | command | notes |
 |---|---|---|
-| sglang-diffusion | `PYTHONPATH=<sglang>/python python python/sglang/multimodal_gen/test/unit/test_cache_dit_integration.py` | 23 CPU cases; most use a **stub** `cache_dit`, one class exercises the real package |
+| sglang-diffusion | `PYTHONPATH=<sglang>/python python python/sglang/multimodal_gen/test/unit/test_cache_dit_integration.py` | CPU suite; most cases use a **stub** `cache_dit`, and it has no MAGI-2 case — do not cite it as cross-cache-dit-version MAGI-2 evidence |
+| sglang-diffusion MAGI-2 extension | See Step 4b (`scripts/probe_magi2.py --sglang <sglang> ...`) | Real `cache-dit` + real `magi2_cache`, CPU-only; primary evidence for this file |
+| sglang MAGI-2 pure-Python smoke | `PYTHONPATH=<sglang>/python CUDA_VISIBLE_DEVICES="" python -m pytest python/sglang/multimodal_gen/test/unit/test_magi2_base.py -q -k "asym_cache_request_boundaries or modality_extrapolation_resets_on_shape_and_request_changes"` | `test_magi2_base.py:433` and `:462` only test pure-Python controller/calibrator classes and never trigger the lazy `cache-dit` import at `magi2_cache.py:84` |
 | xDiT | `CUDA_VISIBLE_DEVICES="" PYTHONPATH=<xDiT>:<stub-dir> python -m pytest tests/unit/model_executor/cache/ -q` | needs `CUDA_VISIBLE_DEVICES=""` (else `fp8_comms` hard-imports `yunchang`) plus stubs for `yunchang` / `distvae` |
 | vllm-omni | `PYTHONPATH=<vllm-omni> python -c "from vllm_omni.diffusion.cache.cachedit import backend, model_specific"` | needs real `vllm`; if absent, verify the import face symbol-by-symbol instead and say so |
 | TensorRT-LLM | `pytest tests/unittest/_torch/visual_gen/test_cache_dit.py` | needs `tensorrt_llm` (compiled libs + `nvtx`); when unavailable, fall back to static + probe evidence and label it |
@@ -166,14 +211,21 @@ Confirm cache really engaged (`Optimization` tag carries `DBCache_…_S<n>`, `Co
 | **GATE** | a previously rejected model is now silently accepted | registry prefix growth |
 | **COSMETIC** | extra stats / log noise, no behavior change | `summary` returning 2 entries |
 
+Scripts that emit `PASS` / `CHANGED` / `FAIL` (`probe_behavior.py`, `probe_magi2.py`) use a smaller
+vocabulary: `PASS` means the asserted contract holds, `CHANGED` maps to **SEMANTIC** (a documented
+behavioral difference needing review), and `FAIL` maps to **BROKEN** or a broken numerical/branch oracle.
+
 Deliver one table per downstream: `symbol / call site / verdict / evidence (path:line)`, then the fix
 options. Never report a verdict without a file:line or a probe transcript.
 
 ## Reference material
 
-- `references/risk-taxonomy.md` — the eight failure classes with a real instance of each (R1–R8).
+- `references/risk-taxonomy.md` — the nine failure classes with a real instance of each (R1–R9).
 - `references/findings.md` — the 2026-11-13 audit: pins, per-downstream verdicts, what PR #1320 changed,
   and which traps each downstream already guards against.
+- `references/magi2-compatibility.md` — SGLang `magi2_cache.py` touch surface, private-state failure
+  modes, current CPU-probed matrix (`v1.3.0`, `v1.5.1`, `v1.5.14`, and a dated `main` SHA), and repro
+  commands.
 
 ## Traps that cost time
 

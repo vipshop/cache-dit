@@ -83,6 +83,68 @@ def main() -> int:
   except Exception as exc:  # noqa: BLE001
     print(f"   CachedContextManager: <unavailable: {exc}>")
 
+  section("sglang MAGI-2 private touch surface (cache-dit side only)")
+  try:
+    from cache_dit.caching.cache_contexts.calibrators.taylorseer import TaylorSeerState
+    st = TaylorSeerState(n_derivatives=1)
+    print("   TaylorSeerState.__init__", sig(TaylorSeerState.__init__))
+    for name in ("mark_step_begin", "update", "approximate", "derivative"):
+      fn = getattr(TaylorSeerState, name, None)
+      print(f"   TaylorSeerState.{name}", sig(fn, name) if fn is not None else "MISSING")
+    attrs = {
+      k: getattr(st, k, "<missing>")
+      for k in ("n_derivatives", "order", "current_step", "last_non_approximated_step")
+    }
+    print("   Taylor attrs", attrs)
+    state = getattr(st, "state", None)
+    if isinstance(state, dict):
+      shape = {
+        k: (type(v).__name__, len(v) if isinstance(v, (list, tuple)) else "n/a")
+        for k, v in state.items()
+      }
+    else:
+      shape = type(state).__name__
+    print("   Taylor state shape", shape)
+    basis = getattr(TaylorSeerState, "_basis_term", None)
+    print("   TaylorSeerState._basis_term",
+          sig(basis, "_basis_term") if basis is not None else "MISSING")
+  except Exception as exc:  # noqa: BLE001
+    print(f"   TaylorSeerState: <unavailable: {exc}>")
+
+  try:
+    from cache_dit.caching.cache_contexts.cache_manager import CachedContextManager
+    from cache_dit.caching.cache_contexts.cache_context import CachedContext
+    for name in ("get_calibrator", "mark_step_begin", "get_context", "set_context", "can_cache",
+                 "apply_cache", "set_Bn_buffer", "get_Bn_buffer", "add_cached_step",
+                 "is_cache_residual", "enable_separate_cfg", "Fn_compute_blocks",
+                 "Bn_compute_blocks"):
+      fn = getattr(CachedContextManager, name, None)
+      print(f"   CM.{name}", sig(fn, name) if fn is not None else "MISSING")
+    print(
+      "   static guards", {
+        name: hasattr(CachedContextManager, name)
+        for name in ("has_stored_Bn_value", "is_step_covered_by_mask")
+      })
+    print("   context static helpers", {
+      name: hasattr(CachedContext, name)
+      for name in ("has_stored_Bn_value", "mark_Bn_value_stored")
+    })
+  except Exception as exc:  # noqa: BLE001
+    print(f"   MAGI-2 CachedContextManager surface: <unavailable: {exc}>")
+
+  try:
+    from cache_dit.caching.cache_blocks.pattern_3_4_5 import CachedBlocks_Pattern_3_4_5
+    from cache_dit.caching.cache_blocks.pattern_base import CachedBlocks_Pattern_Base
+    for name in ("forward", "call_Fn_blocks", "call_Bn_blocks"):
+      fn = getattr(CachedBlocks_Pattern_3_4_5, name, None)
+      print(f"   CachedBlocks_Pattern_3_4_5.{name}", sig(fn, name) if fn else "MISSING")
+    print(
+      "   CachedBlocks_Pattern_Base._Mn_blocks",
+      sig(CachedBlocks_Pattern_Base._Mn_blocks)
+      if hasattr(CachedBlocks_Pattern_Base, "_Mn_blocks") else "MISSING")
+  except Exception as exc:  # noqa: BLE001
+    print(f"   MAGI-2 CachedBlocks surface: <unavailable: {exc}>")
+
   section("attention / kernels availability helpers (renamed once already)")
   try:
     from cache_dit.kernels.cuda_ext import cuda_ext_is_available
