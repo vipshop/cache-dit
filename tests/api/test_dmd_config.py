@@ -203,10 +203,11 @@ def test_dmd_lowrank_svd_does_not_seed_other_devices(monkeypatch):
 def test_dmd_lowrank_svd_ignores_the_caller_rng():
   """The scoped seed keeps low-rank fits deterministic for any caller RNG state."""
   matrix = torch.arange(32, dtype=torch.float64).reshape(8, 4)
-  torch.manual_seed(1)
-  first = dmd_module._dmd_svd(matrix, "low")
-  torch.manual_seed(2)
-  second = dmd_module._dmd_svd(matrix, "low")
+  with torch.random.fork_rng(devices=[]):
+    torch.manual_seed(1)
+    first = dmd_module._dmd_svd(matrix, "low")
+    torch.manual_seed(2)
+    second = dmd_module._dmd_svd(matrix, "low")
   for left, right in zip(first, second):
     assert torch.equal(left, right)
 

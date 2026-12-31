@@ -255,24 +255,21 @@ def test_shape_and_dtype_change_clear_fifo_only():
   state.mark_step_begin()
   assert state.approximate().dtype == torch.bfloat16
 
-  # After the contract change, a linear ramp rebuilt in the new shape/dtype must match a float64
-  # twin fed the same ramp, and must extrapolate instead of reusing the latest anchor.
+  # After the contract change, a linear ramp rebuilt in the new shape/dtype must match an
+  # independent analytic reference: b^T (A^T A + 0.5 I)^-1 A^T Z = 3.8719907760998735 for anchors
+  # (0, 1, 2, 3) at query u = 4/3 with the default ridge 0.5 (bf16 rounds it to 3.875), and must
+  # extrapolate instead of reusing the latest anchor.
   state.update(torch.full((1, 2, 3), 1.0, dtype=torch.bfloat16))
   state.mark_step_begin()
   state.update(torch.full((1, 2, 3), 2.0, dtype=torch.bfloat16))
   state.mark_step_begin()
   state.update(torch.full((1, 2, 3), 3.0, dtype=torch.bfloat16))
   state.mark_step_begin()
-  reference = BeziCastState()
-  for value in (0.0, 1.0, 2.0, 3.0):
-    reference.mark_step_begin()
-    reference.update(torch.full((1, 2, 3), value, dtype=torch.float64))
-  reference.mark_step_begin()
   predicted = state.approximate()
   assert predicted.dtype == torch.bfloat16
   assert not torch.equal(predicted, torch.full((1, 2, 3), 3.0, dtype=torch.bfloat16))
-  torch.testing.assert_close(predicted,
-                             reference.approximate().to(torch.bfloat16),
+  torch.testing.assert_close(predicted.float(),
+                             torch.full((1, 2, 3), 3.8719907760998735, dtype=torch.float32),
                              rtol=0.0,
                              atol=0.0625)
 
