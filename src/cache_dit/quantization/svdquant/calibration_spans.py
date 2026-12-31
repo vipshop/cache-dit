@@ -745,6 +745,7 @@ def load_svdq_sidecar_spans(
   sidecar_dir: str | os.PathLike[str],
   *,
   tp_rank: int = 0,
+  manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, torch.Tensor]:
   """Load and verify every span of one sidecar rank.
 
@@ -754,12 +755,14 @@ def load_svdq_sidecar_spans(
 
   :param sidecar_dir: Sidecar directory path.
   :param tp_rank: Position of the consuming rank inside the sidecar topology.
+  :param manifest: Optional pre-opened schema-validated manifest to bind verification to; when
+    None, load and validate the directory manifest from disk.
   :returns: ``layer -> verified 1-D CPU span`` for every observed layer.
   :raises ValueError: If the manifest, the rank file or a span tensor is inconsistent.
   """
 
   directory = validate_svdq_calibration_spans_dir(sidecar_dir)
-  manifest = load_svdq_calibration_spans_manifest(directory)
+  manifest = load_svdq_calibration_spans_manifest(directory) if manifest is None else manifest
   if not 0 <= int(tp_rank) < int(manifest["tp_size"]):
     raise ValueError(f"tp_rank={int(tp_rank)} is outside the sidecar tp_size="
                      f"{int(manifest['tp_size'])}.")

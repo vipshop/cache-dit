@@ -821,7 +821,7 @@ def test_ptq_build_binding_expected_geometry_every_tp_rank(
   dim: int,
   hidden: int,
 ) -> None:
-  """TP2 PTQ bindings predict every rank's padded geometry for group-aligned and partial K."""
+  """TP2 PTQ bindings predict every rank's padded geometry for partial-group K."""
 
   from tests.quantization.test_streaming_svdq import (
     _local_tp_shell,
@@ -861,6 +861,57 @@ def test_ptq_build_binding_expected_geometry_every_tp_rank(
       torch_dtype=torch.bfloat16,
     )
   assert bindings[0].structural_digests() == bindings[1].structural_digests()
+  for binding in bindings.values():
+    for other_rank, other in bindings.items():
+      assert binding.expected_geometry(other_rank) == other.geometry_summary()
+
+
+def test_ptq_build_binding_expected_geometry_differs_across_tp_ranks(tmp_path: Path) -> None:
+  """Rank-different local geometry must be predicted per tp_rank, never rank-agnostic."""
+  from tests.quantization.test_streaming_svdq import (
+    _local_tp_shell,
+    _toy_tp_plan,
+    _write_tp_source_model,
+  )
+
+  quant_type = "svdq_w2a4_r32"
+  dim, hidden = 96, 101
+  root = tmp_path / "uneven-tp-model"
+  model = _write_tp_source_model(root, dim=dim, hidden=hidden)
+  plan = _toy_tp_plan(model, 2)
+  sidecar_dir = tmp_path / "uneven-tp-sidecar"
+
+  def calibrate(model=None, **kwargs):
+    with torch.no_grad():
+      model(torch.randn(2, 4, dim, dtype=torch.bfloat16))
+
+  producer_cfg = QuantizeConfig(backend="cache_dit",
+                                quant_type=quant_type,
+                                calibrate_fn=calibrate,
+                                serialize_to=str(tmp_path / "uneven-tp-producer"),
+                                regional_quantize=False,
+                                exclude_layers=[],
+                                svdq_kwargs={"quantize_device": "cpu"})
+  build_svdq_calibration_spans(model, producer_cfg, calibrate, str(sidecar_dir))
+  config = _streaming_config(quant_type, sidecar_dir)
+  index = SourceWeightIndex.load(root / "transformer")
+  bindings = {
+    tp_rank:
+    build_binding(
+      component="transformer",
+      shell=_local_tp_shell(dim=dim, hidden=hidden, plan=plan, tp_size=2, tp_rank=tp_rank),
+      config=config,
+      source_index=index,
+      tp_plan=plan,
+      tp_size=2,
+      tp_rank=tp_rank,
+      torch_dtype=torch.bfloat16,
+    )
+    for tp_rank in (0, 1)
+  }
+  assert bindings[0].structural_digests() == bindings[1].structural_digests()
+  assert bindings[0].geometry_summary() != bindings[1].geometry_summary()
+  assert bindings[0].expected_geometry(0) != bindings[0].expected_geometry(1)
   for binding in bindings.values():
     for other_rank, other in bindings.items():
       assert binding.expected_geometry(other_rank) == other.geometry_summary()
@@ -1364,3 +1415,177 @@ def test_generate_and_serve_reject_svdq_ptq_before_model_load(monkeypatch, capsy
   stderr = capsys.readouterr().err
   assert "Traceback" not in stderr and "SVDQ PTQ" in stderr and "cache-dit-convert" in stderr
   assert loader_calls == []
+
+
+def test_sidecar_lazy_spans_bound_to_opened_manifest_under_swap(tmp_path: Path) -> None:
+  """Lazy spans verify against the opened manifest; pre-warmed spans come from memory cache."""
+  from cache_dit.quantization.svdquant.calibration_spans import load_svdq_sidecar_spans
+
+  sidecar_a, summary_a = _sidecar_for_toy(tmp_path / "a_src", "svdq_w2a4_r32")
+
+  def cal_b(model=None, **kwargs):
+    gen = torch.Generator().manual_seed(99)
+    batches = [torch.randn(2, 5, TOY_DIM, generator=gen, dtype=torch.bfloat16) for _ in range(2)]
+    with torch.no_grad():
+      for batch in batches:
+        model(batch)
+
+  prod_b = QuantizeConfig(backend="cache_dit",
+                          quant_type="svdq_w2a4_r32",
+                          calibrate_fn=cal_b,
+                          serialize_to=str(tmp_path / "b_ser"),
+                          regional_quantize=False,
+                          exclude_layers=[],
+                          svdq_kwargs={"quantize_device": "cpu"})
+  sidecar_b = tmp_path / "b_src" / "sidecar_b"
+  summary_b = build_svdq_calibration_spans(_toy_model(), prod_b, cal_b, str(sidecar_b))
+
+  expected_a = load_svdq_sidecar_spans(str(sidecar_a), tp_rank=0)
+  expected_b = load_svdq_sidecar_spans(str(sidecar_b), tp_rank=0)
+  assert summary_b["sidecar_digest"] != summary_a["sidecar_digest"]
+  assert any(not torch.equal(expected_a[k], expected_b[k]) for k in expected_a), (
+    "test setup must produce genuinely different span values between sidecar A and sidecar B")
+
+  backup_a = tmp_path / "sidecar_a_pristine"
+  shutil.copytree(sidecar_a, backup_a)
+
+  # Lazy load without pre-warm: swapped rank files must fail hash check against opened manifest A.
+  provider_lazy = SidecarSpanProvider(str(sidecar_a), tp_rank=0)
+  shutil.rmtree(sidecar_a)
+  shutil.copytree(sidecar_b, sidecar_a)
+  with pytest.raises(ValueError) as excinfo:
+    provider_lazy.activation_span(next(iter(expected_a)))
+  assert str(excinfo.value).strip()
+  assert provider_lazy.digest == summary_a["sidecar_digest"]
+
+  # Pre-warmed cache: spans verified in preflight are served from memory, never re-read from disk.
+  shutil.rmtree(sidecar_a)
+  shutil.copytree(backup_a, sidecar_a)
+  provider_warm = SidecarSpanProvider(str(sidecar_a), tp_rank=0)
+  provider_warm.spans()
+  shutil.rmtree(sidecar_a)
+  shutil.copytree(sidecar_b, sidecar_a)
+  for layer, span_a in expected_a.items():
+    assert torch.equal(provider_warm.activation_span(layer), span_a)
+
+
+def test_sidecar_layer_preflight_verifies_hashes_and_warms_memory_cache(tmp_path: Path) -> None:
+  """Layer preflight rejects a corrupted rank file before Phase E and pre-warms verified spans."""
+  from safetensors.torch import load_file, save_file
+
+  from cache_dit.quantization.svdquant.calibration_spans import sidecar_rank_file_name
+  from tests.quantization.test_streaming_svdq import _write_source_model
+
+  sidecar_a, _summary_a = _sidecar_for_toy(tmp_path / "src", "svdq_w2a4_r32")
+  backup_a = tmp_path / "pristine_sidecar"
+  shutil.copytree(sidecar_a, backup_a)
+
+  config = _streaming_config("svdq_w2a4_r32", sidecar_a)
+  root = tmp_path / "binding-source"
+  _write_source_model(root)
+  cls = StreamingToyTransformer
+  shell = _build_component_shell(cls,
+                                 _load_component_config(cls, root / "transformer" /
+                                                        "config.json")).to(dtype=torch.bfloat16)
+  binding = build_binding(component="transformer",
+                          shell=shell,
+                          config=config,
+                          source_index=SourceWeightIndex.load(root / "transformer"),
+                          tp_plan=None,
+                          tp_size=1,
+                          tp_rank=0,
+                          torch_dtype=torch.bfloat16)
+
+  rank_file = sidecar_a / sidecar_rank_file_name(0)
+  tensors = load_file(str(rank_file))
+  first_key = sorted(tensors)[0]
+  tensors[first_key] = tensors[first_key] + 1.0
+  save_file(tensors, str(rank_file))
+
+  provider_bad = SidecarSpanProvider(str(sidecar_a), tp_rank=0)
+  with pytest.raises(ValueError) as excinfo:
+    _preflight_streaming_svdq_sidecar_layers(provider_bad,
+                                             config, {"transformer": binding}, ["transformer"],
+                                             device=torch.device("cpu"),
+                                             tp_path="none",
+                                             tp_size=1,
+                                             tp_group_ranks=[0],
+                                             tp_rank=0)
+  assert str(excinfo.value).strip()
+  assert provider_bad._spans is None
+
+  shutil.rmtree(sidecar_a)
+  shutil.copytree(backup_a, sidecar_a)
+  provider_ok = SidecarSpanProvider(str(sidecar_a), tp_rank=0)
+  digest = _preflight_streaming_svdq_sidecar_layers(provider_ok,
+                                                    config, {"transformer": binding},
+                                                    ["transformer"],
+                                                    device=torch.device("cpu"),
+                                                    tp_path="none",
+                                                    tp_size=1,
+                                                    tp_group_ranks=[0],
+                                                    tp_rank=0)
+  assert digest == provider_ok.digest
+  assert provider_ok._spans is not None
+
+  expected = dict(provider_ok.spans())
+  shutil.rmtree(sidecar_a)
+  for layer, span in expected.items():
+    assert torch.equal(provider_ok.activation_span(layer), span)
+
+
+@pytest.mark.parametrize(
+  "quant_type,extra_svdq",
+  (("svdq_int4_r32", {}), ("svdq_w2a4_r32", {
+    "packed_a4_stages": 3,
+    "packed_a4_inner_group": 2
+  })),
+)
+def test_quant_config_snapshot_svdq_kwargs_keys_and_path_value(
+  tmp_path: Path,
+  quant_type: str,
+  extra_svdq: dict,
+) -> None:
+  """quant_config.json keeps full svdq_kwargs keys and only nulls the sidecar path value."""
+  from cache_dit.quantization.svdquant.ptq import _build_quant_config_snapshot
+
+  svdq_kwargs = {"quantize_device": "cpu", **extra_svdq}
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type=quant_type,
+                          calibrate_fn=_calibrate,
+                          serialize_to=str(tmp_path / f"{quant_type}-snap"),
+                          regional_quantize=False,
+                          exclude_layers=[],
+                          svdq_kwargs=svdq_kwargs)
+  kwargs_resolved = config.get_svdq_kwargs()
+  checkpoint_path = str(tmp_path / f"{quant_type}.safetensors")
+  snapshot = _build_quant_config_snapshot(checkpoint_path=checkpoint_path,
+                                          quant_type=config.quant_type,
+                                          rank=32,
+                                          exclude_layers=list(config.exclude_layers or []),
+                                          regional_quantize=bool(config.regional_quantize),
+                                          repeated_blocks=config.repeated_blocks,
+                                          verbose=bool(config.verbose),
+                                          svdq_kwargs=kwargs_resolved,
+                                          backend=config.backend)
+  assert snapshot["svdq_kwargs"] == kwargs_resolved
+  assert "packed_a4_stages" in snapshot["svdq_kwargs"]
+  assert snapshot["calibration_spans_sha256"] is None
+
+  sidecar_dir, sc_summary = _sidecar_for_toy(tmp_path / f"sc_{quant_type}", quant_type)
+  kw_side = dict(kwargs_resolved)
+  kw_side["calibration_spans_path"] = str(sidecar_dir)
+  snap_side = _build_quant_config_snapshot(checkpoint_path=checkpoint_path,
+                                           quant_type=config.quant_type,
+                                           rank=32,
+                                           exclude_layers=list(config.exclude_layers or []),
+                                           regional_quantize=bool(config.regional_quantize),
+                                           repeated_blocks=config.repeated_blocks,
+                                           verbose=bool(config.verbose),
+                                           svdq_kwargs=kw_side,
+                                           backend=config.backend)
+  assert "calibration_spans_path" not in snap_side["svdq_kwargs"]
+  assert set(snap_side["svdq_kwargs"]) == (set(kw_side) - {"calibration_spans_path"})
+  assert snap_side["svdq_kwargs"]["packed_a4_stages"] == kw_side["packed_a4_stages"]
+  assert str(sidecar_dir) not in json.dumps(snap_side)
+  assert snap_side["calibration_spans_sha256"] == sc_summary["sidecar_digest"]

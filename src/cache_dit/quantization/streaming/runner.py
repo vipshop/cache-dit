@@ -570,6 +570,10 @@ def _preflight_streaming_svdq_sidecar_layers(
   if digest != provider.digest:
     raise ValueError(f"SVDQ calibration sidecar digest {digest} disagrees with the opened "
                      f"provider digest {provider.digest}; rebuild or reopen the sidecar.")
+  # Verify rank-file and per-span hashes against provider.manifest and materialize the verified
+  # spans into the provider cache before Phase E0/D/E. Phase E then consumes only cached tensors
+  # bound to provider.digest and never re-reads sidecar files after preflight.
+  provider.spans()
   return provider.digest
 
 

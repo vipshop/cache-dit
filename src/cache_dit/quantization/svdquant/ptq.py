@@ -1554,9 +1554,10 @@ def _filter_serialized_svdq_kwargs(precision: str, svdq_kwargs: dict[str, Any]) 
 
   Older cache-dit releases reject unknown svdq_kwargs keys. Two-stage checkpoints should therefore
   look exactly like their legacy manifests; only the three-stage W1/W2/W3 formats need the key.
-  The calibration sidecar path is machine-local provenance and is stripped everywhere: the packed
-  tensors are self-contained, so a checkpoint has to load after the sidecar directory is gone. The
-  sidecar content digest is recorded beside the kwargs instead.
+  The calibration sidecar path is machine-local provenance and is omitted from these metadata
+  kwargs (and nulled in ``quant_config.json`` ``svdq_kwargs``): the packed tensors are self-contained,
+  so a checkpoint has to load after the sidecar directory is gone. The sidecar content digest is
+  recorded beside the kwargs instead.
   """
   filtered = dict(svdq_kwargs)
   filtered.pop("calibration_spans_path", None)
@@ -1624,7 +1625,12 @@ def _build_quant_config_snapshot(
   backend: Any,
 ) -> dict[str, Any]:
   checkpoint_dir = _get_checkpoint_dir(checkpoint_path)
-  precision = _get_svdq_precision(quant_type)
+  # Non-sidecar checkpoints keep the exact full resolved svdq_kwargs dict (same as base) so they
+  # round-trip to QuantizeConfig.get_svdq_kwargs(). Sidecar checkpoints omit calibration_spans_path
+  # entirely so neither the key nor a machine-local path reaches quant_config.json.
+  snapshot_kwargs = dict(svdq_kwargs)
+  if snapshot_kwargs.get("calibration_spans_path") is not None:
+    snapshot_kwargs.pop("calibration_spans_path", None)
   return {
     "format": _SVDQ_QUANT_CONFIG_FORMAT,
     "version": _SVDQ_QUANT_CONFIG_VERSION,
@@ -1636,7 +1642,7 @@ def _build_quant_config_snapshot(
     "regional_quantize": regional_quantize,
     "repeated_blocks": list(repeated_blocks) if repeated_blocks is not None else None,
     "verbose": verbose,
-    "svdq_kwargs": _filter_serialized_svdq_kwargs(precision, svdq_kwargs),
+    "svdq_kwargs": snapshot_kwargs,
     "calibration_spans_sha256": _calibration_spans_digest(svdq_kwargs),
   }
 

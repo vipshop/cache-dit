@@ -124,14 +124,19 @@ class SidecarSpanProvider:
   def spans(self) -> dict[str, torch.Tensor]:
     """Return every verified span of this rank, loading them on first use.
 
+    Verification is always bound to the manifest opened in ``__init__`` (never a re-read manifest
+    from disk), so the returned spans match ``self.digest``.
+
     :returns: ``layer -> verified 1-D CPU span``.
-    :raises ValueError: If the rank file or any span disagrees with the manifest.
+    :raises ValueError: If the rank file or any span disagrees with the opened manifest.
     """
 
     if self._spans is None:
       from ..svdquant.calibration_spans import load_svdq_sidecar_spans
 
-      self._spans = load_svdq_sidecar_spans(self.sidecar_dir, tp_rank=self.tp_rank)
+      self._spans = load_svdq_sidecar_spans(self.sidecar_dir,
+                                            tp_rank=self.tp_rank,
+                                            manifest=self.manifest)
     return self._spans
 
   def activation_span(self, layer: str) -> torch.Tensor:

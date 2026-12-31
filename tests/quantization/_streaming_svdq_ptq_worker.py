@@ -157,12 +157,13 @@ def _produce_sidecar(root: Path, sidecar_dir: Path, *, tp_size: int, device: tor
   from cache_dit.quantization.svdquant.calibration_spans import build_svdq_calibration_spans
 
   quant_type = os.environ["QUANT_TYPE"]
-  model = _float_model(root, tp_size=tp_size, device=device)
+  float_model = _float_model(root, tp_size=tp_size, device=device)
   seed = _input_seed_from_env(os.environ)
 
-  def calibrate(module=None, **kwargs):
+  def calibrate(model=None, module=None, **kwargs):
+    target = model if model is not None else (module if module is not None else float_model)
     with torch.no_grad():
-      module(_calibration_batch(device, seed=seed))
+      target(_calibration_batch(device, seed=seed))
 
   producer_config = QuantizeConfig(
     backend="cache_dit",
@@ -172,7 +173,7 @@ def _produce_sidecar(root: Path, sidecar_dir: Path, *, tp_size: int, device: tor
     regional_quantize=False,
     exclude_layers=[],
   )
-  return build_svdq_calibration_spans(model,
+  return build_svdq_calibration_spans(float_model,
                                       producer_config,
                                       calibrate,
                                       str(sidecar_dir),
@@ -184,7 +185,9 @@ def main() -> None:
 
   rank = int(os.environ.get("RANK", "0"))
   world_size = int(os.environ.get("WORLD_SIZE", "1"))
-  device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", "0")))
+  local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+  torch.cuda.set_device(local_rank)
+  device = torch.device("cuda", local_rank)
   result: dict = {"rank": rank, "world_size": world_size}
   test_root = Path(os.environ["TEST_ROOT"])
   result_dir = Path(os.environ["RESULT_DIR"])
