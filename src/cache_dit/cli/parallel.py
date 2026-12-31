@@ -10,7 +10,7 @@ from diffusers import DiffusionPipeline
 from ..caching import BlockAdapter
 from ..logger import init_logger
 from ..platforms import current_platform
-from ..utils import get_rank_device
+from ..utils import get_rank_device, parse_text_encoder
 from .params import resolve_parallel_params
 
 logger = init_logger(__name__)
@@ -115,21 +115,12 @@ def _resolve_cli_parallelism(args) -> None:
 
 def get_text_encoder_from_pipe(
   pipe: DiffusionPipeline, ) -> Tuple[Optional[torch.nn.Module], Optional[str]]:
-  pipe_cls_name = pipe.__class__.__name__
-  if (hasattr(pipe, "text_encoder_2") and not pipe_cls_name.startswith("Hunyuan")
-      and not pipe_cls_name.startswith("Kandinsky")):
-    # Specific for FluxPipeline, FLUX.1-dev
-    return getattr(pipe, "text_encoder_2"), "text_encoder_2"
-  elif hasattr(pipe, "text_encoder_3"):  # HiDream pipeline
-    return getattr(pipe, "text_encoder_3"), "text_encoder_3"
-  elif hasattr(
-      pipe,
-      "vision_language_encoder") and pipe_cls_name.startswith("GlmImage"):  # GLM Image pipeline
-    return getattr(pipe, "vision_language_encoder"), "vision_language_encoder"
-  elif hasattr(pipe, "text_encoder"):  # General case
-    return getattr(pipe, "text_encoder"), "text_encoder"
-  else:
-    return None, None
+  """Return the text encoder selected by :func:`parse_text_encoder`.
+
+  :param pipe: The pipeline to inspect.
+  :returns: ``(text_encoder_module, attribute_name)`` or ``(None, None)``.
+  """
+  return parse_text_encoder(pipe)
 
 
 def prepare_extra_parallel_modules(

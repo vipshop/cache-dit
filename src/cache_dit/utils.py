@@ -375,6 +375,17 @@ def check_patched(module: torch.nn.Module | DiffusionPipeline | Any) -> bool:
 
 def parse_text_encoder(
   pipe: DiffusionPipeline, ) -> Tuple[Optional[torch.nn.Module], Optional[str]]:
+  """Select the text encoder module and its attribute name using pipeline heuristics.
+
+  Selection order: ``text_encoder_2`` when the attribute exists on non-``Hunyuan``/
+  non-``Kandinsky`` pipelines (e.g. FLUX), ``text_encoder_3`` when its attribute exists,
+  ``vision_language_encoder`` when its attribute exists on ``GlmImage*`` pipelines, then
+  ``text_encoder``. Existence uses ``hasattr`` (a present-but-``None`` attribute matches);
+  returns ``(None, None)`` when none of these attributes exist.
+
+  :param pipe: The pipeline to inspect.
+  :returns: ``(text_encoder_module, attribute_name)`` or ``(None, None)``.
+  """
   pipe_cls_name = pipe.__class__.__name__
   if (hasattr(pipe, "text_encoder_2") and not pipe_cls_name.startswith("Hunyuan")
       and not pipe_cls_name.startswith("Kandinsky")):
@@ -412,13 +423,12 @@ def parse_extra_modules(
   :param pipe_or_adapter: The DiffusionPipeline or BlockAdapter to parse the extra modules from.
   :param extra_modules: A list of module names or actual module objects to be parsed.
   :param skip_text_encoder_override: Whether to skip the text encoder override for some special
-    pipelines (e.g., FLUX). By default, it's set to False, which means we will try to find the
-    text_encoder with largest parameters as the text encoder to apply parallelism or quantization,
-    instead of using the default text_encoder or text_encoder_2 attribute in the pipeline. For
-    example, in FLUX pipeline, there are two text encoders, text_encoder and text_encoder_2, and
-    text_encoder_2 has much more parameters than text_encoder. So by default, we will apply
-    parallelism or quantization to text_encoder_2. But if skip_text_encoder_override is set to True,
-    we will apply parallelism or quantization to the default text_encoder attribute in the pipeline.
+    pipelines (e.g., FLUX). By default, it's set to False: a ``"text_encoder"`` entry delegates to
+    ``parse_text_encoder``, which applies ``hasattr`` name-based heuristics rather than counting
+    parameters (selecting ``text_encoder_2`` on non-``Hunyuan``/non-``Kandinsky`` pipelines whose
+    ``text_encoder_2`` attribute exists, then ``text_encoder_3``, or ``vision_language_encoder``
+    on ``GlmImage*`` pipelines). When set to True, the default ``text_encoder`` attribute is used
+    directly without override.
   :returns: A list of parsed extra modules as actual module objects. If a module name is not found
     in the pipeline, it will be skipped with a warning.
   """
