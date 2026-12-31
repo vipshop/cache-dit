@@ -641,12 +641,23 @@ def test_svdq_runtime_worker_root_helpers_replicated_and_keyed() -> None:
 
   layer = {"name": "proj", "in": 32, "out": 48, "bias": True, "shard": "col"}
   root_spec = {"root": True, "layers": [layer], "seed": 1234}
-  torch.manual_seed(7)
-  first = worker._build_float(root_spec, torch.device("cpu"), torch.bfloat16)
-  torch.manual_seed(9999)
-  second = worker._build_float(root_spec, torch.device("cpu"), torch.bfloat16)
-  for key, value in first.state_dict().items():
-    assert torch.equal(value, second.state_dict()[key])
+  with torch.random.fork_rng():
+    torch.manual_seed(7)
+    first = worker._build_float(root_spec, torch.device("cpu"), torch.bfloat16)
+    torch.manual_seed(9999)
+    second = worker._build_float(root_spec, torch.device("cpu"), torch.bfloat16)
+    for key, value in first.state_dict().items():
+      assert torch.equal(value, second.state_dict()[key])
+    other_seed = worker._build_float({
+      **root_spec, "seed": 4321
+    }, torch.device("cpu"), torch.bfloat16)
+    assert not torch.equal(first.weight, other_seed.weight)
+    default_seed = worker._build_float({
+      "root": True,
+      "layers": [layer]
+    }, torch.device("cpu"), torch.bfloat16)
+    for key, value in first.state_dict().items():
+      assert torch.equal(value, default_seed.state_dict()[key])
   assert worker._layer_plan_key(root_spec, layer) == ""
   assert worker._inner_linear(first, "") is first
   chain_spec = {"layers": [layer, {**layer, "name": "other"}]}

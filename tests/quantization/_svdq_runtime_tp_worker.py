@@ -53,13 +53,12 @@ def _build_float(spec: dict, device: torch.device, dtype: torch.dtype) -> nn.Mod
   """Build the unsharded float module for one case."""
 
   layers = spec["layers"]
+  # Seed before construction so initial weights match on all TP ranks for root or chain.
+  torch.manual_seed(spec.get("seed", 1234))
   if spec.get("root") and len(layers) == 1:
-    # Seed before root construction so the initial root weights are identical on every TP rank.
-    torch.manual_seed(spec.get("seed", 1234))
     layer = layers[0]
     return nn.Linear(layer["in"], layer["out"], bias=layer["bias"], device=device,
                      dtype=dtype).eval()
-  torch.manual_seed(spec.get("seed", 1234))
   model = _Chain(layers, device, dtype).eval()
   with torch.no_grad():
     for name, param in model.named_parameters():

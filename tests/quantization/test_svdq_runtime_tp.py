@@ -188,6 +188,8 @@ def _single_layer_case(name: str,
 def _assert_case(results: dict, case: dict, world: int, max_rel_l2: float,
                  min_cosine: float) -> None:
   name = case["name"]
+  assert set(results[name]) == set(range(world)), (f"{name} rank set {sorted(results[name])} "
+                                                   f"!= {list(range(world))}")
   for rank, payload in results[name].items():
     assert payload["finite"], f"{name} rank {rank} produced non-finite output"
     metrics = payload["metrics"]
@@ -306,8 +308,10 @@ def test_svdq_runtime_tp1_root_linear_and_exclude_layers(tmp_path: Path) -> None
                        root=True),
   ]
   results = _launch_worker(tmp_path, cases, world=1, tag="root")
+  root_gates = {"tp1-root-w3a4": (0.25, 0.97), "tp1-root-w1a4-r64": (0.45, 0.88)}
   for case in cases:
-    _assert_case(results, case, 1, max_rel_l2=0.9, min_cosine=0.45)
+    max_rel_l2, min_cosine = root_gates[case["name"]]
+    _assert_case(results, case, 1, max_rel_l2=max_rel_l2, min_cosine=min_cosine)
 
   failure = _launch_worker_failure(
     tmp_path,
