@@ -84,45 +84,31 @@ def _svdq_w4a4_output_replicate(module: nn.Module, layer_name: str) -> bool:
   return ".norm" in layer_name
 
 
-_SVDQ_COLWISE_RULES: dict[str, tuple[str, int | None]] = {
-  "qweight": ("cat", 0),
-  "wscales": ("cat", 1),
-  "proj_up": ("cat", 0),
-  "bias": ("cat", 0),
-  "wcscales": ("cat", 0),
-  "proj_down": ("stack", 0),
-  # Colwise shards share one MAX-reduced weight span, so every rank derives the same smooth
-  # factor and the placement is a true replicate.
-  "smooth_factor": ("replicate", None),
-  "smooth_factor_orig": ("replicate", None),
-}
-_SVDQ_ROWWISE_RULES: dict[str, tuple[str, int | None]] = {
-  "qweight": ("cat", 1),
-  "wscales": ("cat", 0),
-  "proj_down": ("cat", 0),
-  "smooth_factor": ("cat", 0),
-  "smooth_factor_orig": ("cat", 0),
-  "proj_up": ("stack", 0),
-  # nvfp4 per-output-channel coarse scales depend on the rank-local K slab, so a rowwise gather
-  # must keep one copy per rank instead of replicating rank 0's values.
-  "wcscales": ("stack", 0),
-}
-
-
 def _svdq_rule_for_mode(mode: str, param_name: str, family: str = "w4a4") -> tuple[str, int | None]:
-  if family != "w4a4":
-    if mode not in ("colwise", "rowwise"):
-      raise NotImplementedError(
-        f"SVDQ TP checkpoint support only handles colwise and rowwise layers, got {mode!r}.")
-    from .dtensor import _padded_shard_rule
+  """Return the ``(kind, dim)`` checkpoint shard rule of one SVDQ tensor.
 
-    return _padded_shard_rule(family, mode, param_name)
-  if mode == "colwise":
-    return _SVDQ_COLWISE_RULES.get(param_name, ("replicate", None))
-  if mode == "rowwise":
-    return _SVDQ_ROWWISE_RULES.get(param_name, ("replicate", None))
-  raise NotImplementedError(
-    f"SVDQ TP checkpoint support only handles colwise and rowwise layers, got {mode!r}.")
+  Every padded family delegates to the `_SVDQ_PADDED_FAMILY_RULES` table in `dtensor.py`, so the
+  online legacy-DTensor runtime and the checkpoint save/load path share one rule authority.
+
+  :param mode: `"colwise"` or `"rowwise"`.
+  :param param_name: State-dict key of the tensor being saved or loaded.
+  :param family: Padded rule family key (`w4a4`, `w4a8`, `w6a6` or `wNa4`).
+  :returns: The shard kind plus its shard axis, or `("replicate", None)` for unlisted keys.
+  :raises NotImplementedError: For a mode other than colwise/rowwise, or for a family without
+    padded rules (`fp8`, whose W8A8 checkpoints use dedicated rules).
+  """
+
+  if mode not in ("colwise", "rowwise"):
+    raise NotImplementedError(
+      f"SVDQ TP checkpoint support only handles colwise and rowwise layers, got {mode!r}.")
+  from .dtensor import _SVDQ_PADDED_FAMILY_RULES
+  from .dtensor import _padded_shard_rule
+
+  if family not in _SVDQ_PADDED_FAMILY_RULES:
+    raise NotImplementedError(
+      f"SVDQ TP checkpoint support has no padded-family shard rules for family {family!r}; "
+      "W8A8 checkpoints use their own dedicated rules.")
+  return _padded_shard_rule(family, mode, param_name)
 
 
 def _svdq_padded_out_features(module: nn.Module) -> int:
@@ -1823,10 +1809,15 @@ def _save_quantized_module(
   from .dtensor import SVDQW8A8ShardLinear
   from .dtensor import SVDQWNA4ShardLinear
   from .dtensor import svdq_family_for_precision
+  from .wNa4 import SVDQWNA4Linear
 
   legacy_shard_types = (SVDQW4A4ShardLinear, SVDQW8A8ShardLinear, SVDQW4A8ShardLinear,
                         SVDQW6A6ShardLinear, SVDQWNA4ShardLinear)
-  expected_types = (expected_linear_type, ) + legacy_shard_types
+  # Every non-packed shard class derives from its own online class, so `isinstance` already
+  # covers it; only the packed W1/W2/W3 family shares the `SVDQWNA4Linear` base across shards.
+  expected_types = ((expected_linear_type,
+                     SVDQWNA4ShardLinear) if issubclass(expected_linear_type, SVDQWNA4Linear) else
+                    (expected_linear_type, ))
 
   detected_tp_size = 1
   for layer_name in quantized_layer_names:
@@ -1839,6 +1830,10 @@ def _save_quantized_module(
       raise TypeError(f"Expected {expected_linear_type.__name__} at "
                       f"{layer_name or _ROOT_LAYER_NAME}, got {type(inner)}.")
     if local_shard:
+      if is_tp and len(submodule.shard_spec.packed_blocks) > 1:
+        raise NotImplementedError(
+          "SVDQ local-shard TP checkpoints do not support packed_blocks "
+          f"{submodule.shard_spec.packed_blocks!r}; un-fuse the projection before saving.")
       layer_state_dict = {
         key: tensor.detach().cpu().contiguous()
         for key, tensor in inner.state_dict().items()
@@ -2413,6 +2408,11 @@ def load_svdq(
                      if fused.get("target_path") == layer_name), None)
       if spec is None:
         raise ValueError(f"Local-shard SVDQ checkpoint has no tp_plan entry for {layer_name!r}.")
+      if len(spec.get("packed_blocks") or (1, )) > 1:
+        raise NotImplementedError(
+          "SVDQ local-shard TP checkpoints do not support packed_blocks "
+          f"{spec.get('packed_blocks')!r} at {layer_name!r}; un-fuse the projection and write "
+          "the checkpoint again.")
       from ...distributed.tensor_parallel.layers import local_chunk_bounds
 
       tp_size = max(int(tp_plan.get("tp_size", 1) or 1), 1)
@@ -2458,6 +2458,21 @@ def load_svdq(
       from .dtensor import SVDQW4A4ShardLinear
 
       legacy_weight, legacy_tp_spec = SVDQW4A4ShardLinear.resolve_local(float_module.weight)
+    if is_tp_layer:
+      target_tp_size = int(target_module.runtime.tp_size)
+    elif legacy_tp_spec is not None:
+      target_tp_size = int(legacy_tp_spec.tp_size)
+    else:
+      target_tp_size = 1
+    # A gathered TP checkpoint stores per-rank padded shards concatenated/stacked for one fixed
+    # TP degree, so its per-layer geometry only matches a target sharded with the same degree.
+    if tp_size_stored > 1 and target_tp_size != tp_size_stored:
+      raise ValueError(
+        f"SVDQ checkpoint was saved from a tp_size={tp_size_stored} sharded module but the target "
+        f"layer {layer_name or _ROOT_LAYER_NAME!r} has tp_size={target_tp_size}; load it into a "
+        f"target sharded with the same degree (for example --parallel-config tp={tp_size_stored}), "
+        "or write per-rank baked checkpoints and load them with "
+        "load_svdq(..., assign_local=True, tp_plan=..., tp_rank=rank).")
     outer_bias = None
     if precision == "fp8" and is_tp_layer:
       if torch_dtype != torch.bfloat16:
@@ -2559,9 +2574,6 @@ def load_svdq(
       )
       quantized_module._init_tp_shard(shard_spec)
     elif precision in ("fp8", "w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4"):
-      if precision == "fp8" and tp_size_stored > 1:
-        raise ValueError("TP-sharded SVDQ-FP8 checkpoint requires loading into a tensor-parallel "
-                         "target module.")
       if precision == "fp8":
         from .linear import SVDQW8A8Linear
 

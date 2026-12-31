@@ -176,6 +176,7 @@ class SVDQShardSpec:
   tp_size: int
   tp_rank: int
   output_replicate: bool = False
+  family: str = "w4a4"
 
   @property
   def group(self) -> ProcessGroup:
@@ -193,10 +194,21 @@ class SVDQShardSpec:
     return dataclasses.replace(self, output_replicate=enabled)
 
   def state_dict_rule(self, param_name: str) -> tuple[str, int | None]:
+    """Return the ``(kind, dim)`` shard rule of one checkpoint tensor for this shard.
+
+    :param param_name: State-dict key of the tensor being saved or loaded.
+    :returns: The shard kind plus its shard axis.
+    :raises ValueError: If `family` has no padded-family rule table.
+    :raises NotImplementedError: For placements other than `Shard(0)` and `Shard(1)`.
+    """
+
+    if self.family not in _SVDQ_PADDED_FAMILY_RULES:
+      raise ValueError(f"Unknown SVDQ shard-rule family {self.family!r}; expected one of "
+                       f"{sorted(_SVDQ_PADDED_FAMILY_RULES)}.")
     if self.is_colwise:
-      return _padded_shard_rule("w4a4", "colwise", param_name)
+      return _padded_shard_rule(self.family, "colwise", param_name)
     if self.is_rowwise:
-      return _padded_shard_rule("w4a4", "rowwise", param_name)
+      return _padded_shard_rule(self.family, "rowwise", param_name)
     raise NotImplementedError(
       "SVDQ DTensor support only handles linear TP placements Shard(0) and Shard(1), "
       f"got {self.placement}.")
@@ -352,6 +364,8 @@ def shard_padded_svdq_state_dict(
 class SVDQW4A4ShardLinear(SVDQW4A4Linear):
   """SVDQ runtime module for TP local shards."""
 
+  _svdq_shard_family: str = "w4a4"
+
   def __init__(self, *args, tp_spec: SVDQShardSpec, **kwargs) -> None:
     super().__init__(*args, **kwargs)
     if self.runtime_kernel.startswith("flashinfer"):
@@ -365,7 +379,17 @@ class SVDQW4A4ShardLinear(SVDQW4A4Linear):
 
   @staticmethod
   def resolve_local(
-    tensor: torch.Tensor | None, ) -> tuple[torch.Tensor | None, SVDQShardSpec | None]:
+    tensor: torch.Tensor | None,
+    *,
+    family: str = "w4a4",
+  ) -> tuple[torch.Tensor | None, SVDQShardSpec | None]:
+    """Return the rank-local weight slab plus its shard spec for one possibly-sharded tensor.
+
+    :param tensor: Candidate weight or bias, plain or DTensor-sharded.
+    :param family: Padded rule family key recorded on the returned shard spec.
+    :returns: ``(local_tensor, shard_spec)``, with ``shard_spec=None`` for unsharded tensors.
+    """
+
     from torch.distributed.tensor import DTensor
 
     if tensor is None:
@@ -380,6 +404,7 @@ class SVDQW4A4ShardLinear(SVDQW4A4Linear):
       placement=placement,
       tp_size=tensor.device_mesh.size(),
       tp_rank=tensor.device_mesh.get_local_rank(),
+      family=family,
     )
 
   @staticmethod

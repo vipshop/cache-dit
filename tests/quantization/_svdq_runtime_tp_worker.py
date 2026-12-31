@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import timedelta
 from pathlib import Path
 
 import torch
@@ -93,6 +94,14 @@ def _inner_linear(module: nn.Module, name: str) -> nn.Module:
   return target.linear if isinstance(target, TensorParallelLinear) else target
 
 
+def _layer_plan_key(spec: dict, layer: dict) -> str:
+  """Return the TP plan key of one case layer; a bare root linear uses the empty path."""
+
+  if spec.get("root") and len(spec["layers"]) == 1:
+    return ""
+  return layer["name"]
+
+
 def _apply_native_tp(module: nn.Module, spec: dict, group) -> nn.Module:
   from cache_dit.distributed.tensor_parallel import (
     ActivationLayout,
@@ -106,7 +115,8 @@ def _apply_native_tp(module: nn.Module, spec: dict, group) -> nn.Module:
   modes = {"col": "colwise", "row": "rowwise", "rep": "replicate"}
   for index, layer in enumerate(spec["layers"]):
     mode = modes[layer["shard"]]
-    linear_specs[layer["name"]] = LinearShardSpec(mode=mode)
+    key = _layer_plan_key(spec, layer)
+    linear_specs[key] = LinearShardSpec(mode=mode)
     if index == 0:
       input_layout = "replicate"
     else:
@@ -114,7 +124,7 @@ def _apply_native_tp(module: nn.Module, spec: dict, group) -> nn.Module:
     output_layout = "shard_last" if mode == "colwise" else "replicate"
     if layer.get("output_replicate") and mode == "colwise":
       output_layout = "replicate"
-    activation_layouts[layer["name"]] = ActivationLayout(input_layout, output_layout)
+    activation_layouts[key] = ActivationLayout(input_layout, output_layout)
   plan = TPPlan(TPWeightPlan(linear_specs=linear_specs), activation_layouts=activation_layouts)
   apply_tensor_parallel_plan(module, plan, group)
   return module
@@ -131,21 +141,22 @@ def _apply_legacy_tp(module: nn.Module, spec: dict, mesh) -> nn.Module:
   style_flags = {}
   for index, layer in enumerate(spec["layers"]):
     previous_shard = spec["layers"][index - 1]["shard"] if index > 0 else None
+    key = _layer_plan_key(spec, layer)
     if layer["shard"] == "col":
       if layer.get("output_replicate"):
-        plan[layer["name"]] = ColwiseParallel(output_layouts=Replicate())
-        style_flags[layer["name"]] = (index == 0, True)
+        plan[key] = ColwiseParallel(output_layouts=Replicate())
+        style_flags[key] = (index == 0, True)
       else:
-        plan[layer["name"]] = ColwiseParallel()
-        style_flags[layer["name"]] = (index == 0, False)
+        plan[key] = ColwiseParallel()
+        style_flags[key] = (index == 0, False)
     elif layer["shard"] == "row":
       if previous_shard == "col":
         # A chained rowwise layer expects the Shard(-1) activation produced by the colwise
         # layer; a standalone rowwise layer expects a replicated input that it slices itself.
-        plan[layer["name"]] = RowwiseParallel()
+        plan[key] = RowwiseParallel()
       else:
-        plan[layer["name"]] = RowwiseParallel(input_layouts=Replicate(), output_layouts=Replicate())
-      style_flags[layer["name"]] = (previous_shard != "col", False)
+        plan[key] = RowwiseParallel(input_layouts=Replicate(), output_layouts=Replicate())
+      style_flags[key] = (previous_shard != "col", False)
   if plan:
     with use_legacy_dtensor_tp():
       parallelize_module(module, mesh, plan)
@@ -292,6 +303,12 @@ def _run_case(case: dict, rank: int, world: int, mesh, group, out_dir: str) -> d
         gathered_smooth = [torch.empty_like(local_smooth) for _ in range(world)]
         torch.distributed.all_gather(gathered_smooth, local_smooth)
         entry["smooth_equal"] = all(torch.equal(g, gathered_smooth[0]) for g in gathered_smooth)
+        smooth_orig = getattr(inner, "smooth_factor_orig", None)
+        if smooth_orig is not None:
+          local_orig = smooth_orig.detach().float().clone()
+          gathered_orig = [torch.empty_like(local_orig) for _ in range(world)]
+          torch.distributed.all_gather(gathered_orig, local_orig)
+          entry["smooth_orig_equal"] = all(torch.equal(g, gathered_orig[0]) for g in gathered_orig)
         if layer["name"] in local_spans:
           local_span = local_spans[layer["name"]].to(local_smooth.device)
           gathered_span = [torch.empty_like(local_span) for _ in range(world)]
@@ -350,8 +367,16 @@ def _run_case(case: dict, rank: int, world: int, mesh, group, out_dir: str) -> d
       load_type = case["load_quant_type"]
       source_file = Path(save_dir) / f"{case['quant_type']}.safetensors"
       alias_dir = Path(save_dir).parent / f"{Path(save_dir).name}_alias"
-      alias_dir.mkdir(parents=True, exist_ok=True)
-      shutil.copy(source_file, alias_dir / f"{load_type}.safetensors")
+      target_file = alias_dir / f"{load_type}.safetensors"
+      if rank == 0:
+        # One rank stages a private copy and renames it into place so the other ranks never see a
+        # half-written file; the barrier below publishes the finished alias to the whole group.
+        alias_dir.mkdir(parents=True, exist_ok=True)
+        tmp_file = alias_dir / f".{load_type}.safetensors.{os.getpid()}.tmp"
+        shutil.copyfile(source_file, tmp_file)
+        os.replace(tmp_file, target_file)
+      if world > 1 and torch.distributed.is_initialized():
+        torch.distributed.barrier()
       load_config = QuantizeConfig(quant_type=load_type,
                                    serialize_to=str(alias_dir),
                                    regional_quantize=False,
@@ -412,7 +437,7 @@ def run(spec: dict, rank: int, world: int) -> None:
 
     from torch.distributed.device_mesh import init_device_mesh
 
-    dist.init_process_group("nccl", rank=rank, world_size=world)
+    dist.init_process_group("nccl", rank=rank, world_size=world, timeout=timedelta(minutes=10))
     torch.cuda.set_device(rank)
     mesh = init_device_mesh("cuda", (world, ))
     group = dist.group.WORLD
@@ -434,6 +459,13 @@ def run(spec: dict, rank: int, world: int) -> None:
           "traceback": traceback.format_exc()[-4000:],
         }
       _write_result(rank, out_dir, payload)
+      if world > 1 and torch.distributed.is_initialized():
+        # A failed rank must not walk into the next case's collectives while the others keep
+        # running, so the group agrees on the failure and leaves the loop at the same case index.
+        failed = torch.tensor([0 if payload["ok"] else 1], device=f"cuda:{rank}", dtype=torch.int32)
+        torch.distributed.all_reduce(failed, op=torch.distributed.ReduceOp.MAX, group=group)
+        if int(failed.item()) != 0:
+          break
   finally:
     if world > 1 and torch.distributed.is_initialized():
       torch.distributed.barrier()

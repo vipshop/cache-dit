@@ -116,6 +116,9 @@ def _entry_for_layer(
     return None
   collective = _layer_collective(layer)
   if collective is None:
+    # A colwise layer whose input is not sequence-sharded issues no collective at all, so there
+    # is nothing to overlap and skipping it leaves the numerics unchanged. Layers that do have a
+    # collective and no overlap spec still fail closed through `_svdq_overlap_unsupported` below.
     return None
   inner = layer.linear
   spec_fn = getattr(inner, "tp_overlap_spec", None)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 
 import pytest
@@ -422,3 +423,200 @@ def test_convert_cli_accepts_every_canonical_dq_family_with_tp(tmp_path: Path) -
   # Non-`_dq` SVDQ stays rejected at the CLI choice list.
   with pytest.raises(ValueError, match="svdq_fp8_r32"):
     _get_args(_convert_argv(tmp_path, "svdq_fp8_r32"))
+
+
+PADDED_RULE_FAMILIES = ("w4a4", "w4a8", "w6a6", "wNa4")
+RULE_SAMPLE_PARAMS = ("qweight", "qweight_hi", "wscales", "wcscales", "proj_up", "proj_down",
+                      "smooth_factor", "smooth_factor_orig", "wmicroscales", "wsf", "bias",
+                      "unknown_tensor")
+
+
+@pytest.mark.parametrize("family", PADDED_RULE_FAMILIES)
+@pytest.mark.parametrize("mode", ["colwise", "rowwise"])
+def test_svdq_checkpoint_rules_delegate_to_the_padded_family_table(family: str, mode: str) -> None:
+  """The checkpoint rule helper stays a thin view over `_SVDQ_PADDED_FAMILY_RULES`."""
+
+  from cache_dit.quantization.svdquant import dtensor as dtensor_mod
+  from cache_dit.quantization.svdquant import ptq as ptq_mod
+
+  for key in RULE_SAMPLE_PARAMS:
+    assert ptq_mod._svdq_rule_for_mode(mode, key, family) == dtensor_mod._padded_shard_rule(
+      family, mode, key), f"{family}/{mode}/{key}"
+
+
+def test_svdq_checkpoint_rules_reject_unknown_family_and_mode() -> None:
+  """Misrouted families and non-linear TP modes fail clearly instead of raising `KeyError`."""
+
+  from cache_dit.quantization.svdquant import ptq as ptq_mod
+
+  for mode in ("colwise", "rowwise"):
+    with pytest.raises(NotImplementedError, match="no padded-family shard rules"):
+      ptq_mod._svdq_rule_for_mode(mode, "qweight", family="fp8")
+  for family in PADDED_RULE_FAMILIES:
+    with pytest.raises(NotImplementedError, match="only handles colwise and rowwise"):
+      ptq_mod._svdq_rule_for_mode("replicate", "qweight", family=family)
+
+
+def test_svdq_shard_spec_family_selects_rules_and_survives_replication() -> None:
+  """`SVDQShardSpec.family` picks the rule table, validates it and is kept by replication."""
+
+  from torch.distributed.tensor import Shard
+
+  from cache_dit.quantization.svdquant import dtensor as dtensor_mod
+
+  default_spec = dtensor_mod.SVDQShardSpec(mesh=None, placement=Shard(0), tp_size=2, tp_rank=0)
+  assert default_spec.family == "w4a4"
+  for key in RULE_SAMPLE_PARAMS:
+    assert default_spec.state_dict_rule(key) == dtensor_mod._padded_shard_rule(
+      "w4a4", "colwise", key)
+
+  bogus_spec = dtensor_mod.SVDQShardSpec(mesh=None,
+                                         placement=Shard(0),
+                                         tp_size=2,
+                                         tp_rank=0,
+                                         family="bogus")
+  with pytest.raises(ValueError, match="bogus"):
+    bogus_spec.state_dict_rule("qweight")
+
+  w4a8_spec = dtensor_mod.SVDQShardSpec(mesh=None,
+                                        placement=Shard(1),
+                                        tp_size=2,
+                                        tp_rank=1,
+                                        family="w4a8")
+  replicated = w4a8_spec.with_output_replicate(True)
+  assert replicated.family == "w4a8"
+  assert replicated.output_replicate is True
+  for key in RULE_SAMPLE_PARAMS:
+    assert w4a8_spec.state_dict_rule(key) == dtensor_mod._padded_shard_rule("w4a8", "rowwise", key)
+
+
+def test_padded_gather_rejects_uneven_per_rank_local_shapes(
+  monkeypatch: pytest.MonkeyPatch, ) -> None:
+  """Uneven padded local shards cannot be assembled into one checkpoint tensor."""
+
+  from cache_dit.quantization.svdquant import dtensor as dtensor_mod
+
+  layer = nn.Linear(16, 64, bias=False, dtype=torch.bfloat16)
+  monkeypatch.setattr(dtensor_mod.dist, "is_initialized", lambda: True)
+  monkeypatch.setattr(
+    dtensor_mod, "_all_gather_objects", lambda payload, group, tp_size: [{
+      "weight": ((64, 16), "torch.bfloat16")
+    }, {
+      "weight": ((60, 16), "torch.bfloat16")
+    }])
+  with pytest.raises(NotImplementedError, match="identical per-rank local buffer shapes"):
+    dtensor_mod.gather_padded_svdq_state_dict(layer,
+                                              family="w4a4",
+                                              mode="colwise",
+                                              tp_size=2,
+                                              tp_rank=0,
+                                              group=None)
+
+
+def _write_svdq_checkpoint(path: Path, *, quant_type: str, rank: int, layer_names: list[str],
+                           tensors: dict[str, torch.Tensor], **payload_extra) -> Path:
+  """Write one minimal but schema-valid SVDQ checkpoint for load-path tests."""
+
+  from safetensors.torch import save_file
+
+  payload = {
+    "format": "cache_dit_svdq_ptq",
+    "version": 2,
+    "quant_type": quant_type,
+    "rank": rank,
+    "precision": _get_svdq_precision(quant_type),
+    "quantized_layer_names": layer_names,
+    "svdq_kwargs": {},
+  }
+  payload.update(payload_extra)
+  save_file(tensors, str(path), metadata={"cache_dit_svdq_ptq": json.dumps(payload)})
+  return path
+
+
+class _SingleProjection(nn.Module):
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.proj = nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+
+
+def test_load_svdq_rejects_tp_degree_mismatch(tmp_path: Path) -> None:
+  """A TP-assembled checkpoint must not silently load into a differently sharded target."""
+
+  from cache_dit.quantization.svdquant.ptq import load_svdq
+
+  checkpoint = _write_svdq_checkpoint(
+    tmp_path / "tp2.safetensors",
+    quant_type="svdq_fp8_r32_dq",
+    rank=32,
+    layer_names=["proj"],
+    tensors={"proj.smooth_factor": torch.ones(64, dtype=torch.bfloat16)},
+    tp_size=2)
+  with pytest.raises(ValueError, match="tp_size=2"):
+    load_svdq(_SingleProjection().eval(), str(checkpoint), device="cpu")
+
+
+def test_load_svdq_local_shard_rejects_packed_blocks(tmp_path: Path) -> None:
+  """Fused `packed_blocks` projections are rejected by the local-shard load path too."""
+
+  from cache_dit.quantization.svdquant.ptq import load_svdq
+
+  checkpoint = _write_svdq_checkpoint(
+    tmp_path / "local_shard.safetensors",
+    quant_type="svdq_fp8_r32_dq",
+    rank=32,
+    layer_names=["proj"],
+    tensors={"proj.smooth_factor": torch.ones(64, dtype=torch.bfloat16)},
+    tp_size=2,
+    tp_layout="local_shard")
+  tp_plan = {
+    "tp_size": 2,
+    "sequence_layout": "replicated",
+    "attrs": [],
+    "classes": {
+      "proj": "Linear"
+    },
+    "layers": {
+      "proj": {
+        "mode": "col",
+        "packed_blocks": [1, 1],
+        "quant_block_size": 1,
+        "full_in_features": 64,
+        "full_out_features": 64,
+        "input_layout": "replicate",
+        "output_layout": "shard_last",
+        "seq_dim": 1,
+      }
+    },
+  }
+  with pytest.raises(NotImplementedError, match="packed_blocks"):
+    load_svdq(_SingleProjection().eval(),
+              str(checkpoint),
+              device="cpu",
+              assign_local=True,
+              tp_plan=tp_plan,
+              tp_rank=0)
+
+
+def test_weight_span_requires_precision_and_keeps_family_dtype_rule() -> None:
+  """`compute_local_weight_span` takes a mandatory precision and keeps the shipped dtype rules."""
+
+  from cache_dit.quantization.svdquant.quantizer import _compute_weight_span
+  from cache_dit.quantization.svdquant.quantizer import compute_local_weight_span
+
+  weight = torch.randn(8, 16, dtype=torch.bfloat16)
+  math_dtype = torch.float16
+  for precision in ("int4", "nvfp4"):
+    span = compute_local_weight_span(weight, precision=precision, math_dtype=math_dtype)
+    assert span.dtype == math_dtype
+  for precision in ("fp8", "w8a8", "w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4"):
+    span = compute_local_weight_span(weight, precision=precision, math_dtype=math_dtype)
+    assert span.dtype == torch.float32
+  # The W4A4-only helper keeps its pre-existing `math_dtype` reduction rule.
+  assert _compute_weight_span(weight, math_dtype).dtype == math_dtype
+  with pytest.raises(TypeError):
+    compute_local_weight_span(weight, math_dtype=math_dtype)
+  with pytest.raises(ValueError, match="non-empty"):
+    compute_local_weight_span(torch.empty(0, 16), precision="int4")
+  with pytest.raises(ValueError, match="non-empty"):
+    compute_local_weight_span(torch.empty(16), precision="int4")

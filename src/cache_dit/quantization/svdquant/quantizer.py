@@ -953,7 +953,7 @@ def _compute_activation_span(
 def compute_local_weight_span(
   weight: torch.Tensor,
   *,
-  precision: str | None = None,
+  precision: str,
   math_dtype: torch.dtype = torch.float32,
   colwise_tp_group: dist.ProcessGroup | None = None,
   device: torch.device | str | None = None,
@@ -968,15 +968,21 @@ def compute_local_weight_span(
   each rank with a rank-local factor beside replicated activations.
 
   :param weight: Local floating-point weight slab with shape `[out, in]`.
-  :param precision: SVDQ precision spelling, or ``None`` to keep the `math_dtype` rule.
+  :param precision: Required SVDQ precision spelling; it selects the span reduction dtype.
   :param math_dtype: Calibration math dtype used by the W4A4 family rule.
-  :param colwise_tp_group: Optional process group whose ranks hold folded output shards.
+  :param colwise_tp_group: Optional process group whose ranks hold folded output shards. A
+    non-``None`` group on an initialized process group makes this function perform the
+    `all_reduce(MAX)` itself, so callers must not reduce the returned span again.
   :param device: Optional device for the reduction; defaults to `weight.device`.
   :returns: A 1-D span tensor with one entry per local input channel.
+  :raises ValueError: If `weight` is not a non-empty 2-D matrix.
   """
 
-  normalized = None if precision is None else _normalize_svdq_precision(precision)
-  span_dtype = math_dtype if normalized in (None, "int4", "nvfp4") else torch.float32
+  normalized = _normalize_svdq_precision(precision)
+  span_dtype = math_dtype if normalized in ("int4", "nvfp4") else torch.float32
+  if weight.ndim != 2 or weight.shape[0] == 0:
+    raise ValueError("compute_local_weight_span requires a non-empty 2-D weight slab, got shape "
+                     f"{tuple(weight.shape)}.")
   resolved_device = weight.device if device is None else device
   span = weight.detach().to(device=resolved_device, dtype=span_dtype).abs().amax(dim=0)
   if colwise_tp_group is not None and dist.is_initialized():
@@ -988,9 +994,12 @@ def _compute_weight_span(
   weight: torch.Tensor,
   math_dtype: torch.dtype,
   colwise_tp_group: dist.ProcessGroup | None = None,
+  *,
+  precision: str = "int4",
 ) -> torch.Tensor:
   return compute_local_weight_span(
     weight,
+    precision=precision,
     math_dtype=math_dtype,
     colwise_tp_group=colwise_tp_group,
   )
