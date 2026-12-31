@@ -187,6 +187,8 @@ def _activate_cp_planners():
   )
   MOVAContextParallelismPlanner = _safe_import(  # noqa: F841
     ".mova", "MOVAContextParallelismPlanner", ImportErrorContextParallelismPlanner)
+  GlmImageContextParallelismPlanner = _safe_import(  # noqa: F841
+    ".glm_image", "GlmImageContextParallelismPlanner", ImportErrorContextParallelismPlanner)
 
   try:
     import nunchaku  # noqa: F401
