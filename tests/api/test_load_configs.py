@@ -457,3 +457,208 @@ def test_install_cpu_deps_composite_action_contract():
   for non_optional in (exact, verify_pytest, inner[einops_idx], inner[accel_idx]):
     assert not non_optional.get("continue-on-error", False)
   assert not verify_pytest.get("if")
+
+
+import types  # noqa: E402 - appended ring LSE gate tests
+
+_RING_LSE_UNSUPPORTED_BACKENDS = (
+  "sol_attn",
+  "sage3",
+  "_sdpa_cudnn",
+  "ffpa",
+  "ffpa_fp8",
+  "ffpa_fp4",
+  "ffpa_fp8_per_block",
+  "flash_varlen",
+  "flashinfer",
+  "_native_npu",
+  "_npu_fia",
+  "_mindiesd_laser",
+)
+
+
+class _RingProbeAttention(torch.nn.Module):
+
+  def __init__(self, backend=None, *, with_processor=True):
+    super().__init__()
+    if with_processor:
+      self.processor = types.SimpleNamespace()
+      if backend is not None:
+        self.processor._attention_backend = backend
+    elif backend is not None:
+      self._attention_backend = backend
+
+
+class _RingProbeModel(torch.nn.Module):
+
+  def __init__(self, backend=None, *, with_processor=True):
+    super().__init__()
+    self.attn = _RingProbeAttention(backend, with_processor=with_processor)
+
+
+class _NonCpComponent(torch.nn.Module):
+  """A VAE/text-encoder-like child that is not part of the CP attention module set."""
+
+  def __init__(self, backend):
+    super().__init__()
+    self.processor = types.SimpleNamespace(_attention_backend=backend)
+    self._attention_backend = backend
+
+
+class _DiTWithNonCpSibling(torch.nn.Module):
+
+  def __init__(self, dit_backend, sibling_backend):
+    super().__init__()
+    self.transformer = _RingProbeModel(dit_backend)
+    self.vae = _NonCpComponent(sibling_backend)
+    self.text_encoder = _NonCpComponent(sibling_backend)
+
+
+def test_ring_return_lse_gate_rejects_backends_without_lse():
+  """Backends that reject return_lse=True are rejected for Ring at validation time."""
+  from cache_dit.attention import _maybe_register_custom_attn_backends
+  from cache_dit.attention.backends.register import _AttnBackend, _AttnBackendRegistry
+  from cache_dit.distributed.context_parallel.diffusers_bridge import (
+    validate_context_parallel_return_lse)
+
+  _maybe_register_custom_attn_backends()
+  for backend in _RING_LSE_UNSUPPORTED_BACKENDS:
+    assert _AttnBackendRegistry.supports_return_lse(backend) is False, backend
+    for ring_degree in (2, 4):
+      with pytest.raises(ValueError) as exc_info:
+        validate_context_parallel_return_lse(backend, ring_degree)
+      message = str(exc_info.value)
+      assert "return_lse" in message and "Ring" in message, message
+      assert f"ring_degree={ring_degree}" in message and backend in message, message
+      assert "ulysses" in message and "native" in message, message
+  for enum_value in (
+      _AttnBackend.SOL_ATTN,
+      _AttnBackend.SAGE3,
+      _AttnBackend._SDPA_CUDNN,
+      _AttnBackend.FFPA,
+      _AttnBackend.FFPA_FP8,
+      _AttnBackend.FFPA_FP4,
+      _AttnBackend.FFPA_FP8_PER_BLOCK,
+      _AttnBackend.FLASH_VARLEN,
+      _AttnBackend.FLASHINFER,
+      _AttnBackend._NATIVE_NPU,
+      _AttnBackend._NPU_FIA,
+      _AttnBackend._MINDIESD_LASER,
+  ):
+    assert _AttnBackendRegistry.supports_return_lse(enum_value) is False, enum_value
+    with pytest.raises(ValueError, match="return_lse"):
+      validate_context_parallel_return_lse(enum_value, 2)
+
+
+def test_ring_return_lse_gate_allows_ulysses_and_unknown_backends():
+  """Pure Ulysses and LSE-capable or unknown backends are never rejected by the gate."""
+  from cache_dit.attention import _maybe_register_custom_attn_backends
+  from cache_dit.attention.backends.register import _AttnBackendRegistry
+  from cache_dit.distributed.context_parallel.diffusers_bridge import (
+    validate_context_parallel_return_lse)
+
+  _maybe_register_custom_attn_backends()
+  for backend in _RING_LSE_UNSUPPORTED_BACKENDS:
+    for ring_degree in (None, 1):
+      assert _AttnBackendRegistry.supports_return_lse(backend) is False
+      validate_context_parallel_return_lse(backend, ring_degree)
+  validate_context_parallel_return_lse(None, 2)
+  for backend in ("native", "flash", "sage", "vendor_custom_backend", "", "diffusers_proxy_x"):
+    assert _AttnBackendRegistry.supports_return_lse(backend) is True, backend
+    validate_context_parallel_return_lse(backend, 2)
+
+
+def test_ring_return_lse_gate_runs_inside_context_parallel_backend_validation():
+  """The existing CP backend validation entry point enforces the Ring LSE gate."""
+  from cache_dit.attention import _maybe_register_custom_attn_backends
+  from cache_dit.distributed.context_parallel.config import _ContextParallelConfig
+  from cache_dit.distributed.context_parallel.diffusers_bridge import (
+    validate_context_parallel_attention_backend)
+
+  _maybe_register_custom_attn_backends()
+  classes = (_RingProbeAttention, )
+  ring = _ContextParallelConfig(ring_degree=2, ulysses_degree=1)
+  ulysses = _ContextParallelConfig(ring_degree=1, ulysses_degree=2)
+
+  for backend in ("sol_attn", "sage3", "_sdpa_cudnn", "ffpa", "flashinfer"):
+    with pytest.raises(ValueError, match="return_lse"):
+      validate_context_parallel_attention_backend(_RingProbeModel(backend),
+                                                  ring,
+                                                  attn_classes_extra=classes)
+  for backend in ("sol_attn", "sage3", "_sdpa_cudnn", "ffpa", "flashinfer"):
+    validate_context_parallel_attention_backend(_RingProbeModel(backend),
+                                                ulysses,
+                                                attn_classes_extra=classes)
+  for backend in ("native", None):
+    validate_context_parallel_attention_backend(_RingProbeModel(backend),
+                                                ring,
+                                                attn_classes_extra=classes)
+  processorless = _RingProbeModel(None)
+  processorless.attn.processor = None
+  validate_context_parallel_attention_backend(processorless, ring, attn_classes_extra=classes)
+
+  # Self-hosted models with only a module-level `_attention_backend` are still gated.
+  for backend in ("_sdpa_cudnn", "ffpa", "flashinfer"):
+    with pytest.raises(ValueError, match="return_lse"):
+      validate_context_parallel_attention_backend(_RingProbeModel(backend, with_processor=False),
+                                                  ring,
+                                                  attn_classes_extra=classes)
+
+  # Non-CP components (VAE / text encoder) carrying another backend never gate the DiT Ring arm.
+  composite = _DiTWithNonCpSibling("native", "_sdpa_cudnn")
+  validate_context_parallel_attention_backend(composite, ring, attn_classes_extra=classes)
+  composite = _DiTWithNonCpSibling("_sdpa_cudnn", "native")
+  with pytest.raises(ValueError, match="return_lse"):
+    validate_context_parallel_attention_backend(composite, ring, attn_classes_extra=classes)
+
+
+def test_ring_return_lse_gate_fails_fast_on_parallelism_config(monkeypatch):
+  """Explicit attention_backend on a Ring ParallelismConfig is rejected before CP install."""
+  from cache_dit import ParallelismConfig
+  from cache_dit.distributed.transformers import dispatch as transformer_dispatch
+
+  calls = []
+
+  def _record_enable(transformer, *, config, cp_plan):
+    calls.append((config, cp_plan))
+
+  monkeypatch.setattr(transformer_dispatch, "_enable_context_parallelism", _record_enable)
+  monkeypatch.setattr(transformer_dispatch, "_maybe_patch_parallel_config", lambda t, **kw: t)
+
+  transformer = torch.nn.Linear(4, 4)
+  cp_plan = {"": {}}
+  with pytest.raises(ValueError) as exc_info:
+    transformer_dispatch._parallelize_transformer_context(
+      transformer,
+      ParallelismConfig(ring_size=2, attention_backend="sol_attn", cp_plan=cp_plan),
+    )
+  message = str(exc_info.value)
+  assert "return_lse" in message and "Ring" in message and "sol_attn" in message, message
+  assert calls == []
+
+  for config in (
+      ParallelismConfig(ring_size=2, attention_backend="native", cp_plan=cp_plan),
+      ParallelismConfig(ulysses_size=2, attention_backend="sol_attn", cp_plan=cp_plan),
+      ParallelismConfig(ring_size=2, attention_backend="vendor_custom_backend", cp_plan=cp_plan),
+  ):
+    transformer_dispatch._parallelize_transformer_context(transformer, config)
+  assert len(calls) == 3
+
+
+def test_ring_lse_gate_keeps_supports_context_parallel_contract():
+  """The gate leaves supports_context_parallel and existing CP-capable backends untouched."""
+  from cache_dit.attention import _maybe_register_custom_attn_backends
+  from cache_dit.attention.backends.register import _AttnBackend, _AttnBackendRegistry
+
+  _maybe_register_custom_attn_backends()
+  for backend in ("sol_attn", "sage3", "_sdpa_cudnn", "ffpa", "ffpa_fp8", "ffpa_fp4",
+                  "ffpa_fp8_per_block", "flashinfer", "native", "sage"):
+    assert _AttnBackendRegistry.is_context_parallel_available(backend) is True, backend
+  for backend in ("native", "sage"):
+    assert _AttnBackendRegistry.supports_return_lse(backend) is True, backend
+  assert {
+    "sol_attn", "sage3", "_sdpa_cudnn", "ffpa", "ffpa_fp8", "ffpa_fp4", "ffpa_fp8_per_block",
+    "flashinfer", "_native_npu", "_npu_fia"
+  }.issubset(_AttnBackendRegistry._no_return_lse)
+  for backend in _RING_LSE_UNSUPPORTED_BACKENDS:
+    assert _AttnBackend(backend).value == backend

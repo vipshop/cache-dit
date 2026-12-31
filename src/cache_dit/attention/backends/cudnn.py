@@ -64,6 +64,7 @@ def _cudnn_attention_backward_op(
   _AttnBackend._SDPA_CUDNN,
   constraints=[],
   supports_context_parallel=True,
+  supports_return_lse=False,
 )
 def _cudnn_attention(
   query: torch.Tensor,

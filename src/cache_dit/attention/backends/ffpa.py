@@ -612,6 +612,7 @@ def _ffpa_attention_impl(
   _AttnBackend.FFPA,
   constraints=[],
   supports_context_parallel=True,
+  supports_return_lse=False,
 )
 def _ffpa_attention(
   query: torch.Tensor,
@@ -665,6 +666,7 @@ def _ffpa_attention(
   _AttnBackend.FFPA_FP8,
   constraints=[],
   supports_context_parallel=True,
+  supports_return_lse=False,
 )
 def _ffpa_fp8_attention(
   query: torch.Tensor,
@@ -713,6 +715,7 @@ def _ffpa_fp8_attention(
   _AttnBackend.FFPA_FP4,
   constraints=[],
   supports_context_parallel=True,
+  supports_return_lse=False,
 )
 def _ffpa_fp4_attention(
   query: torch.Tensor,
@@ -759,6 +762,7 @@ def _ffpa_fp4_attention(
   _AttnBackend.FFPA_FP8_PER_BLOCK,
   constraints=[],
   supports_context_parallel=True,
+  supports_return_lse=False,
 )
 def _ffpa_fp8_per_block_attention(
   query: torch.Tensor,

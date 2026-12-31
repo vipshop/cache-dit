@@ -134,6 +134,7 @@ def _flashinfer_attention_backward_op(
   _AttnBackend.FLASHINFER,
   constraints=[],
   supports_context_parallel=True,
+  supports_return_lse=False,
 )
 def _flashinfer_attention(
   query: torch.Tensor,

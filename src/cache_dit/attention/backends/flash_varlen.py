@@ -190,6 +190,7 @@ if _flash_varlen_available:
     _AttnBackend.FLASH_VARLEN,
     constraints=[],
     supports_context_parallel=True,
+    supports_return_lse=False,
   )
   def _flash_varlen_attention(
     query: torch.Tensor,
