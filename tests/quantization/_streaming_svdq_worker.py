@@ -22,6 +22,9 @@ import traceback
 
 import torch
 
+# Fixed activation seed so every TP rank replays identical inputs and a rerun is comparable.
+INPUT_SEED = 20240
+
 
 def _write_result(result_dir: Path, rank: int, result: dict) -> None:
   result_dir.mkdir(parents=True, exist_ok=True)
@@ -174,22 +177,29 @@ def main() -> None:
     online_types = _svdq_layer_types(online)
     stream_types = _svdq_layer_types(loaded)
     dim = int(getattr(loaded, "proj_in").in_features) if hasattr(loaded, "proj_in") else 64
-    inputs = torch.randn(2, 5, dim, dtype=torch.bfloat16, device=device) * 0.25
+    # Every rank replays the same replicated activations a real TP group sees, and a fixed seed
+    # keeps a rerun comparable.
+    generator = torch.Generator(device=device)
+    generator.manual_seed(INPUT_SEED)
+    inputs = torch.randn(2, 5, dim, dtype=torch.bfloat16, device=device, generator=generator) * 0.25
     with torch.no_grad():
       stream_out = loaded(inputs)
       online_out = online(inputs)
-    torch.testing.assert_close(stream_out, online_out, rtol=1e-2, atol=1e-2)
+    # Record the parity report before any tolerance check can raise, so a forward mismatch is still
+    # reported next to the state-dict comparison that explains it.
     result["parity"] = {
       "keys_match": keys_match,
       "keys": len(online_state),
       "compared": compared,
       "mismatches": mismatches[:8],
+      "mismatch_count": len(mismatches),
       "types_match": online_types == stream_types,
       "online_types": online_types,
       "stream_types": stream_types,
       "max_abs_diff": float((stream_out.float() - online_out.float()).abs().max()),
       "finite": bool(torch.isfinite(stream_out).all()),
     }
+    torch.testing.assert_close(stream_out, online_out, rtol=1e-2, atol=1e-2)
   except Exception as exc:  # noqa: BLE001 - the worker reports failures to the test
     result["ok"] = False
     result["error_type"] = type(exc).__name__

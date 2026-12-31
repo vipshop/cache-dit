@@ -1280,8 +1280,9 @@ def test_recorded_auto_precision_plan_binds_checkpoint_geometry() -> None:
     validate_auto_precision_plan_snapshot,
   )
   from cache_dit.quantization.precision_plan import LayerMeta
-  from cache_dit.quantization.streaming.exact_plan import (  # noqa: PLC2701
-    _recorded_checkpoint_plan, validate_streaming_exact_plan,
+  from cache_dit.quantization.streaming.exact_plan import (
+    _recorded_checkpoint_plan,
+    validate_streaming_exact_plan,
   )
 
   config = _toy_config()
