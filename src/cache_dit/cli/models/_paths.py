@@ -36,6 +36,7 @@ _env_path_mapping = {
   "WAN_I2V_DIR": "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers",
   "WAN_2_2_I2V_DIR": "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
   "WAN_2_2_S2V_DIR": "Wan-AI/Wan2.2-S2V-14B-Diffusers",
+  "WAN_2_2_TI2V_DIR": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
   "WAN_VACE_DIR": "Wan-AI/Wan2.1-VACE-1.3B-diffusers",
   "WAN_2_2_VACE_DIR": "linoyts/Wan2.2-VACE-Fun-14B-diffusers",
   "ZIMAGE_DIR": "Tongyi-MAI/Z-Image",

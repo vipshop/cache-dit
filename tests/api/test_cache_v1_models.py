@@ -582,3 +582,191 @@ def test_cache_v1_hot_model_auto_cpu_simulation(model, monkeypatch):
       assert cached_steps, f"{model} auto v1 never hit the cache"
   finally:
     cache_dit.disable_cache(pipe)
+
+
+class WanTi2VPipeline(_StepPipeline):
+  """Single-transformer Wan TI2V stub routed to the `Wan` adapter.
+
+  It has no `transformer_2`, so `wan_adapter` takes its single-transformer branch and marks
+  `has_separate_cfg=True`; the caller passes alternating conditional / unconditional passes with a
+  per-token 2D timestep (`expand_timesteps=True`), as `WanPipeline` does for Wan2.2-TI2V-5B.
+  """
+
+
+def _build_tiny_wan_ti2v():
+  """Build a tiny single-transformer Wan TI2V stub and alternating cond/uncond 2D-timestep passes.
+
+  :returns:`(pipeline, steps)` where every step is one transformer call with a `(1, seq)` timestep.
+  """
+
+  torch.manual_seed(0)
+  transformer = WanTransformer3DModel(
+    patch_size=(1, 2, 2),
+    num_attention_heads=2,
+    attention_head_dim=8,
+    in_channels=4,
+    out_channels=4,
+    text_dim=8,
+    freq_dim=8,
+    ffn_dim=32,
+    num_layers=2,
+    cross_attn_norm=True,
+    qk_norm="rms_norm_across_heads",
+    eps=1e-6,
+    rope_max_seq_len=1024,
+  ).eval()
+  generator = torch.Generator(device="cpu").manual_seed(1)
+  hidden_states = torch.randn(1, 4, 1, 4, 4, generator=generator)
+  cond = torch.randn(1, 3, 8, generator=generator)
+  uncond = torch.randn(1, 3, 8, generator=generator)
+  timestep = torch.ones(1, 4)
+  steps = []
+  for _ in range(4):
+    for encoder_hidden_states in (cond, uncond):
+      steps.append(
+        dict(
+          hidden_states=hidden_states.clone(),
+          timestep=timestep.clone(),
+          encoder_hidden_states=encoder_hidden_states.clone(),
+          return_dict=False,
+        ))
+  return WanTi2VPipeline(transformer), steps
+
+
+def _ti2v_cfg_config():
+  """Return a v1 cache policy that leaves `enable_separate_cfg` to the adapter inference.
+
+  :returns: A `DBCacheConfig` in `mode="v1"` with `enable_separate_cfg=None`.
+  """
+
+  return DBCacheConfig(
+    mode="v1",
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    max_warmup_steps=1,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=1e9,
+    num_inference_steps=4,
+    enable_separate_cfg=None,
+  )
+
+
+def test_wan22_ti2v_selector_metadata():
+  """Register the Wan2.2-TI2V-5B T2V/I2V selectors, path mapping and path selection."""
+
+  import cache_dit.cli.models as cli_models
+  from cache_dit.cli.models import _paths
+  from cache_dit.cli.registers import ModelRegistry, TaskType
+
+  assert "wan" not in cli_models._MODEL_IMPORT_ERRORS
+  spec_t2v = ModelRegistry.get_spec("wan2_2_ti2v_5b")
+  spec_i2v = ModelRegistry.get_spec("wan2_2_ti2v_5b_i2v")
+  assert spec_t2v.default == "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+  assert spec_t2v.task is TaskType.T2V
+  assert spec_t2v.factory.__name__ == "wan_ti2v_model"
+  assert spec_i2v.default == "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+  assert spec_i2v.task is TaskType.I2V
+  assert spec_i2v.factory.__name__ == "wan_ti2v_i2v_model"
+  assert ModelRegistry.get_default("wan2.2_t2v") == "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
+  assert ModelRegistry.get_default("wan2.2_i2v") == "Wan-AI/Wan2.2-I2V-A14B-Diffusers"
+  assert _paths._env_path_mapping["WAN_2_2_TI2V_DIR"] == "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+  assert _paths._path_env_mapping["Wan-AI/Wan2.2-TI2V-5B-Diffusers"] == "WAN_2_2_TI2V_DIR"
+  assert ModelRegistry.select_model("Wan-AI/Wan2.2-TI2V-5B-Diffusers")[0] == "wan2_2_ti2v_5b"
+  assert ModelRegistry.select_model("Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                                    TaskType.T2V)[0] == "wan2_2_ti2v_5b"
+  assert ModelRegistry.select_model("/models/Wan2.2-TI2V-5B-Diffusers",
+                                    TaskType.I2V)[0] == "wan2_2_ti2v_5b_i2v"
+  names = ModelRegistry.list_models()
+  assert len(names) == len(set(names))
+
+
+def test_wan22_ti2v_adapter_defaults(monkeypatch):
+  """Build both TI2V-5B adapters without weights and pin pipeline, task and sampling defaults."""
+
+  import argparse
+
+  import diffusers
+  from cache_dit.cli.registers import ModelRegistry, TaskType
+
+  args = argparse.Namespace(
+    model_path=None,
+    image_path=None,
+    init_distributed=False,
+    generator_device=None,
+    seed=0,
+  )
+
+  t2v = ModelRegistry.get_factory("wan2_2_ti2v_5b")(args)
+  assert t2v.init_config.task_type is TaskType.T2V
+  assert t2v.init_config.pipeline_class is diffusers.WanPipeline
+  assert t2v.init_config.model_name_or_path == "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+  assert "params_modifiers" not in t2v.init_config.extra_optimize_kwargs
+  assert args.saved_fps == 24.0
+  assert t2v.input_data.height == 704
+  assert t2v.input_data.width == 1280
+  assert t2v.input_data.num_frames == 121
+  assert t2v.input_data.num_inference_steps == 50
+  assert t2v.input_data.guidance_scale == 5.0
+
+  recorded = {}
+
+  def fake_vae_from_pretrained(model_path, subfolder=None, torch_dtype=None, **kwargs):
+    recorded.update(model_path=model_path, subfolder=subfolder, torch_dtype=torch_dtype)
+    return object()
+
+  monkeypatch.setattr(diffusers.AutoencoderKLWan, "from_pretrained",
+                      staticmethod(fake_vae_from_pretrained))
+  assert callable(t2v.init_config.vae)
+  t2v.init_config.vae()
+  assert recorded == {
+    "model_path": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+    "subfolder": "vae",
+    "torch_dtype": torch.float32,
+  }
+
+  from PIL import Image
+
+  monkeypatch.setattr("cache_dit.cli.models.wan.load_image",
+                      lambda *a, **k: Image.new("RGB", (8, 8)))
+  i2v = ModelRegistry.get_factory("wan2_2_ti2v_5b_i2v")(args)
+  assert i2v.init_config.task_type is TaskType.I2V
+  assert i2v.init_config.pipeline_class is diffusers.WanImageToVideoPipeline
+  assert i2v.init_config.model_name_or_path == "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+  assert "params_modifiers" not in i2v.init_config.extra_optimize_kwargs
+  assert i2v.input_data.image is not None
+  assert i2v.input_data.height == 704
+  assert i2v.input_data.width == 1280
+  assert i2v.input_data.num_frames == 121
+  assert i2v.input_data.num_inference_steps == 50
+  assert i2v.input_data.guidance_scale == 5.0
+
+
+def test_wan22_ti2v_single_transformer_cfg_and_2d_timestep(monkeypatch):
+  """Single-transformer TI2V stub infers separate CFG, caches both branches and matches stock."""
+
+  monkeypatch.setattr(ENV, "CACHE_DIT_FLUX_ENABLE_DUMMY_BLOCKS", True)
+  stock_pipe, stock_steps = _build_tiny_wan_ti2v()
+  with torch.no_grad():
+    expected = stock_pipe(stock_steps)
+
+  pipe, steps = _build_tiny_wan_ti2v()
+  matched, _ = BlockAdapterRegister._match_adapter(pipe)
+  assert matched == "Wan", f"single-transformer TI2V resolved to {matched}"
+  adapter = BlockAdapterRegister.get_adapter(pipe)
+  assert adapter is not None
+  assert adapter.has_separate_cfg is True
+  transformer = pipe.transformer
+  assert getattr(transformer, "_cache_dit_v2_installer", None) is None
+
+  cache_dit.enable_cache(adapter, cache_config=_ti2v_cfg_config())
+  try:
+    with torch.no_grad():
+      actual = pipe(steps)
+    _assert_close(actual, expected, "Wan2.2-TI2V-5B")
+    cached_steps = list(getattr(transformer, "_cached_steps", []))
+    cfg_cached_steps = list(getattr(transformer, "_cfg_cached_steps", []))
+    assert cached_steps, "single-transformer TI2V never hit the cond cache branch"
+    assert cfg_cached_steps, "single-transformer TI2V never hit the uncond cache branch"
+  finally:
+    cache_dit.disable_cache(adapter)

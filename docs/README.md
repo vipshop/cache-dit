@@ -263,6 +263,7 @@ CACHE_DIT_BUILD_CUDA=1 pip install -e ".[core]" # default archs: sm_89, sm_120a.
 | Other | LucyEdit | [`🤗diffusers@0.36.0`][diffusers-url], [`🤗HF`](https://huggingface.co/decart-ai/Lucy-Edit-Dev)  | 1 |
 | Image | Qwen-Image 🔥 | [`🤗diffusers@0.35.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Qwen/Qwen-Image) | 9+ |
 | Video | Wan 2.2 (T2V/I2V) 🔥| [`🤗diffusers@0.35.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Wan-AI/Wan2.2-T2V-A14B-Diffusers) | 3 |
+| Video | Wan 2.2-TI2V-5B (T2V/I2V) 🔥| [`🤗diffusers@0.35.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers) | 2 |
 | Video | SkyReelsV2 | [`🤗diffusers@0.35.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Skywork/SkyReels-V2-T2V-14B-720P-Diffusers) | 5 |
 | Image | HiDream | [`🤗diffusers@0.34.0`][diffusers-url], [`🤗HF`](https://huggingface.co/HiDream-ai/HiDream-I1-Full) | 1 |
 | Image | Chroma | [`🤗diffusers@0.34.0`][diffusers-url], [`🤗HF`](https://huggingface.co/lodestones/Chroma1-HD) | 3 |
