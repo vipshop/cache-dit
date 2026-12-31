@@ -402,3 +402,173 @@ def test_s2v_cli_cache_overrides(distilled, steps):
   assert config.warmup_interval == 2
   assert config.Bn_compute_blocks == 0
   assert config.steps_computation_mask == steps_mask(total_steps=steps, mask_policy="fast")
+
+
+def _tiny_omni_thinker_config():
+  """A tiny real Qwen2.5-Omni thinker config (2 text layers, TP2-divisible heads)."""
+  pytest.importorskip("transformers")
+  from transformers import Qwen2_5OmniThinkerConfig
+
+  text_cfg = dict(hidden_size=32,
+                  num_hidden_layers=2,
+                  num_attention_heads=4,
+                  num_key_value_heads=2,
+                  head_dim=8,
+                  intermediate_size=64,
+                  vocab_size=64,
+                  rms_norm_eps=1e-6,
+                  hidden_act="silu",
+                  rope_parameters={
+                    "mrope_section": [1, 1, 2],
+                    "rope_theta": 10000.0
+                  },
+                  layer_types=["full_attention", "full_attention"])
+  audio_cfg = dict(hidden_size=16,
+                   encoder_layers=1,
+                   num_attention_heads=2,
+                   num_mel_bins=100,
+                   dropout=0.0,
+                   attention_dropout=0.0,
+                   activation_dropout=0.0,
+                   squeeze_factor=1)
+  vision_cfg = dict(hidden_size=16,
+                    depth=1,
+                    num_heads=2,
+                    intermediate_size=32,
+                    in_chans=3,
+                    out_hidden_size=16,
+                    patch_size=14,
+                    spatial_merge_size=2,
+                    temporal_patch_size=2,
+                    hidden_act="silu",
+                    fullatt_block_indexes=[0],
+                    window_size=28)
+  return Qwen2_5OmniThinkerConfig(text_config=text_cfg,
+                                  audio_config=audio_cfg,
+                                  vision_config=vision_cfg)
+
+
+def test_te_planner_registry_matches_the_omni_thinker_and_not_the_vl_family():
+  """`text=true` dispatch resolves the Qwen2.5-Omni thinker to its own planner.
+
+  The planner registry matches by class-name prefix, so the Omni thinker needs its own exact key;
+  the `Qwen2_5_VL*` planners must keep resolving exactly as before.
+  """
+  pytest.importorskip("transformers")
+  from transformers import Qwen2_5OmniThinkerForConditionalGeneration
+
+  from cache_dit.distributed.text_encoders.planners import _activate_text_encoder_tp_planners
+  from cache_dit.distributed.text_encoders.register import (
+    TextEncoderTensorParallelismPlannerRegister, )
+
+  _activate_text_encoder_tp_planners()
+  get_planner = TextEncoderTensorParallelismPlannerRegister.get_planner
+
+  omni = get_planner(Qwen2_5OmniThinkerForConditionalGeneration.__name__)
+  assert omni.__name__ == "Qwen2_5OmniTensorParallelismPlanner"
+
+  vl = get_planner("Qwen2_5_VLForConditionalGeneration")
+  assert vl.__name__ == "Qwen2_5_VLTensorParallelismPlanner"
+  assert vl is not omni
+  assert get_planner("Qwen2_5_VLTextModel") is vl
+
+
+def test_omni_decoder_layer_plan_matches_the_real_layer_attributes():
+  """The shared Qwen decoder-layer TP plan only references attributes the Omni layer has."""
+  pytest.importorskip("transformers")
+  from transformers import Qwen2_5OmniThinkerForConditionalGeneration
+
+  from cache_dit.distributed.text_encoders.qwen2_5 import _qwen_decoder_layer_plan
+
+  thinker = Qwen2_5OmniThinkerForConditionalGeneration(_tiny_omni_thinker_config()).eval()
+  layer = thinker.model.language_model.layers[0]
+  assert type(layer).__name__ == "Qwen2_5OmniDecoderLayer"
+
+  plan = _qwen_decoder_layer_plan()
+  for key in plan:
+    module = layer
+    for attr in key.split("."):
+      assert hasattr(module, attr), f"plan key {key!r} does not resolve on {type(layer).__name__}"
+      module = getattr(module, attr)
+    assert isinstance(module, torch.nn.Linear), f"plan key {key!r} is not a Linear"
+
+  colwise = {k for k, v in plan.items() if type(v).__name__ == "ColwiseParallel"}
+  rowwise = {k for k, v in plan.items() if type(v).__name__ == "RowwiseParallel"}
+  assert colwise == {
+    "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "mlp.gate_proj", "mlp.up_proj"
+  }
+  assert rowwise == {"self_attn.o_proj", "mlp.down_proj"}
+
+
+def _free_localhost_port() -> int:
+  import socket
+
+  with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.bind(("127.0.0.1", 0))
+    return sock.getsockname()[1]
+
+
+def _omni_thinker_tp_worker(rank: int, world: int, port: int) -> None:
+  import os
+  import sys
+
+  os.environ["MASTER_ADDR"] = "127.0.0.1"
+  os.environ["MASTER_PORT"] = str(port)
+  try:
+    torch.distributed.init_process_group("gloo", rank=rank, world_size=world)
+    from transformers import Qwen2_5OmniThinkerForConditionalGeneration
+
+    from cache_dit.distributed.config import ParallelismConfig
+    from cache_dit.distributed.text_encoders import parallelize_text_encoder
+
+    torch.manual_seed(0)
+    thinker = Qwen2_5OmniThinkerForConditionalGeneration(_tiny_omni_thinker_config()).eval()
+    inputs = {"input_ids": torch.arange(1, 9).unsqueeze(0)}
+    with torch.no_grad():
+      reference = thinker(**inputs, output_hidden_states=True, return_dict=True).hidden_states[-1]
+
+    parallelized = parallelize_text_encoder(thinker, ParallelismConfig(tp_size=world))
+    assert type(parallelized).__name__ == "Qwen2_5OmniThinkerForConditionalGeneration", (
+      "the wrapper module must be preserved")
+    assert parallelized._is_parallelized is True
+    from torch.distributed.tensor import DTensor, Shard
+
+    layer = parallelized.model.language_model.layers[0]
+    # q_proj: [num_heads * head_dim, hidden] column-sharded; k_proj: [num_kv_heads * head_dim,
+    # hidden] column-sharded (GQA stays consistent: heads and kv heads halve together);
+    # down_proj: [hidden, intermediate] row-sharded.
+    q_weight = layer.self_attn.q_proj.weight
+    assert isinstance(q_weight, DTensor) and q_weight.placements == (Shard(0), )
+    assert q_weight.to_local().shape == (32 // world, 32)
+    k_weight = layer.self_attn.k_proj.weight
+    assert isinstance(k_weight, DTensor) and k_weight.placements == (Shard(0), )
+    assert k_weight.to_local().shape == (16 // world, 32)
+    down_weight = layer.mlp.down_proj.weight
+    assert isinstance(down_weight, DTensor) and down_weight.placements == (Shard(1), )
+    assert down_weight.to_local().shape == (32, 64 // world)
+    assert getattr(parallelized, "_colwise_layers", None), "layer plans must be recorded"
+
+    with torch.no_grad():
+      sharded = parallelized(**inputs, output_hidden_states=True,
+                             return_dict=True).hidden_states[-1]
+    if rank == 0:
+      torch.testing.assert_close(sharded,
+                                 reference,
+                                 rtol=1e-5,
+                                 atol=1e-6,
+                                 msg="TP2 output must match the replicated forward")
+    torch.distributed.barrier()
+  finally:
+    torch.distributed.destroy_process_group()
+    sys.stdout.flush()
+    sys.stderr.flush()
+  os._exit(0)
+
+
+def test_omni_thinker_tp2_matches_replicated_forward_on_two_cpu_ranks():
+  """A tiny real thinker stays numerically equivalent after the TP2 text-encoder plan."""
+  pytest.importorskip("einops")
+  pytest.importorskip("transformers")
+  import torch.multiprocessing as mp
+
+  mp.spawn(_omni_thinker_tp_worker, args=(2, _free_localhost_port()), nprocs=2, join=True)
