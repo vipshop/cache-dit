@@ -3,7 +3,7 @@
 import io
 import json
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Callable, Optional
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -20,6 +20,27 @@ from .video import VideoJobManager
 logger = init_logger(__name__)
 
 
+class _ReleasingFileResponse(FileResponse):
+  """File response that always releases its pinned store record, even on failures."""
+
+  def __init__(self, path, *, release: Callable[[], None], **kwargs) -> None:
+    super().__init__(path, **kwargs)
+    self._release = release
+    self._released = False
+
+  def _release_once(self) -> None:
+    if self._released:
+      return
+    self._released = True
+    self._release()
+
+  async def __call__(self, scope, receive, send) -> None:
+    try:
+      await super().__call__(scope, receive, send)
+    finally:
+      self._release_once()
+
+
 def create_app(model, args) -> FastAPI:
   """Create the HTTP application around one already initialized ModelAdapter.
 
@@ -32,16 +53,28 @@ def create_app(model, args) -> FastAPI:
     served_model_name=args.served_model_name or args.model,
     output_dir=args.output_dir,
     public_url=args.public_url,
+    max_history=getattr(args, "max_history", 256),
+    request_timeout_s=getattr(args, "request_timeout", None),
   )
-  videos = VideoJobManager(engine)
+  videos = VideoJobManager(
+    engine,
+    max_history=getattr(args, "max_history", 256),
+    max_queue_depth=getattr(args, "max_queue_depth", None),
+    shutdown_grace_timeout_s=getattr(args, "shutdown_grace_timeout", 5.0),
+  )
 
   @asynccontextmanager
   async def lifespan(_app: FastAPI):
     yield
     import asyncio
 
-    await videos.close()
-    await asyncio.to_thread(engine.close)
+    try:
+      try:
+        await videos.close()
+      except Exception:
+        logger.exception("Failed to close video jobs cleanly; closing the engine anyway.")
+    finally:
+      await asyncio.to_thread(engine.close)
 
   app = FastAPI(title="cache-dit OpenAI-compatible media server", lifespan=lifespan)
   app.state.engine = engine
@@ -246,7 +279,16 @@ def create_app(model, args) -> FastAPI:
   @app.get("/v1/images/{image_id}/content")
   async def image_content(image_id: str, request: Request):
     authorize(request)
-    record = engine.store.get(image_id)
-    return FileResponse(record.path, media_type=record.media_type, filename=record.path.name)
+    record = engine.store.acquire_content(image_id)
+    try:
+      return _ReleasingFileResponse(
+        record.path,
+        media_type=record.media_type,
+        filename=record.path.name,
+        release=lambda: engine.store.release_content(record),
+      )
+    except Exception:
+      engine.store.release_content(record)
+      raise
 
   return app

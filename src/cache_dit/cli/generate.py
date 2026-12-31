@@ -1,5 +1,6 @@
 import os
 import sys
+from ..envs import env_bool
 from ..logger import (
   init_logger,
   suppress_torch_compile_loggers,
@@ -14,7 +15,7 @@ loggers_suppress_env = os.environ.get(
   "CACHE_DIT_ENABLE_LOGGERS_SUPPRESS",
   None,
 )
-if loggers_suppress_env is None or bool(int(loggers_suppress_env)):
+if loggers_suppress_env is None or env_bool("CACHE_DIT_ENABLE_LOGGERS_SUPPRESS"):
   globally_suppress_loggers()
   suppress_torch_compile_loggers()
 

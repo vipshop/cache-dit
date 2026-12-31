@@ -550,6 +550,10 @@ workers, warmup, and SVDQ few-shot materialization complete before the HTTP list
 | `--api-key` | Optional bearer token; `/health` remains public | String; default `$CACHE_DIT_API_KEY` |
 | `--max-image-mb` | Maximum upload size per image | Integer MiB; default `20` |
 | `--public-url` | URL prefix used behind a reverse proxy | URL; default request base URL |
+| `--max-queue-depth` | Maximum active (queued or running) video jobs; extra create requests return HTTP 429 | Positive integer; default None (unlimited) |
+| `--request-timeout` | Maximum wait for the single execution slot (queue wait, not total generation time); timed-out waiters return HTTP 504 | Positive seconds; default None (wait indefinitely) |
+| `--shutdown-grace-timeout` | Seconds to wait for running video jobs during shutdown before cancelling them | Non-negative seconds; default `5.0` |
+| `--max-history` | Completed/failed video jobs and generated image records kept before the oldest are evicted | Positive integer; default `256` |
 | `--executor` | Execution backend; the local server currently supports Ray only | `ray`; default `ray` |
 | `--ray-address` | Existing Ray cluster address | Address string; default None |
 | `--ray-runtime-env` | JSON object forwarded to `ray.init` | JSON object; default None |

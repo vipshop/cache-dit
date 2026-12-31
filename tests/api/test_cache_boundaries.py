@@ -10,6 +10,10 @@ Three groups of edges are covered here:
 """
 
 import math
+import os
+import subprocess
+import sys
+from pathlib import Path
 from typing import Tuple
 from unittest import mock
 
@@ -544,3 +548,60 @@ def test_cached_step_returns_the_encoder_hidden_states_it_stored(pattern):
     assert torch.equal(actual, expected)
   # The second block scales its input, the first block's hidden output, by the encoder scale.
   assert any(torch.equal(output, hidden_states * 2.0 * 3.0) for output in computed)
+
+
+_CLI_GENERATE_IMPORT = ("import logging, cache_dit.cli.generate; "
+                        "print('SUPPRESS', int(logging.getLogger('urllib3').level == "
+                        "logging.ERROR))")
+
+
+@pytest.mark.parametrize(
+  ("env_value", "expect_suppress"),
+  [
+    (None, True),
+    ("1", True),
+    ("true", True),
+    ("TRUE", True),
+    ("yes", True),
+    ("0", False),
+    ("false", False),
+  ],
+)
+def test_generate_import_parses_loggers_suppress_env_values(env_value, expect_suppress):
+  """`CACHE_DIT_ENABLE_LOGGERS_SUPPRESS` accepts string booleans without failing at import."""
+  repo_root = Path(__file__).resolve().parents[2]
+  env = os.environ.copy()
+  env.pop("PYTHONPATH", None)
+  env["PYTHONPATH"] = str(repo_root / "src")
+  env["PYTHONDONTWRITEBYTECODE"] = "1"
+  env["CUDA_VISIBLE_DEVICES"] = ""
+  if env_value is None:
+    env.pop("CACHE_DIT_ENABLE_LOGGERS_SUPPRESS", None)
+  else:
+    env["CACHE_DIT_ENABLE_LOGGERS_SUPPRESS"] = env_value
+  result = subprocess.run(
+    [sys.executable, "-B", "-c", _CLI_GENERATE_IMPORT],
+    cwd=str(repo_root),
+    env=env,
+    capture_output=True,
+    text=True,
+    timeout=60,
+  )
+  assert result.returncode == 0, result.stderr[-2000:]
+  suppress_lines = [line for line in result.stdout.splitlines() if line.startswith("SUPPRESS ")]
+  assert suppress_lines == [f"SUPPRESS {int(expect_suppress)}"], result.stdout[-2000:]
+
+
+def test_env_bool_parses_string_booleans(monkeypatch):
+  """`env_bool` accepts case-insensitive string booleans and falls back on unset/unknown."""
+  from cache_dit.envs import env_bool
+
+  monkeypatch.delenv("CACHE_DIT_TEST_FLAG", raising=False)
+  assert env_bool("CACHE_DIT_TEST_FLAG") is False
+  assert env_bool("CACHE_DIT_TEST_FLAG", True) is True
+  for value in ("1", "true", "TRUE", "yes", " Yes "):
+    monkeypatch.setenv("CACHE_DIT_TEST_FLAG", value)
+    assert env_bool("CACHE_DIT_TEST_FLAG") is True, value
+  for value in ("0", "false", "FALSE", "no", ""):
+    monkeypatch.setenv("CACHE_DIT_TEST_FLAG", value)
+    assert env_bool("CACHE_DIT_TEST_FLAG") is False, value

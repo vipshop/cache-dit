@@ -22,6 +22,27 @@ def _json_object(value: str) -> dict:
   return parsed
 
 
+def _positive_int(value: str) -> int:
+  parsed = int(value)
+  if parsed < 1:
+    raise argparse.ArgumentTypeError("Expected a positive integer.")
+  return parsed
+
+
+def _positive_float(value: str) -> float:
+  parsed = float(value)
+  if parsed <= 0:
+    raise argparse.ArgumentTypeError("Expected a positive number of seconds.")
+  return parsed
+
+
+def _non_negative_float(value: str) -> float:
+  parsed = float(value)
+  if parsed < 0:
+    raise argparse.ArgumentTypeError("Expected a non-negative number of seconds.")
+  return parsed
+
+
 def add_serve_args(parser) -> None:
   """Add flags that only apply to the HTTP server.
 
@@ -34,6 +55,34 @@ def add_serve_args(parser) -> None:
   parser.add_argument("--api-key", default=os.environ.get("CACHE_DIT_API_KEY"))
   parser.add_argument("--max-image-mb", type=int, default=20)
   parser.add_argument("--public-url", default=None)
+  parser.add_argument(
+    "--max-queue-depth",
+    type=_positive_int,
+    default=None,
+    help=("Maximum active (queued or running) video jobs; extra create requests get HTTP 429. "
+          "Default: unlimited."),
+  )
+  parser.add_argument(
+    "--request-timeout",
+    type=_positive_float,
+    default=None,
+    help=("Maximum seconds to wait for the single execution slot (queue wait, not total "
+          "generation time); timed-out waiters get HTTP 504. Default: wait indefinitely."),
+  )
+  parser.add_argument(
+    "--shutdown-grace-timeout",
+    type=_non_negative_float,
+    default=5.0,
+    help=("Seconds to wait for running video jobs during shutdown before cancelling them. "
+          "Default: 5.0."),
+  )
+  parser.add_argument(
+    "--max-history",
+    type=_positive_int,
+    default=256,
+    help=("Number of completed/failed video jobs and generated image records kept before the "
+          "oldest are evicted. Default: 256."),
+  )
   parser.add_argument("--executor", choices=("ray", ), default="ray")
   parser.add_argument("--ray-address", default=None)
   parser.add_argument("--ray-runtime-env", type=_json_object, default=None)

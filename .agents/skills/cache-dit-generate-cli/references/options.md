@@ -374,6 +374,10 @@ cache-dit-serve [task] [model] [generate options] [server options]
 | `--api-key` | `$CACHE_DIT_API_KEY` | Optional bearer token; `/health` remains public |
 | `--max-image-mb` | `20` | Upload size limit per image |
 | `--public-url` | Request base URL | URL prefix behind a reverse proxy |
+| `--max-queue-depth` | None | Maximum active (queued or running) video jobs; extra video create requests return HTTP 429 |
+| `--request-timeout` | None | Maximum seconds to wait for the single execution slot (queue wait, not total generation time); timed-out requests return HTTP 504 |
+| `--shutdown-grace-timeout` | `5.0` | Seconds to wait for running video jobs during shutdown before cancelling them |
+| `--max-history` | `256` | Completed/failed video jobs and generated image records kept in memory before the oldest are evicted |
 | `--executor {ray}` | `ray` | Execution backend; only Ray is supported |
 | `--ray-address` | None | Existing Ray cluster address |
 | `--ray-runtime-env` | None | JSON object forwarded to `ray.init` |
