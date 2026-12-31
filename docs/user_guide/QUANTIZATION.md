@@ -925,9 +925,10 @@ status below), Python-only, and strictly narrower than observer/fixed_role:
 - **Memory accounting and caps.** `gradient_max_host_bytes` bounds the host calibration stash
   (BF16 weight references, replayed inputs, root output/delta stashes, per-layer
   `x_ref`/`y_ref`/`delta_y`, captured CPU gradients and offloaded saved tensors);
-  `gradient_max_device_bytes` bounds each phase's **allocated delta**: the peak CUDA `allocated`
-  bytes a phase adds on top of the `allocated` baseline sampled when that phase begins
-  (`reset_peak_memory_stats` restarts the peak at the currently allocated bytes, so the raw peak
+  `gradient_max_device_bytes` bounds each phase's **allocated delta**: per device, the peak CUDA
+  `allocated` bytes a phase adds on top of the `allocated` baseline sampled when that phase begins,
+  reported and enforced as the maximum over devices (like the raw peaks, never summed across devices;
+  `reset_peak_memory_stats` restarts the peak at the currently allocated bytes, so the raw peak
   contains resident weights). Weights that are already resident when the phase starts and
   allocator `reserved` blocks cached by earlier work in the process are therefore not charged to
   the device cap. Both caps are measured at the defined accounting boundaries, after the phase

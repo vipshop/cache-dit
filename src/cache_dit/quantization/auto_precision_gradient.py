@@ -874,10 +874,11 @@ class _DevicePeakTracker:
     if self.limit is not None and delta > self.limit:
       raise GradientCalibrationError(
         f"auto_precision gradient_max_device_bytes={self.limit} exceeded during the {phase!r} "
-        f"phase: peak allocated delta {delta} bytes over the phase baseline (baseline allocated "
-        f"{baseline_at_delta} bytes, raw peak allocated {allocated} bytes, raw peak reserved "
-        f"{reserved} bytes). The cap bounds the bytes the phase itself adds; resident weights and "
-        "allocator reserved blocks cached before the phase are not charged to it.")
+        f"phase: peak allocated delta {delta} bytes over the phase baseline (max per-device delta; "
+        f"baseline allocated {baseline_at_delta} bytes on the device with the max delta, "
+        f"cross-device max raw peak allocated {allocated} bytes and reserved {reserved} bytes). "
+        "The cap bounds the bytes the phase itself adds; resident weights and allocator reserved "
+        "blocks cached before the phase are not charged to it.")
     return {"allocated": allocated, "allocated_delta": delta, "reserved": reserved}
 
 

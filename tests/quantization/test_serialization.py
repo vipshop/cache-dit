@@ -1449,8 +1449,7 @@ def test_auto_precision_gradient_component_manifest_roundtrip(work_dir: Path) ->
   replay_shell = ToyTransformer().cuda()
   replay_shell.load_state_dict(source_state)
   replayed = quantize(replay_shell,
-                      _native_config("nvfp4",
-                                     auto_precision={"plan_path": str(plan_path)}))
+                      _native_config("nvfp4", auto_precision={"plan_path": str(plan_path)}))
   assert replayed._auto_precision_result["policy"] == "replay"
   assert replayed._auto_precision_result["gradient"] == report["gradient"]
   assert replayed._auto_precision_plan == generated_plan
