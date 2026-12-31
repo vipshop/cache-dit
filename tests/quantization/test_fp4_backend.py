@@ -2361,6 +2361,179 @@ def test_auto_precision_live_surface_preflight_rejects_before_mutation(
     _ap2_assert_unchanged(model, snapshot, inputs, expected)
 
 
+def test_auto_precision_tp_packed_layout_attrs_allowed_and_rollback(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """Diffusers TP block-split hints pass preflight, survive rollback, and do not loosen other
+  attrs."""
+  _ap2_install_cpu_native(monkeypatch)
+
+  accepted, inputs = _ap2_model(seed=71)
+  accepted.blocks[0].attn.to_out._tp_packed_row_blocks = [4, 4]
+  accepted.blocks[1].attn.to_out._tp_packed_col_blocks = [4, 4]
+  quantize(accepted, _ap2_fixed_config())
+  assert accepted._auto_precision_result["policy"] == "fixed_role"
+
+  rolled_back, inputs = _ap2_model(seed=72)
+  rolled_back.blocks[0].attn.to_out._tp_packed_row_blocks = [4, 4]
+  rolled_back.blocks[1].attn.to_out._tp_packed_col_blocks = [4, 4]
+  original_row_hint = rolled_back.blocks[0].attn.to_out._tp_packed_row_blocks
+  snapshot = _ap2_capture(rolled_back)
+  with torch.no_grad():
+    expected = rolled_back(inputs).clone()
+
+  def failing(module=None, model=None):
+    target = module if module is not None else model
+    _ap2_calibrate(target, inputs)
+    raise RuntimeError("injected calibration abort")
+
+  with pytest.raises(RuntimeError, match="injected calibration abort"):
+    quantize(rolled_back, _ap2_observer_config(failing))
+  _ap2_assert_unchanged(rolled_back, snapshot, inputs, expected)
+  assert type(rolled_back.blocks[0].attn.to_out) is nn.Linear
+  assert rolled_back.blocks[0].attn.to_out._tp_packed_row_blocks == [4, 4]
+  assert rolled_back.blocks[0].attn.to_out._tp_packed_row_blocks is not original_row_hint
+  assert rolled_back.blocks[1].attn.to_out._tp_packed_col_blocks == [4, 4]
+
+  rejected, inputs = _ap2_model(seed=73)
+  rejected.blocks[0].attn.to_out._tp_unknown_layout = [4, 4]
+  snapshot = _ap2_capture(rejected)
+  with torch.no_grad():
+    expected = rejected(inputs).clone()
+  with pytest.raises(ValueError, match="extra instance state"):
+    quantize(rejected, _ap2_fixed_config())
+  _ap2_assert_unchanged(rejected, snapshot, inputs, expected)
+
+
+def test_auto_precision_gradient_releases_source_refs_after_checks(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """Phase version/digest checks still see refs, but dead refs are freed before next
+  phase/backward."""
+  from cache_dit.quantization.auto_precision_gradient import GradientCalibrationError
+  from cache_dit.quantization.auto_precision_gradient import _PhaseCapture
+
+  class _FakeLowLinear(nn.Module):
+
+    def __init__(self, linear: nn.Linear) -> None:
+      super().__init__()
+      w = linear.weight.detach().to(torch.float32)
+      self.in_features = int(w.shape[1])
+      self.out_features = int(w.shape[0])
+      self._weight = w.to(torch.bfloat16)
+      self.qweight = w.round().to(torch.int8).contiguous()
+      self.wscales = torch.ones((self.out_features, 1), dtype=torch.float32)
+      self.wglobal_scales = torch.ones((1, ), dtype=torch.float32)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+      return torch.nn.functional.linear(x.to(self._weight.dtype), self._weight, None) * 1.05
+
+  class _TinyModel(nn.Module):
+
+    def __init__(self, dim: int = 16) -> None:
+      super().__init__()
+      self.l1 = nn.Linear(dim, dim)
+      self.l2 = nn.Linear(dim, dim)
+      self.l3 = nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+      return self.l3(torch.relu(self.l2(torch.relu(self.l1(x)))))
+
+  _ap2_install_cpu_native(monkeypatch, fp4_hook=_FakeLowLinear)
+  model = _TinyModel().to(torch.bfloat16).eval()
+  x = torch.randn(4, 16, dtype=torch.bfloat16)
+
+  check_calls: list[tuple[str, int, int]] = []
+  orig_check = _PhaseCapture.check_versions
+  grad_captures: list = []
+
+  def spy_check(self):
+    check_calls.append((self.phase, len(self.source_refs), len(self.replayed_refs)))
+    if self.phase == "reference_grad" and self not in grad_captures:
+      grad_captures.append(self)
+    return orig_check(self)
+
+  monkeypatch.setattr(_PhaseCapture, "check_versions", spy_check)
+  orig_backward = torch.autograd.backward
+  backward_refs: list[tuple[int, int]] = []
+
+  def spy_backward(*args, **kwargs):
+    assert grad_captures
+    cap = grad_captures[-1]
+    backward_refs.append((len(cap.source_refs), len(cap.replayed_refs)))
+    return orig_backward(*args, **kwargs)
+
+  monkeypatch.setattr(torch.autograd, "backward", spy_backward)
+
+  output_refs: dict[str, list] = {"reference": [], "quantized": [], "reference_grad": []}
+  alive_prior_at_grad_start: list[int] = []
+  linear_names = ("l1", "l2", "l3")
+
+  def calibration_fn(module=None, phase=None):
+    refs = output_refs[phase]
+    handles = [
+      model.get_submodule(name).register_forward_hook(
+        lambda _m, _i, out, _refs=refs: _refs.append(weakref.ref(out))) for name in linear_names
+    ]
+    if phase == "reference_grad":
+      alive_prior_at_grad_start.append(
+        sum(r() is not None for r in output_refs["reference"] + output_refs["quantized"]))
+    try:
+      return module(x)
+    finally:
+      for handle in handles:
+        handle.remove()
+
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          regional_quantize=False,
+                          auto_precision={
+                            "policy": "gradient",
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.5,
+                            "calibration_fn": calibration_fn,
+                            "gradient_steps": 1,
+                          })
+  quantize(model, config)
+  assert model._auto_precision_result["policy"] == "gradient"
+  assert len(output_refs["reference"]) == 3 and len(output_refs["quantized"]) == 3
+  assert alive_prior_at_grad_start == [0]
+  assert backward_refs == [(0, 0)]
+  # Intentionally locks the current 2-check structure for reference_grad (phase end + pre-backward).
+  grad_checks = [(s, r) for phase, s, r in check_calls if phase == "reference_grad"]
+  assert len(grad_checks) == 2 and all(s > 0 for s, _r in grad_checks)
+  assert grad_checks[0][1] > 0 and grad_checks[1][1] == 0
+  for phase in ("reference", "quantized"):
+    refs = [(s, r) for p, s, r in check_calls if p == phase]
+    assert len(refs) == 1 and refs[0][0] > 0
+
+  # In-place mutation of a source input during a phase is still rejected at check time.
+  dirty = _TinyModel().to(torch.bfloat16).eval()
+  dirty_inputs = x.clone()
+  snapshot = _ap2_capture(dirty)
+  with torch.no_grad():
+    expected = dirty(dirty_inputs).clone()
+
+  def mutating_calibration(module=None, phase=None):
+    out = module(dirty_inputs)
+    dirty_inputs.mul_(1.0)
+    return out
+
+  dirty_config = QuantizeConfig(
+    backend="cache_dit",
+    quant_type="nvfp4",
+    regional_quantize=False,
+    auto_precision={
+      "policy": "gradient",
+      "high_quant_type": "float8_per_row",
+      "budget_ratio": 0.5,
+      "calibration_fn": mutating_calibration,
+      "gradient_steps": 1,
+    },
+  )
+  with pytest.raises(GradientCalibrationError, match="in-place mutation"):
+    quantize(dirty, dirty_config)
+  _ap2_assert_unchanged(dirty, snapshot, dirty_inputs, expected)
+
+
 class _PendingV2Installer:
   """Duck-typed pending cache v2 installer for live-calibration preflight tests."""
 

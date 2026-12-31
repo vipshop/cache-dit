@@ -37,6 +37,10 @@ _TORCH_HOOK_ATTRS = (
   "_load_state_dict_post_hooks",
 )
 _FUSED_FORWARD_ATTRS = ("_fp8_original_forward", "_fp4_original_forward")
+# Diffusers PackedColwiseParallel / PackedRowwiseParallel layout hints (plain ``list[int]`` set at
+# ``__init__`` on FLUX/FLUX.2 Linear modules). Never read by ``nn.Linear.forward`` or weight
+# copy; only read when diffusers TP hooks are explicitly applied.
+_TP_PACKED_LAYOUT_ATTRS = ("_tp_packed_col_blocks", "_tp_packed_row_blocks")
 _SAFE_LINEAR_INSTANCE_ATTRS = frozenset({
   "training",
   "in_features",
@@ -49,6 +53,7 @@ _SAFE_LINEAR_INSTANCE_ATTRS = frozenset({
   HookRegistry._registry_attr,
   *_TORCH_HOOK_ATTRS,
   *_FUSED_FORWARD_ATTRS,
+  *_TP_PACKED_LAYOUT_ATTRS,
 })
 _LORA_ATTRS = (
   "lora_A",
@@ -200,7 +205,7 @@ def _restore_attr_values(module: nn.Module, values: dict[str, Any]) -> None:
     if value is _MISSING:
       module.__dict__.pop(attr, None)
     else:
-      setattr(module, attr, value)
+      setattr(module, attr, list(value) if isinstance(value, list) else value)
 
 
 def _copy_hook_mapping(value: Any) -> Any:
@@ -440,7 +445,7 @@ class AutoPrecisionTransaction:
           instance_forward = _SELF_BOUND_FORWARD
         else:
           instance_forward = raw_forward
-      markers = _snapshot_attr_values(inner, _FUSED_FORWARD_ATTRS)
+      markers = _snapshot_attr_values(inner, _FUSED_FORWARD_ATTRS + _TP_PACKED_LAYOUT_ATTRS)
       self._layers[name] = _LayerSnapshot(
         name=name,
         parent_path=parent_path,
@@ -481,7 +486,7 @@ class AutoPrecisionTransaction:
           module_id=id(sub),
           training=bool(sub.training),
           forward=sub.__dict__.get("forward", _MISSING),
-          fused_markers=_snapshot_attr_values(sub, _FUSED_FORWARD_ATTRS),
+          fused_markers=_snapshot_attr_values(sub, _FUSED_FORWARD_ATTRS + _TP_PACKED_LAYOUT_ATTRS),
         ))
 
   def _build_shell(self, snapshot: _LayerSnapshot) -> nn.Linear:

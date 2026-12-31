@@ -11,6 +11,7 @@ the skip message and ``CACHE_DIT_AP6_REPORT_DIR`` persists the per-case measurem
 
 import json
 import os
+import weakref
 from pathlib import Path
 
 import pytest
@@ -289,3 +290,61 @@ def test_auto_precision_gradient_device_cap_charges_only_the_phase_delta(tmp_pat
   assert not hasattr(tight, "_is_quantized")
   with torch.no_grad():
     assert torch.equal(tight(tight_inputs), expected)
+
+
+def test_auto_precision_gradient_frees_prior_phase_tensors_cuda() -> None:
+  """Real sm120 run releases non-graph phase outputs before reference_grad without score drift."""
+
+  _require_sm120()
+
+  def run_case(instrument: bool):
+    # Use a token count comparable to 1024^2 latent patches so activation footprint is non-trivial.
+    model, _ = _build(seed=9876)
+    inputs = torch.randn(8, 512, 128, dtype=torch.bfloat16, device="cuda")
+    candidate_names = [name for name, sub in model.named_modules() if type(sub) is nn.Linear]
+    phase_refs: dict[str, list] = {"reference": [], "quantized": []}
+    alive_at_grad: list[int] = []
+
+    def calibration_fn(module=None, phase=None):
+      if not instrument:
+        module(inputs)
+        return
+      refs = phase_refs[phase] if phase in phase_refs else []
+      targets = [module.get_submodule(name) for name in candidate_names]
+      handles = [
+        sub.register_forward_hook(lambda _m, _i, out, _refs=refs: _refs.append(weakref.ref(out))
+                                  if isinstance(out, torch.Tensor) else None) for sub in targets
+      ]
+      if phase == "reference_grad":
+        all_prior = phase_refs["reference"] + phase_refs["quantized"]
+        alive_at_grad.append(sum(r() is not None for r in all_prior))
+      try:
+        module(inputs)
+      finally:
+        for handle in handles:
+          handle.remove()
+
+    config = QuantizeConfig(backend="cache_dit",
+                            quant_type="nvfp4",
+                            regional_quantize=False,
+                            auto_precision={
+                              "policy": "gradient",
+                              "high_quant_type": "float8_per_row",
+                              "budget_ratio": 0.5,
+                              "allocator": "score",
+                              "calibration_fn": calibration_fn,
+                              "gradient_steps": 2,
+                            })
+    quantize(model, config)
+    report = model._auto_precision_result
+    return (report["high_layers"], report["low_layers"], report["gradient"]["layer_scores"],
+            alive_at_grad, {
+              phase: len(refs)
+              for phase, refs in phase_refs.items()
+            })
+
+  clean_high, clean_low, clean_scores, _, _ = run_case(False)
+  hook_high, hook_low, hook_scores, alive_at_grad, captured = run_case(True)
+  assert hook_high == clean_high and hook_low == clean_low
+  assert hook_scores == clean_scores
+  assert captured["reference"] > 0 and captured["quantized"] > 0 and alive_at_grad == [0, 0]
