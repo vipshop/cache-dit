@@ -17,12 +17,15 @@ from ...logger import init_logger
 from ..config import ParallelismConfig
 from ..tensor_parallel import parallelize_module
 from ..utils import shard_div_attr
+from ..weight_layout import check_weight_layout_available, record_weight_layout
 from .register import (
   TensorParallelismPlanner,
   TensorParallelismPlannerRegister,
 )
 
 logger = init_logger(__name__)
+
+_SWIGLU_LAYOUT = "mochi_swiglu"
 
 
 class SplitFreqsProcessor:
@@ -73,6 +76,9 @@ class MochiTensorParallelismPlanner(TensorParallelismPlanner):
 
   @staticmethod
   def rearrange_feedforward_weight(block: MochiTransformerBlock, tp_size):
+    linears = (block.ff.net[0].proj, block.ff_context.net[0].proj)
+    for linear in linears:
+      check_weight_layout_available(linear, _SWIGLU_LAYOUT)
 
     def rerangege_swiglu_weight(weight: torch.Tensor, tp_size: int):
       weight = rearrange(weight, "r (g h d) -> r (h g d)", g=2, h=tp_size)
@@ -82,6 +88,14 @@ class MochiTensorParallelismPlanner(TensorParallelismPlanner):
                                                                tp_size).T
     block.ff_context.net[0].proj.weight.data = rerangege_swiglu_weight(
       block.ff_context.net[0].proj.weight.data.T, tp_size).T
+
+    for linear in linears:
+
+      def _restore(linear=linear, tp_size=tp_size) -> None:
+        restored = rearrange(linear.weight.data.T, "r (h g d) -> r (g h d)", g=2, h=tp_size)
+        linear.weight.data.copy_(restored.T)
+
+      record_weight_layout(linear, _SWIGLU_LAYOUT, _restore)
 
   def parallelize_transformer(
     self,

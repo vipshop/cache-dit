@@ -28,12 +28,15 @@ from ..context_parallel import (
 )
 from ..tensor_parallel import parallelize_module
 from ..utils import shard_div_attr
+from ..weight_layout import check_weight_layout_available, record_weight_layout
 from .register import (
   ContextParallelismPlanner,
   ContextParallelismPlannerRegister,
   TensorParallelismPlanner,
   TensorParallelismPlannerRegister,
 )
+
+_FFN_LAYOUT = "flux3_ffn"
 
 
 @ContextParallelismPlannerRegister.register("Flux3Transformer2DModel")
@@ -136,6 +139,7 @@ class Flux3TensorParallelismPlanner(TensorParallelismPlanner):
     :param tp_size: TP world size.
     """
     linear_in = block.ff.linear_in
+    check_weight_layout_available(linear_in, _FFN_LAYOUT)
     weight = linear_in.weight.data
     if weight.shape[0] % (2 * tp_size) != 0:
       raise ValueError(f"Cannot split the fused SwiGLU projection of shape {tuple(weight.shape)} "
@@ -154,6 +158,22 @@ class Flux3TensorParallelismPlanner(TensorParallelismPlanner):
         [torch.cat([g, u], dim=0) for g, u in zip(gate.chunk(tp_size), up.chunk(tp_size))],
         dim=0,
       ).contiguous()
+
+    inner_dim = linear_in.weight.shape[0] // 2
+    has_bias = linear_in.bias is not None
+
+    def _restore(linear=linear_in, tp_size=tp_size, inner_dim=inner_dim, has_bias=has_bias):
+
+      def _uninterleave(tensor: torch.Tensor, rows: int) -> torch.Tensor:
+        rest = tensor.shape[1:]
+        chunks = tensor.reshape(tp_size, 2, rows // tp_size, *rest)
+        return chunks.permute(1, 0, 2, *range(3, 2 + len(rest) + 1)).reshape(rows * 2, *rest)
+
+      linear.weight.data.copy_(_uninterleave(linear.weight.data, inner_dim))
+      if has_bias:
+        linear.bias.data.copy_(_uninterleave(linear.bias.data, inner_dim))
+
+    record_weight_layout(linear_in, _FFN_LAYOUT, _restore)
 
   def parallelize_transformer(
     self,

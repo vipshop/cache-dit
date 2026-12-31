@@ -607,3 +607,688 @@ def test_v2_seacache_pure_cfg_no_world_collective_under_divergent_branches(tmp_p
     nprocs=2,
     join=True,
   )
+
+
+def _tiny_flux2():
+  """Build a tiny ``Flux2Transformer2DModel`` that also matches PyPI diffusers 0.44."""
+  from diffusers import Flux2Transformer2DModel
+
+  torch.manual_seed(0)
+  return Flux2Transformer2DModel(
+    patch_size=1,
+    in_channels=_IN_CHANNELS,
+    out_channels=_IN_CHANNELS,
+    num_layers=1,
+    num_single_layers=1,
+    attention_head_dim=_HEAD_DIM,
+    num_attention_heads=_HEADS,
+    joint_attention_dim=_JOINT_ATTENTION_DIM,
+    axes_dims_rope=(2, 2, 2, 2),
+  ).eval()
+
+
+def _flux2_inputs() -> dict:
+  generator = torch.Generator().manual_seed(3)
+  return {
+    "hidden_states": torch.randn(1, _SEQ, _IN_CHANNELS, generator=generator),
+    "encoder_hidden_states": torch.randn(1, _TEXT, _JOINT_ATTENTION_DIM, generator=generator),
+    "timestep": torch.tensor([1.0]),
+    "img_ids": torch.zeros(_SEQ, 4),
+    "txt_ids": torch.zeros(_TEXT, 4),
+    "guidance": torch.tensor([1.0]),
+    "return_dict": False,
+  }
+
+
+def _seeded_linear(linear: torch.nn.Linear) -> None:
+  with torch.no_grad():
+    linear.weight.copy_(torch.randn_like(linear.weight))
+    if linear.bias is not None:
+      linear.bias.copy_(torch.randn_like(linear.bias))
+
+
+def _snapshot(module: torch.nn.Module) -> dict:
+  return {name: param.detach().clone() for name, param in module.named_parameters()}
+
+
+def _assert_weights_equal(module: torch.nn.Module, expected: dict) -> None:
+  for name, param in module.named_parameters():
+    assert torch.equal(param, expected[name]), name
+
+
+def _assert_layout_records_cleared(module: torch.nn.Module) -> None:
+  for submodule in module.modules():
+    assert "_cache_dit_tp_weight_layout" not in submodule.__dict__, type(submodule).__name__
+
+
+def _with_parallel_session(owner: torch.nn.Module, rearrange) -> None:
+  """Run planner work inside cache-dit's own session scope, like ``_apply_legacy`` does."""
+  from cache_dit.distributed.teardown import record_parallel_teardown
+
+  with record_parallel_teardown(owner):
+    rearrange()
+
+
+class _Flux2ToyFeedForward(torch.nn.Module):
+
+  def __init__(self, dim: int, hidden_dim: int):
+    super().__init__()
+    self.linear_in = torch.nn.Linear(dim, 2 * hidden_dim, bias=False)
+    self.linear_out = torch.nn.Linear(hidden_dim, dim, bias=False)
+
+
+class _Flux2ToyBlock(torch.nn.Module):
+
+  def __init__(self, dim: int = 16, hidden_dim: int = 32):
+    super().__init__()
+    self.ff = _Flux2ToyFeedForward(dim, hidden_dim)
+    self.ff_context = _Flux2ToyFeedForward(dim, hidden_dim)
+
+
+class _Flux2ToyAttn(torch.nn.Module):
+
+  def __init__(self, inner_dim: int, mlp_hidden_dim: int, mlp_mult_factor: int, out_dim: int):
+    super().__init__()
+    self.inner_dim = inner_dim
+    self.mlp_hidden_dim = mlp_hidden_dim
+    self.mlp_mult_factor = mlp_mult_factor
+    self.to_qkv_mlp_proj = torch.nn.Linear(inner_dim,
+                                           3 * inner_dim + mlp_hidden_dim * mlp_mult_factor,
+                                           bias=False)
+    self.to_out = torch.nn.Linear(inner_dim + mlp_hidden_dim, out_dim, bias=False)
+
+
+class _Flux2ToySingleBlock(torch.nn.Module):
+
+  def __init__(self, inner_dim: int = 16, mlp_hidden_dim: int = 48, out_dim: int = 8):
+    super().__init__()
+    self.attn = _Flux2ToyAttn(inner_dim, mlp_hidden_dim, 2, out_dim)
+
+
+class _Flux3ToyBlock(torch.nn.Module):
+
+  def __init__(self, dim: int = 16, inner_dim: int = 32):
+    super().__init__()
+    self.ff = torch.nn.Module()
+    self.ff.linear_in = torch.nn.Linear(dim, 2 * inner_dim, bias=True)
+
+
+class _ProjectionHolder(torch.nn.Module):
+
+  def __init__(self, dim: int = 32, out_dim: int = 64):
+    super().__init__()
+    self.proj = torch.nn.Linear(dim, out_dim, bias=False)
+
+
+class _MochiToyBlock(torch.nn.Module):
+
+  def __init__(self, dim: int = 32, out_dim: int = 64):
+    super().__init__()
+    self.ff = torch.nn.Module()
+    self.ff.net = torch.nn.ModuleList([_ProjectionHolder(dim, out_dim), torch.nn.Identity()])
+    self.ff_context = torch.nn.Module()
+    self.ff_context.net = torch.nn.ModuleList(
+      [_ProjectionHolder(dim, out_dim), torch.nn.Identity()])
+
+
+class _ProjOutToyBlock(torch.nn.Module):
+
+  def __init__(self, hidden_dim: int = 32, mlp_dim: int = 96, out_dim: int = 8):
+    super().__init__()
+    self.attn = torch.nn.Module()
+    self.attn.to_q = torch.nn.Linear(hidden_dim, hidden_dim, bias=False)
+    self.proj_out = torch.nn.Linear(hidden_dim + mlp_dim, out_dim, bias=False)
+
+
+class _OvisToySingleBlock(torch.nn.Module):
+
+  def __init__(self, hidden_dim: int = 32, mlp_dim: int = 96, out_dim: int = 8):
+    super().__init__()
+    self.attn = torch.nn.Module()
+    self.attn.to_q = torch.nn.Linear(hidden_dim, hidden_dim, bias=False)
+    self.proj_out = torch.nn.Linear(hidden_dim + mlp_dim, out_dim, bias=False)
+    self.proj_mlp = torch.nn.Linear(hidden_dim, 2 * mlp_dim, bias=False)
+
+
+def test_flux2_weight_layout_restore_is_bit_exact_and_idempotent() -> None:
+  """FLUX.2 in-place layouts reject a second pass and restore the exact weights on teardown."""
+  from cache_dit.distributed.dispatch import remove_parallelism_stats
+  from cache_dit.distributed.transformers.flux2 import Flux2TensorParallelismPlanner
+
+  model = _tiny_flux2()
+  inputs = _flux2_inputs()
+  original = _snapshot(model)
+  with torch.no_grad():
+    baseline = model(**inputs)[0].clone()
+  block = model.transformer_blocks[0]
+  single = model.single_transformer_blocks[0]
+
+  def _rearrange() -> None:
+    Flux2TensorParallelismPlanner.rearrange_feedforward_weight(block, _TP_SIZE)
+    Flux2TensorParallelismPlanner.rearrange_singleblock_weight(single, _TP_SIZE)
+
+  _with_parallel_session(model, _rearrange)
+  assert not torch.equal(block.ff.linear_in.weight,
+                         original["transformer_blocks.0.ff.linear_in.weight"])
+  assert not torch.equal(single.attn.to_qkv_mlp_proj.weight,
+                         original["single_transformer_blocks.0.attn.to_qkv_mlp_proj.weight"])
+  assert not torch.equal(single.attn.to_out.weight,
+                         original["single_transformer_blocks.0.attn.to_out.weight"])
+  with torch.no_grad():
+    rearranged = model(**inputs)[0].clone()
+  assert not torch.equal(rearranged, baseline)
+
+  # A second rearrangement before remove_parallelism_stats must fail before mutating weights.
+  mutated = _snapshot(model)
+  with pytest.raises(RuntimeError, match="remove_parallelism_stats"):
+    Flux2TensorParallelismPlanner.rearrange_feedforward_weight(block, _TP_SIZE)
+  with pytest.raises(RuntimeError, match="remove_parallelism_stats"):
+    Flux2TensorParallelismPlanner.rearrange_singleblock_weight(single, _TP_SIZE)
+  _assert_weights_equal(model, mutated)
+
+  model._is_parallelized = True
+  remove_parallelism_stats(model)
+  _assert_weights_equal(model, original)
+  _assert_layout_records_cleared(model)
+  assert not hasattr(model, "_cache_dit_parallel_session")
+  with torch.no_grad():
+    assert torch.equal(model(**inputs)[0], baseline)
+
+  # Once restored, the layouts can be applied and removed again bit-exactly.
+  _with_parallel_session(model, _rearrange)
+  with torch.no_grad():
+    assert torch.equal(model(**inputs)[0], rearranged)
+  model._is_parallelized = True
+  remove_parallelism_stats(model)
+  _assert_weights_equal(model, original)
+  assert not hasattr(model, "_cache_dit_parallel_session")
+  with torch.no_grad():
+    assert torch.equal(model(**inputs)[0], baseline)
+
+
+def test_planner_weight_rearrangements_roundtrip_and_guard() -> None:
+  """Every FLUX-family in-place layout is idempotent-guarded and restores bit-exactly."""
+  from cache_dit.distributed.dispatch import remove_parallelism_stats
+  from cache_dit.distributed.transformers.flux import FluxTensorParallelismPlanner
+  from cache_dit.distributed.transformers.flux3 import Flux3TensorParallelismPlanner
+  from cache_dit.distributed.transformers.longcat_image import (LongCatImageTensorParallelismPlanner
+                                                                )
+  from cache_dit.distributed.transformers.mochi import MochiTensorParallelismPlanner
+  from cache_dit.distributed.transformers.ovis_image import (rearrange_ffn_0_swiglu_proj_weight,
+                                                             rearrange_proj_mlp_weight,
+                                                             rearrange_proj_out_weight)
+
+  # FLUX.1 on the real tiny model: rearrange -> guard -> teardown -> bit-exact forward.
+  torch.manual_seed(5)
+  transformer = _build_tiny_flux()
+  inputs = _inputs()
+  original = _snapshot(transformer)
+  with torch.no_grad():
+    baseline = transformer(**inputs)[0].clone()
+  single = transformer.single_transformer_blocks[0]
+  _with_parallel_session(
+    transformer, lambda: FluxTensorParallelismPlanner.rearrange_proj_out_weight(single, _TP_SIZE))
+  assert not torch.equal(single.proj_out.weight,
+                         original["single_transformer_blocks.0.proj_out.weight"])
+  with pytest.raises(RuntimeError, match="remove_parallelism_stats"):
+    FluxTensorParallelismPlanner.rearrange_proj_out_weight(single, _TP_SIZE)
+  transformer._is_parallelized = True
+  remove_parallelism_stats(transformer)
+  _assert_weights_equal(transformer, original)
+  _assert_layout_records_cleared(transformer)
+  with torch.no_grad():
+    assert torch.equal(transformer(**inputs)[0], baseline)
+
+  def _roundtrip(owner: torch.nn.Module, rearrange) -> None:
+    snapshot = _snapshot(owner)
+    _with_parallel_session(owner, rearrange)
+    assert any(not torch.equal(param, snapshot[name])
+               for name, param in owner.named_parameters()), type(owner).__name__
+    mutated = _snapshot(owner)
+    with pytest.raises(RuntimeError, match="remove_parallelism_stats"):
+      rearrange()
+    _assert_weights_equal(owner, mutated)
+    owner._is_parallelized = True
+    remove_parallelism_stats(owner)
+    _assert_weights_equal(owner, snapshot)
+    _assert_layout_records_cleared(owner)
+    assert not hasattr(owner, "_cache_dit_parallel_session")
+    _with_parallel_session(owner, rearrange)
+    owner._is_parallelized = True
+    remove_parallelism_stats(owner)
+    _assert_weights_equal(owner, snapshot)
+    assert not hasattr(owner, "_cache_dit_parallel_session")
+
+  flux_block = _ProjOutToyBlock()
+  for linear in (flux_block.attn.to_q, flux_block.proj_out):
+    _seeded_linear(linear)
+  _roundtrip(flux_block,
+             lambda: FluxTensorParallelismPlanner.rearrange_proj_out_weight(flux_block, _TP_SIZE))
+
+  flux3_block = _Flux3ToyBlock()
+  _seeded_linear(flux3_block.ff.linear_in)
+  _roundtrip(flux3_block,
+             lambda: Flux3TensorParallelismPlanner().rearrange_ffn_weight(flux3_block, _TP_SIZE))
+
+  mochi_block = _MochiToyBlock()
+  for linear in (mochi_block.ff.net[0].proj, mochi_block.ff_context.net[0].proj):
+    _seeded_linear(linear)
+  _roundtrip(
+    mochi_block,
+    lambda: MochiTensorParallelismPlanner.rearrange_feedforward_weight(mochi_block, _TP_SIZE))
+
+  longcat_block = _ProjOutToyBlock()
+  for linear in (longcat_block.attn.to_q, longcat_block.proj_out):
+    _seeded_linear(linear)
+  _roundtrip(
+    longcat_block,
+    lambda: LongCatImageTensorParallelismPlanner.rearrange_proj_out_weight(longcat_block, _TP_SIZE))
+
+  ovis_out_block = _OvisToySingleBlock()
+  for linear in (ovis_out_block.attn.to_q, ovis_out_block.proj_out):
+    _seeded_linear(linear)
+  _roundtrip(ovis_out_block, lambda: rearrange_proj_out_weight(ovis_out_block, _TP_SIZE))
+
+  ovis_mlp_block = _OvisToySingleBlock()
+  _seeded_linear(ovis_mlp_block.proj_mlp)
+  _roundtrip(ovis_mlp_block, lambda: rearrange_proj_mlp_weight(ovis_mlp_block, _TP_SIZE))
+
+  ovis_ffn_proj = torch.nn.Linear(32, 128, bias=False)
+  _seeded_linear(ovis_ffn_proj)
+  _roundtrip(ovis_ffn_proj, lambda: rearrange_ffn_0_swiglu_proj_weight(ovis_ffn_proj, _TP_SIZE))
+
+  flux2_block = _Flux2ToyBlock(dim=8, hidden_dim=8)
+  for linear in (flux2_block.ff.linear_in, flux2_block.ff_context.linear_in):
+    _seeded_linear(linear)
+  from cache_dit.distributed.transformers.flux2 import Flux2TensorParallelismPlanner
+  _roundtrip(
+    flux2_block,
+    lambda: Flux2TensorParallelismPlanner.rearrange_feedforward_weight(flux2_block, _TP_SIZE))
+
+  flux2_single = _Flux2ToySingleBlock()
+  _seeded_linear(flux2_single.attn.to_qkv_mlp_proj)
+  _seeded_linear(flux2_single.attn.to_out)
+  _roundtrip(
+    flux2_single,
+    lambda: Flux2TensorParallelismPlanner.rearrange_singleblock_weight(flux2_single, _TP_SIZE))
+
+
+def test_remove_parallelism_stats_state_cleanup_and_preserve_semantics() -> None:
+  """Teardown clears the parallel state whitelist while honouring the CFG preserve flag."""
+  from cache_dit.distributed.dispatch import remove_parallelism_stats
+  from cache_dit.distributed.transformers.flux2 import Flux2TensorParallelismPlanner
+
+  state_attrs = (
+    "_is_parallelized",
+    "_parallelism_config",
+    "_rowwise_layers",
+    "_colwise_layers",
+    "_tp_layer_style_flags",
+    "_extra_parallel_modules",
+  )
+  toy = torch.nn.Linear(4, 4)
+  toy._is_parallelized = True
+  toy._parallelism_config = SimpleNamespace(tp_size=2)
+  toy._rowwise_layers = ["fc"]
+  toy._colwise_layers = ["q"]
+  toy._tp_layer_style_flags = {"fc": (False, True)}
+  toy._cp_requires_min_bn_blocks = 1
+  toy._extra_parallel_modules = []
+  runtime = object()
+  sp_hooks = {"sentinel": object()}
+  toy._cache_dit_tp_runtime = runtime
+  toy._cache_dit_tp_sp_hooks = sp_hooks
+
+  remove_parallelism_stats(toy)
+  for attr in state_attrs:
+    assert not hasattr(toy, attr), attr
+  # CP arm state stays attached while its hooks survive; a later CP enable re-runs the planner.
+  assert toy._cp_requires_min_bn_blocks == 1
+  assert toy._cache_dit_tp_runtime is runtime
+  assert toy._cache_dit_tp_sp_hooks is sp_hooks
+
+  class _TeardownSpy:
+
+    def __init__(self):
+      self.calls = 0
+
+    def run(self):
+      self.calls += 1
+
+  preserved = _Flux2ToyBlock(dim=8, hidden_dim=8)
+  for linear in (preserved.ff.linear_in, preserved.ff_context.linear_in):
+    _seeded_linear(linear)
+  preserved._is_parallelized = True
+  preserved._parallelism_config = SimpleNamespace(tp_size=2)
+  preserved._rowwise_layers = ["ff.linear_out"]
+  preserved._cache_dit_preserve_model_parallel = True
+  _with_parallel_session(
+    preserved,
+    lambda: Flux2TensorParallelismPlanner.rearrange_feedforward_weight(preserved, _TP_SIZE))
+  session = preserved._cache_dit_parallel_session
+  spy = _TeardownSpy()
+  session.teardown = spy
+  rearranged = _snapshot(preserved)
+
+  remove_parallelism_stats(preserved)
+  assert spy.calls == 0
+  assert preserved._is_parallelized is True
+  assert preserved._rowwise_layers == ["ff.linear_out"]
+  assert preserved._cache_dit_parallel_session is session
+  _assert_weights_equal(preserved, rearranged)
+  assert "_cache_dit_tp_weight_layout" in preserved.ff.linear_in.__dict__
+
+
+def test_remove_parallelism_stats_guards_external_and_disable_cache_paths() -> None:
+  """Only cache-dit sessions are torn down; duck-typed and light releases stay untouched."""
+  from cache_dit.distributed.dispatch import remove_parallelism_stats
+  from cache_dit.distributed.teardown import ParallelSession
+  from cache_dit.distributed.transformers.flux2 import Flux2TensorParallelismPlanner
+
+  # A downstream framework that mirrors _is_parallelized/_parallelism_config without cache-dit
+  # owning the weights must keep its hooks and weights intact.
+  external = torch.nn.Linear(4, 4)
+  marker_param = external.weight.detach().clone()
+  handle = external.register_forward_pre_hook(lambda module, args: args)
+  external._is_parallelized = True
+  external._parallelism_config = SimpleNamespace(tp_size=2)
+  external._parallelized_component = "transformer"
+  remove_parallelism_stats(external)
+  assert torch.equal(external.weight, marker_param)
+  assert handle.id in external._forward_pre_hooks
+  assert not hasattr(external, "_is_parallelized")
+  assert not hasattr(external, "_parallelism_config")
+  handle.remove()
+
+  # `disable_cache` keeps the legacy bookkeeping-only cleanup: layouts and row/col markers stay,
+  # and a later explicit `remove_parallelism_stats` still restores the sessioned installation.
+  class _TeardownSpy:
+
+    def __init__(self):
+      self.calls = 0
+
+    def run(self):
+      self.calls += 1
+
+  light = _Flux2ToyBlock(dim=8, hidden_dim=8)
+  for linear in (light.ff.linear_in, light.ff_context.linear_in):
+    _seeded_linear(linear)
+  original = _snapshot(light)
+  light._is_parallelized = True
+  light._parallelism_config = SimpleNamespace(tp_size=2)
+  light._parallelized_component = "transformer"
+  light._rowwise_layers = ["ff.linear_out"]
+  _with_parallel_session(
+    light, lambda: Flux2TensorParallelismPlanner.rearrange_feedforward_weight(light, _TP_SIZE))
+  session = light._cache_dit_parallel_session
+  spy = _TeardownSpy()
+  session.teardown = spy
+  rearranged = _snapshot(light)
+
+  remove_parallelism_stats(light, restore_parallelism=False)
+  assert spy.calls == 0
+  assert light._cache_dit_parallel_session is session
+  assert light._rowwise_layers == ["ff.linear_out"]
+  _assert_weights_equal(light, rearranged)
+  assert "_cache_dit_tp_weight_layout" in light.ff.linear_in.__dict__
+  for attr in ("_is_parallelized", "_parallelism_config", "_parallelized_component"):
+    assert not hasattr(light, attr), attr
+
+  # Even though the light release dropped `_is_parallelized`, the session alone triggers restore.
+  remove_parallelism_stats(light)
+  assert spy.calls == 1
+  assert not hasattr(light, "_cache_dit_parallel_session")
+  assert not hasattr(light, "_rowwise_layers")
+  _assert_layout_records_cleared(light)
+  _assert_weights_equal(light, original)
+
+  # A cache-dit session without the preserve flag runs its teardown exactly once.
+  owned = _Flux2ToyBlock(dim=8, hidden_dim=8)
+  for linear in (owned.ff.linear_in, owned.ff_context.linear_in):
+    _seeded_linear(linear)
+  owned._is_parallelized = True
+  owned_spy = _TeardownSpy()
+  owned_session = ParallelSession()
+  owned_session.teardown = owned_spy
+  owned._cache_dit_parallel_session = owned_session
+  remove_parallelism_stats(owned)
+  assert owned_spy.calls == 1
+  assert not hasattr(owned, "_cache_dit_parallel_session")
+
+  # Quantized TP modules keep their quantized weights; dequantizing lets a later call restore.
+  quantized = _Flux2ToyBlock(dim=8, hidden_dim=8)
+  for linear in (quantized.ff.linear_in, quantized.ff_context.linear_in):
+    _seeded_linear(linear)
+  quantized_original = _snapshot(quantized)
+  quantized._is_parallelized = True
+  quantized._is_quantized = True
+  _with_parallel_session(
+    quantized,
+    lambda: Flux2TensorParallelismPlanner.rearrange_feedforward_weight(quantized, _TP_SIZE))
+  quantized_session = quantized._cache_dit_parallel_session
+  quantized_spy = _TeardownSpy()
+  quantized_session.teardown = quantized_spy
+  quantized_rearranged = _snapshot(quantized)
+
+  remove_parallelism_stats(quantized)
+  assert quantized_spy.calls == 0
+  assert quantized._cache_dit_parallel_session is quantized_session
+  assert "_cache_dit_tp_weight_layout" in quantized.ff.linear_in.__dict__
+  _assert_weights_equal(quantized, quantized_rearranged)
+  assert not hasattr(quantized, "_is_parallelized")
+
+  quantized._is_quantized = False
+  remove_parallelism_stats(quantized)
+  assert quantized_spy.calls == 1
+  assert not hasattr(quantized, "_cache_dit_parallel_session")
+  _assert_layout_records_cleared(quantized)
+  _assert_weights_equal(quantized, quantized_original)
+
+
+def _run_tp_teardown_rank(rank: int, world_size: int, rendezvous: str) -> None:
+  torch.set_num_threads(1)
+  dist.init_process_group(
+    "gloo",
+    init_method=f"file://{rendezvous}",
+    rank=rank,
+    world_size=world_size,
+    timeout=_TIMEOUT,
+  )
+  try:
+    from cache_dit.distributed.dispatch import remove_parallelism_stats
+    from cache_dit.distributed.transformers.flux import FluxTensorParallelismPlanner
+
+    transformer = _build_tiny_flux()
+    inputs = _inputs()
+    original = _snapshot(transformer)
+    with torch.no_grad():
+      baseline = transformer(**inputs)[0].clone()
+
+    cpu = torch.device("cpu")
+    with (
+        patch.object(torch.accelerator, "current_accelerator", return_value=cpu),
+        patch.object(torch._C, "_get_accelerator", return_value=cpu),
+    ):
+      enable_cache(transformer, parallelism_config=ParallelismConfig(tp_size=_TP_SIZE))
+      for attr in ("_rowwise_layers", "_colwise_layers", "_tp_layer_style_flags"):
+        assert hasattr(transformer, attr), attr
+      with torch.no_grad():
+        first = transformer(**inputs)[0].clone()
+      torch.testing.assert_close(first, baseline, rtol=_RTOL, atol=_ATOL)
+
+      runtime = object()
+      sp_hooks = {"sentinel": object()}
+      transformer._cache_dit_tp_runtime = runtime
+      transformer._cache_dit_tp_sp_hooks = sp_hooks
+      remove_parallelism_stats(transformer)
+      for attr in (
+          "_is_parallelized",
+          "_parallelism_config",
+          "_rowwise_layers",
+          "_colwise_layers",
+          "_tp_layer_style_flags",
+      ):
+        assert not hasattr(transformer, attr), attr
+      assert transformer._cache_dit_tp_runtime is runtime
+      assert transformer._cache_dit_tp_sp_hooks is sp_hooks
+      del transformer._cache_dit_tp_runtime
+      del transformer._cache_dit_tp_sp_hooks
+      for name, param in transformer.named_parameters():
+        assert not isinstance(param, DTensor), name
+        assert torch.equal(param, original[name]), name
+      assert transformer.transformer_blocks[0].attn.heads == _HEADS
+      assert transformer.single_transformer_blocks[0].attn.heads == _HEADS
+      _assert_layout_records_cleared(transformer)
+      with torch.no_grad():
+        restored = transformer(**inputs)[0].clone()
+      assert torch.equal(restored, baseline)
+
+      enable_cache(transformer, parallelism_config=ParallelismConfig(tp_size=_TP_SIZE))
+      single = transformer.single_transformer_blocks[0]
+      with pytest.raises(RuntimeError, match="remove_parallelism_stats"):
+        FluxTensorParallelismPlanner.rearrange_proj_out_weight(single, _TP_SIZE)
+      with torch.no_grad():
+        second = transformer(**inputs)[0].clone()
+      torch.testing.assert_close(second, first, rtol=_RTOL, atol=_ATOL)
+      remove_parallelism_stats(transformer)
+    dist.barrier()
+  finally:
+    dist.destroy_process_group()
+  _exit_rank_cleanly()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
+def test_tp2_enable_remove_restores_baseline_and_reenable(tmp_path: Path) -> None:
+  """TP2 teardown unshards legacy DTensor weights, restores heads and allows re-enabling."""
+  mp.spawn(
+    _run_tp_teardown_rank,
+    args=(2, str(tmp_path / "tp-teardown-rendezvous")),
+    nprocs=2,
+    join=True,
+  )
+
+
+def _run_cp_teardown_rank(rank: int, world_size: int, rendezvous: str) -> None:
+  torch.set_num_threads(1)
+  dist.init_process_group(
+    "gloo",
+    init_method=f"file://{rendezvous}",
+    rank=rank,
+    world_size=world_size,
+    timeout=_TIMEOUT,
+  )
+  try:
+    from cache_dit.distributed.dispatch import remove_parallelism_stats
+
+    transformer = _build_tiny_flux()
+    inputs = _inputs()
+    with torch.no_grad():
+      baseline = transformer(**inputs)[0].clone()
+
+    cpu = torch.device("cpu")
+    with (
+        patch.object(torch.accelerator, "current_accelerator", return_value=cpu),
+        patch.object(torch._C, "_get_accelerator", return_value=cpu),
+    ):
+      enable_cache(transformer, parallelism_config=ParallelismConfig(ulysses_size=2))
+      with torch.no_grad():
+        first = transformer(**inputs)[0].clone()
+      torch.testing.assert_close(first, baseline, rtol=_RTOL, atol=_ATOL)
+      remove_parallelism_stats(transformer)
+      with torch.no_grad():
+        after_remove = transformer(**inputs)[0].clone()
+      torch.testing.assert_close(after_remove, baseline, rtol=_RTOL, atol=_ATOL)
+      enable_cache(transformer, parallelism_config=ParallelismConfig(ulysses_size=2))
+      with torch.no_grad():
+        second = transformer(**inputs)[0].clone()
+      torch.testing.assert_close(second, baseline, rtol=_RTOL, atol=_ATOL)
+      remove_parallelism_stats(transformer)
+    dist.barrier()
+  finally:
+    dist.destroy_process_group()
+  _exit_rank_cleanly()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
+def test_cp2_enable_remove_reenable_no_hook_collision(tmp_path: Path) -> None:
+  """CP2 can be disabled and re-enabled in one process without duplicate CP hook names."""
+  mp.spawn(
+    _run_cp_teardown_rank,
+    args=(2, str(tmp_path / "cp-teardown-rendezvous")),
+    nprocs=2,
+    join=True,
+  )
+
+
+def _run_flux2_tp_teardown_rank(rank: int, world_size: int, rendezvous: str) -> None:
+  torch.set_num_threads(1)
+  dist.init_process_group(
+    "gloo",
+    init_method=f"file://{rendezvous}",
+    rank=rank,
+    world_size=world_size,
+    timeout=_TIMEOUT,
+  )
+  try:
+    from cache_dit.distributed.dispatch import remove_parallelism_stats
+    from cache_dit.distributed.transformers.flux2 import Flux2TensorParallelismPlanner
+
+    transformer = _tiny_flux2()
+    inputs = _flux2_inputs()
+    original = _snapshot(transformer)
+    with torch.no_grad():
+      baseline = transformer(**inputs)[0].clone()
+
+    cpu = torch.device("cpu")
+    with (
+        patch.object(torch.accelerator, "current_accelerator", return_value=cpu),
+        patch.object(torch._C, "_get_accelerator", return_value=cpu),
+    ):
+      enable_cache(transformer, parallelism_config=ParallelismConfig(tp_size=_TP_SIZE))
+      block = transformer.transformer_blocks[0]
+      single = transformer.single_transformer_blocks[0]
+      # Both Colwise (shard dim 0) and Rowwise (shard dim 1) layouts are active and recorded.
+      assert isinstance(block.ff.linear_in.weight, DTensor)
+      assert isinstance(single.attn.to_qkv_mlp_proj.weight, DTensor)
+      assert isinstance(single.attn.to_out.weight, DTensor)
+      for module in (block.ff.linear_in, block.ff_context.linear_in, single.attn.to_qkv_mlp_proj,
+                     single.attn.to_out):
+        assert "_cache_dit_tp_weight_layout" in module.__dict__
+      with torch.no_grad():
+        first = transformer(**inputs)[0].clone()
+      torch.testing.assert_close(first, baseline, rtol=_RTOL, atol=_ATOL)
+
+      with pytest.raises(RuntimeError, match="remove_parallelism_stats"):
+        Flux2TensorParallelismPlanner.rearrange_singleblock_weight(single, _TP_SIZE)
+      remove_parallelism_stats(transformer)
+      for attr in ("_is_parallelized", "_rowwise_layers", "_colwise_layers",
+                   "_tp_layer_style_flags"):
+        assert not hasattr(transformer, attr), attr
+      for name, param in transformer.named_parameters():
+        assert not isinstance(param, DTensor), name
+        assert torch.equal(param, original[name]), name
+      _assert_layout_records_cleared(transformer)
+      with torch.no_grad():
+        restored = transformer(**inputs)[0].clone()
+      assert torch.equal(restored, baseline)
+
+      enable_cache(transformer, parallelism_config=ParallelismConfig(tp_size=_TP_SIZE))
+      with torch.no_grad():
+        second = transformer(**inputs)[0].clone()
+      torch.testing.assert_close(second, first, rtol=_RTOL, atol=_ATOL)
+      remove_parallelism_stats(transformer)
+    dist.barrier()
+  finally:
+    dist.destroy_process_group()
+  _exit_rank_cleanly()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
+def test_flux2_tp2_enable_remove_restores_mixed_shard_layouts(tmp_path: Path) -> None:
+  """TP2 teardown restores mixed dim0/dim1 FLUX.2 sharded layouts bit-exactly."""
+  mp.spawn(
+    _run_flux2_tp_teardown_rank,
+    args=(2, str(tmp_path / "flux2-tp-teardown-rendezvous")),
+    nprocs=2,
+    join=True,
+  )

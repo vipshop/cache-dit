@@ -315,8 +315,9 @@ class TensorParallelismPlanner:
         "or pre-sharded checkpoint.")
 
     from ..tensor_parallel.sharding import use_legacy_dtensor_tp
+    from ..teardown import record_parallel_teardown
 
-    with use_legacy_dtensor_tp():
+    with use_legacy_dtensor_tp(), record_parallel_teardown(transformer):
       transformer, layer_plans = self._apply(
         transformer=transformer,
         parallelism_config=parallelism_config,

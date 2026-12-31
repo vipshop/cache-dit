@@ -121,23 +121,53 @@ def _remove_uaa_split_hook(module: torch.nn.Module) -> None:
     uaa_cache[1].clear()
 
 
-def _remove_context_parallel(module: torch.nn.Module, plan: dict) -> None:
+def _existing_hook_registry(module: torch.nn.Module) -> HookRegistry | None:
+  registry = module.__dict__.get(HookRegistry._registry_attr)
+  return registry if isinstance(registry, HookRegistry) else None
+
+
+def _is_context_parallel_hook_name(name: str) -> bool:
+  return (name.startswith(_CONTEXT_PARALLEL_INPUT_HOOK_TEMPLATE.format(""))
+          or name.startswith(_CONTEXT_PARALLEL_OUTPUT_HOOK_TEMPLATE.format("")))
+
+
+def _prune_empty_hook_registries(module: torch.nn.Module) -> None:
+  for submodule in module.modules():
+    registry = _existing_hook_registry(submodule)
+    if registry is not None and not registry._hook_order:
+      submodule.__dict__.pop(HookRegistry._registry_attr, None)
+
+
+def _remove_context_parallel(module: torch.nn.Module, plan: dict | None = None) -> None:
   """Remove previously attached CP hooks.
 
   :param module: Root module whose hooks should be removed.
-  :param plan: Plan used when hooks were registered.
+  :param plan: Plan used when hooks were registered. When omitted, every CP hook in the module tree
+    is detached by its stable hook-name prefix.
   """
 
   _remove_uaa_split_hook(module)
-  for module_id, cp_model_plan in plan.items():
-    submodule = _get_submodule_by_name(module, module_id)
-    submodules = submodule if isinstance(submodule, list) else [submodule]
+  if plan is not None:
+    for module_id, cp_model_plan in plan.items():
+      submodule = _get_submodule_by_name(module, module_id)
+      submodules = submodule if isinstance(submodule, list) else [submodule]
 
-    for current_module in submodules:
-      registry = HookRegistry.check_if_exists_or_initialize(current_module)
-      for subplan_index, current_plan in _iter_cp_module_plans(cp_model_plan):
-        _, hook_name = _build_cp_hook(current_plan, None, module_id, subplan_index)
-        registry.remove_hook(hook_name)
+      for current_module in submodules:
+        registry = _existing_hook_registry(current_module)
+        if registry is None:
+          continue
+        for subplan_index, current_plan in _iter_cp_module_plans(cp_model_plan):
+          _, hook_name = _build_cp_hook(current_plan, None, module_id, subplan_index)
+          registry.remove_hook(hook_name)
+  else:
+    for current_module in module.modules():
+      registry = _existing_hook_registry(current_module)
+      if registry is None:
+        continue
+      for hook_name in list(registry.hooks):
+        if _is_context_parallel_hook_name(hook_name):
+          registry.remove_hook(hook_name, recurse=False)
+  _prune_empty_hook_registries(module)
 
 
 def _iter_cp_module_plans(cp_model_plan):
