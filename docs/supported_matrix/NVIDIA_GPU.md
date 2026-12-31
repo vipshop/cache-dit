@@ -34,7 +34,7 @@ One Model Series may contain many pipelines. cache-dit applies optimizations at 
 |Helios-Distilled|✅|✅|✅|  
 |FireRed-Image-Edit-1.0|✅|✅|✅|  
 |FireRed-Image-Edit-1.1|✅|✅|✅|  
-|GLM-Image-T2I|✅|✖️|✅|
+|GLM-Image-T2I|✅|✅|✅|
 |GLM-Image-I2I|✅|✖️|✅|
 |Z-Image|✅|✅|✅|
 |Ming-Image-0.1-Design|✅|✅|✅|

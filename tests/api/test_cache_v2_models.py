@@ -31,6 +31,8 @@ shadows it in first-hit prefix matching. Do not mark them as covered without a r
 """
 
 import copy
+import inspect
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -1185,3 +1187,259 @@ def test_cache_v2_wave1_zero_cached_steps_is_bit_exact(model):
         assert stats["cached_steps"] == 0, f"{model}: {stats}"
   finally:
     cache_dit.disable_cache(adapter)
+
+
+def _tiny_glm_image():
+  """Build a tiny random-weight `GlmImageTransformer2DModel` on CPU.
+
+  :returns: A two-layer GLM-Image transformer in eval mode.
+  """
+
+  from diffusers import GlmImageTransformer2DModel
+
+  torch.manual_seed(0)
+  return GlmImageTransformer2DModel(
+    patch_size=2,
+    in_channels=4,
+    out_channels=4,
+    num_layers=2,
+    attention_head_dim=8,
+    num_attention_heads=4,
+    text_embed_dim=16,
+    time_embed_dim=16,
+    condition_dim=8,
+    prior_vq_quantizer_codebook_size=32,
+  ).eval()
+
+
+def _glm_image_inputs(n_txt: int, height: int = 24, width: int = 24) -> dict:
+  """Build deterministic forward inputs for a tiny GLM-Image transformer.
+
+  :param n_txt: Glyph text token count (`encoder_hidden_states.size(1)`).
+  :param height: Latent height (multiple of the patch size).
+  :param width: Latent width (multiple of the patch size).
+  :returns: Keyword arguments for `GlmImageTransformer2DModel.forward`.
+  """
+
+  generator = torch.Generator().manual_seed(3)
+  n_img = (height // 2) * (width // 2)
+  return {
+    "hidden_states": torch.randn(1, 4, height, width, generator=generator),
+    "encoder_hidden_states": torch.randn(1, n_txt, 16, generator=generator),
+    "prior_token_id": torch.randint(0, 32, (1, n_img), generator=generator),
+    "prior_token_drop": torch.zeros(1, n_img, dtype=torch.bool),
+    "timestep": torch.tensor([0], dtype=torch.long),
+    "target_size": torch.tensor([[float(height), float(width)]]),
+    "crop_coords": torch.zeros(1, 2),
+    "return_dict": False,
+  }
+
+
+def test_glm_image_cp_plan_registry_resolves_the_new_planner():
+  """CP/TP planner lookup for GLM-Image must resolve to the GLM-Image planners."""
+
+  from cache_dit.distributed.transformers.glm_image import (
+    GlmImageContextParallelismPlanner,
+    GlmImageTensorParallelismPlanner,
+  )
+  from cache_dit.distributed.transformers.planners import (
+    _activate_cp_planners,
+    _activate_tp_planners,
+  )
+  from cache_dit.distributed.transformers.register import (
+    ContextParallelismPlannerRegister,
+    TensorParallelismPlannerRegister,
+  )
+
+  if ContextParallelismPlannerRegister.supported_planners()[0] == 0:
+    _activate_cp_planners()
+  if TensorParallelismPlannerRegister.supported_planners()[0] == 0:
+    _activate_tp_planners()
+
+  assert ContextParallelismPlannerRegister.get_planner(
+    "GlmImageTransformer2DModel") is GlmImageContextParallelismPlanner
+  assert TensorParallelismPlannerRegister.get_planner(
+    "GlmImageTransformer2DModel") is GlmImageTensorParallelismPlanner
+  tiny = _tiny_glm_image()
+  assert ContextParallelismPlannerRegister.get_planner(tiny) is GlmImageContextParallelismPlanner
+
+
+def test_glm_image_cp_plan_contract():
+  """The CP plan splits image tokens at block 0, output-splits RoPE and gathers only at proj_out."""
+
+  from cache_dit.distributed.transformers.glm_image import GlmImageContextParallelismPlanner
+
+  tiny = _tiny_glm_image()
+  planner = GlmImageContextParallelismPlanner()
+  plan = planner._apply(
+    transformer=tiny,
+    parallelism_config=cache_dit.ParallelismConfig(ulysses_size=2, ulysses_anything=True),
+  )
+
+  assert set(plan) == {"transformer_blocks.0", "rope", "proj_out"}
+  assert [name for name, sub in plan.items() if hasattr(sub, "gather_dim")] == ["proj_out"]
+  hidden_plan = plan["transformer_blocks.0"]["hidden_states"]
+  assert (hidden_plan.split_dim, hidden_plan.expected_dims, hidden_plan.split_output) == (1, 3,
+                                                                                          False)
+  for slot in (0, 1):
+    rope_plan = plan["rope"][slot]
+    assert (rope_plan.split_dim, rope_plan.expected_dims, rope_plan.split_output) == (0, 2, True)
+  gather = plan["proj_out"]
+  assert (gather.gather_dim, gather.expected_dims) == (1, 3)
+
+  # The planned parameter/module names must exist on the real transformer with matching shapes.
+  latent = torch.zeros(1, 4, 24, 24)
+  with torch.no_grad():
+    tokens = tiny.image_projector(latent)
+    cos, sin = tiny.rope(latent)
+  assert tokens.dim() == 3 and tokens.size(1) == 144
+  assert cos.dim() == 2 and cos.size(0) == 144
+  assert sin.shape == cos.shape
+  assert "hidden_states" in inspect.signature(tiny.transformer_blocks[0].forward).parameters
+  assert tiny.proj_out(tokens).shape == (1, 144, 16)
+
+  with pytest.raises(NotImplementedError, match="Ring"):
+    planner._apply(
+      transformer=_tiny_glm_image(),
+      parallelism_config=cache_dit.ParallelismConfig(ring_size=2),
+    )
+  assert "transformer_blocks.0" in planner._apply(
+    transformer=_tiny_glm_image(),
+    parallelism_config=cache_dit.ParallelismConfig(ulysses_size=2),
+  )
+
+
+def test_glm_image_cp_glyph_slice_and_kv_mode_predicate():
+  """Glyph token slicing mirrors tensor_split and the KV guard keys on layer modes only."""
+
+  from diffusers.models.transformers.transformer_glm_image import GlmImageKVCache
+
+  from cache_dit.distributed.transformers.glm_image import (
+    _glyph_token_slice,
+    _kv_cache_unsupported_modes,
+  )
+
+  assert [_glyph_token_slice(1, 2, rank, True) for rank in range(2)] == [(0, 1), (1, 1)]
+  assert [_glyph_token_slice(5, 2, rank, True) for rank in range(2)] == [(0, 3), (3, 5)]
+  assert [_glyph_token_slice(0, 2, rank, True) for rank in range(2)] == [(0, 0), (0, 0)]
+  assert [_glyph_token_slice(2, 2, rank, False) for rank in range(2)] == [(0, 1), (1, 2)]
+  assert [_glyph_token_slice(0, 2, rank, False) for rank in range(2)] == [(0, 0), (0, 0)]
+  with pytest.raises(ValueError, match="ulysses_anything=true"):
+    _glyph_token_slice(3, 2, 0, False)
+
+  assert _kv_cache_unsupported_modes(None) == set()
+  cache = GlmImageKVCache(num_layers=2)
+  assert _kv_cache_unsupported_modes(cache) == set()
+  for mode in ("write", "read", "skip"):
+    cache.set_mode(mode)
+    assert _kv_cache_unsupported_modes(cache) == {mode}
+  assert _kv_cache_unsupported_modes(SimpleNamespace(mode="read")) == {"read"}
+  assert _kv_cache_unsupported_modes(SimpleNamespace(caches=[])) == set()
+
+
+def test_glm_image_cp_glyph_patch_is_unarmed_safe_and_slices_per_rank(monkeypatch):
+  """The glyph patch leaves non-CP calls bit-exact and slices per-rank under CP."""
+
+  from diffusers.models.attention import FeedForward
+
+  from cache_dit.distributed.transformers import glm_image as glm_planner_module
+  from cache_dit.distributed.transformers.glm_image import GlmImageContextParallelismPlanner
+
+  tiny = _tiny_glm_image()
+  class_forward = FeedForward.forward
+  text = torch.randn(1, 3, 16)
+  with torch.no_grad():
+    original = tiny.glyph_projector(text).clone()
+
+  plan = GlmImageContextParallelismPlanner()._apply(
+    transformer=tiny,
+    parallelism_config=cache_dit.ParallelismConfig(ulysses_size=2, ulysses_anything=True),
+  )
+  assert plan
+  assert getattr(tiny.glyph_projector, "_cp_glyph_patch", False) is True
+  # Only the glyph instance is patched; the shared FeedForward class, the image FFN and the
+  # prior projector stay untouched.
+  assert FeedForward.forward is class_forward
+  assert not hasattr(tiny.prior_projector, "_cp_glyph_patch")
+  assert not hasattr(tiny.transformer_blocks[0].ff, "_cp_glyph_patch")
+  with torch.no_grad():
+    assert torch.equal(tiny.glyph_projector(text), original)
+
+  patched_forward = tiny.glyph_projector.forward
+  GlmImageContextParallelismPlanner()._apply(
+    transformer=tiny,
+    parallelism_config=cache_dit.ParallelismConfig(ulysses_size=2, ulysses_anything=True),
+  )
+  assert tiny.glyph_projector.forward is patched_forward
+
+  class _FakeMesh:
+
+    def size(self) -> int:
+      return 2
+
+    def get_group(self):
+      return None
+
+  with torch.no_grad():
+    full = tiny.glyph_projector(text)
+  assert full.shape == (1, 3, 32)
+  tiny._cp_config = SimpleNamespace(_world_size=2,
+                                    _flattened_mesh=_FakeMesh(),
+                                    ulysses_anything=True)
+  for rank, expected in ((0, 2), (1, 1)):
+    monkeypatch.setattr(glm_planner_module.dist, "get_rank", lambda group=None, r=rank: r)
+    with torch.no_grad():
+      part = tiny.glyph_projector(text)
+    assert part.shape == (1, expected, 32)
+    start = 0 if rank == 0 else 2
+    assert torch.equal(part, full[:, start:start + expected])
+  one_token = torch.randn(1, 1, 16)
+  for rank, expected in ((0, 1), (1, 0)):
+    monkeypatch.setattr(glm_planner_module.dist, "get_rank", lambda group=None, r=rank: r)
+    with torch.no_grad():
+      part = tiny.glyph_projector(one_token)
+    assert part.shape == (1, expected, 32)
+
+  # Empty text stays empty on every rank (IE2I write pass sends zero text tokens).
+  with torch.no_grad():
+    empty = tiny.glyph_projector(torch.randn(1, 0, 16))
+  assert empty.shape == (1, 0, 32)
+
+  tiny._cp_config = SimpleNamespace(_world_size=2,
+                                    _flattened_mesh=_FakeMesh(),
+                                    ulysses_anything=False)
+  monkeypatch.setattr(glm_planner_module.dist, "get_rank", lambda group=None: 0)
+  with pytest.raises(ValueError, match="ulysses_anything=true"):
+    tiny.glyph_projector(text)
+
+
+def test_glm_image_cp_kv_mode_guard_is_fail_closed_for_cp_only():
+  """The CP KV guard rejects write/read/skip under CP and leaves non-CP IE2I and T2I untouched."""
+
+  from diffusers.models.transformers.transformer_glm_image import GlmImageKVCache
+
+  from cache_dit.distributed.transformers.glm_image import _install_kv_mode_guard
+
+  tiny = _tiny_glm_image()
+  _install_kv_mode_guard(tiny)
+  assert getattr(tiny, "_cp_kv_mode_guard", False) is True
+  inputs = _glm_image_inputs(3)
+
+  # Non-CP call: the guard must not fire for single-card IE2I.
+  cache = GlmImageKVCache(num_layers=len(tiny.transformer_blocks))
+  cache.set_mode("write")
+  with torch.no_grad():
+    tiny(**inputs, kv_caches=cache)
+
+  tiny._cp_config = SimpleNamespace(_world_size=2)
+  for mode in ("write", "read", "skip"):
+    cache.set_mode(mode)
+    with pytest.raises(ValueError, match="text-to-image only"):
+      with torch.no_grad():
+        tiny(**inputs, kv_caches=cache)
+
+  # T2I passes a non-None container whose layer modes stay None: it must pass the guard.
+  t2i_cache = GlmImageKVCache(num_layers=len(tiny.transformer_blocks))
+  with torch.no_grad():
+    out = tiny(**inputs, kv_caches=t2i_cache)[0]
+  assert out.shape == (1, 4, 24, 24)
