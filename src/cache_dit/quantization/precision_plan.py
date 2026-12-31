@@ -39,6 +39,10 @@ class LayerMeta:
   parent_path: str
   low_reason: str | None = None
   high_reason: str | None = None
+  weight_shape: tuple[int, ...] = ()
+  shard_mode: str | None = None
+  tp_size: int = 1
+  has_bias: bool = False
 
 
 def native_family(quant_type: str) -> str | None:
@@ -137,6 +141,50 @@ def _is_excluded(candidate_names: tuple[str, ...], excluded: list[str]) -> bool:
   return any(pattern in name for pattern in excluded for name in candidate_names)
 
 
+def _global_weight_num_params(child: nn.Module, inner: nn.Module, full_name: str) -> int:
+  """Return global weight elements, never a native-TP local shard count."""
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  if isinstance(child, TensorParallelLinear):
+    spec = child.shard_spec
+    full_in = int(spec.full_in_features or 0)
+    full_out = int(spec.full_out_features or 0)
+    if full_in <= 0 or full_out <= 0:
+      raise ValueError(f"TP layer {full_name!r} has no valid full_in_features/full_out_features; "
+                       "cannot compute a global parameter budget.")
+    return full_in * full_out
+  weight = getattr(inner, "weight", None)
+  return int(weight.numel()) if weight is not None else 0
+
+
+def _global_weight_shape(child: nn.Module,
+                         inner: nn.Module,
+                         full_name: str = "<unknown>") -> tuple[int, ...]:
+  """Return global weight geometry using the same TP contract as the budget."""
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  if isinstance(child, TensorParallelLinear):
+    spec = child.shard_spec
+    full_in = int(spec.full_in_features or 0)
+    full_out = int(spec.full_out_features or 0)
+    if full_in <= 0 or full_out <= 0:
+      raise ValueError(f"TP layer {full_name!r} has no valid full_in_features/full_out_features; "
+                       "cannot compute a global parameter budget.")
+    return (full_out, full_in)
+  weight = getattr(inner, "weight", None)
+  return tuple(weight.shape) if weight is not None else ()
+
+
+def _layer_shard_metadata(child: nn.Module, inner: nn.Module) -> tuple[str | None, int, bool]:
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  has_bias = getattr(child, "bias", None) is not None or getattr(inner, "bias", None) is not None
+  if isinstance(child, TensorParallelLinear):
+    tp_size = int(getattr(child.runtime, "tp_size", 1) or 1)
+    return str(child.shard_spec.mode), tp_size, has_bias
+  return None, 1, has_bias
+
+
 def collect_explicit_meta(module: nn.Module, config: QuantizeConfig, groups: dict[str, list[str]],
                           supports: dict[str, dict[str, bool]]) -> dict[str, LayerMeta]:
   """Resolve plan targets and collect metadata without retaining layer modules."""
@@ -161,8 +209,7 @@ def collect_explicit_meta(module: nn.Module, config: QuantizeConfig, groups: dic
       continue
     if config.filter_fn is not None and not config.filter_fn(inner, full_name):
       continue
-    weight = getattr(inner, "weight", None)
-    num_params = int(weight.numel()) if weight is not None else 0
+    num_params = _global_weight_num_params(child, inner, full_name)
     parent_path, _, leaf_name = full_name.rpartition(".")
     if qtype not in _CACHE_DIT_NATIVE_TYPES:
       raise ValueError(f"precision_plan resolves {full_name!r} to unsupported quant_type "
@@ -174,6 +221,7 @@ def collect_explicit_meta(module: nn.Module, config: QuantizeConfig, groups: dic
     metas[full_name] = LayerMeta(full_name=full_name,
                                  candidate_names=tuple(candidate_names),
                                  num_params=num_params,
+                                 weight_shape=_global_weight_shape(child, inner, full_name),
                                  leaf_name=leaf_name,
                                  parent_path=parent_path,
                                  low_reason=reason)
@@ -205,18 +253,34 @@ def collect_auto_meta(module: nn.Module, config: QuantizeConfig, low_type: str,
       continue
     if config.filter_fn is not None and not config.filter_fn(inner, full_name):
       continue
-    weight = getattr(inner, "weight", None)
-    num_params = int(weight.numel()) if weight is not None else 0
+    num_params = _global_weight_num_params(child, inner, full_name)
     parent_path, _, leaf_name = full_name.rpartition(".")
+    weight = getattr(inner, "weight", None)
+    dtype_reason: str | None = None
+    if weight is None or weight.dim() != 2:
+      dtype_reason = "weight is not 2D"
+    elif weight.dtype != torch.bfloat16:
+      dtype_reason = f"weight dtype {weight.dtype} != bfloat16"
     low_reason = layer_support_reason(child, inner, low_type)
-    high_reason = (None if high_type == "bf16" else layer_support_reason(child, inner, high_type))
+    if low_reason is None:
+      low_reason = dtype_reason
+    high_reason = None
+    if high_type != "bf16":
+      high_reason = layer_support_reason(child, inner, high_type)
+      if high_reason is None:
+        high_reason = dtype_reason
+    shard_mode, tp_size, has_bias = _layer_shard_metadata(child, inner)
     metas[full_name] = LayerMeta(full_name=full_name,
                                  candidate_names=tuple(candidate_names),
                                  num_params=num_params,
+                                 weight_shape=_global_weight_shape(child, inner, full_name),
                                  leaf_name=leaf_name,
                                  parent_path=parent_path,
                                  low_reason=low_reason,
-                                 high_reason=high_reason)
+                                 high_reason=high_reason,
+                                 shard_mode=shard_mode,
+                                 tp_size=tp_size,
+                                 has_bias=has_bias)
   return metas
 
 
@@ -344,12 +408,47 @@ def apply_fused_passes(module: nn.Module, config: QuantizeConfig) -> None:
     logger.info("[FP4] Applied fused MLP passes to %d target(s): %s.", total, fused_targets)
 
 
+def require_exact_quantized_layers(stage: str, requested: list[str] | tuple[str, ...] | set[str],
+                                   actual: list[str] | tuple[str, ...]) -> None:
+  """Raise when a quantization pass did not quantize exactly the requested layer set.
+
+  :param stage: Human-readable pass name included in the error.
+  :param requested: Requested full layer names.
+  :param actual: Layer names the native backend reported as quantized.
+  :raises RuntimeError: When names are missing, extra or duplicated.
+  """
+
+  requested_set = set(requested)
+  actual_list = list(actual)
+  actual_set = set(actual_list)
+  duplicates = sorted({name for name in actual_list if actual_list.count(name) > 1})
+  if len(actual_list) == len(actual_set) and actual_set == requested_set:
+    return
+  missing = sorted(requested_set - actual_set)
+  extra = sorted(actual_set - requested_set)
+  raise RuntimeError(
+    f"auto_precision {stage} pass quantized layers {actual_list!r} do not match the requested "
+    f"set {sorted(requested_set)!r}; missing={missing}, extra={extra}, duplicates={duplicates}. "
+    "Rolling back the whole transaction.")
+
+
 def execute_groups(module: nn.Module,
                    config: QuantizeConfig,
                    effective_config: QuantizeConfig,
                    groups: dict[str, list[str]],
-                   auto_result: dict[str, Any] | None = None) -> nn.Module:
-  """Execute one or more native family passes and finalize mixed metadata."""
+                   auto_result: dict[str, Any] | None = None,
+                   *,
+                   strict: bool = False) -> nn.Module:
+  """Execute one or more native family passes and finalize mixed metadata.
+
+  :param module: Root module mutated in place.
+  :param config: Original config carrying fused-MLP pass switches.
+  :param effective_config: Resolved config stored on the quantized root.
+  :param groups: Mapping from native quant_type to requested exact layer names.
+  :param auto_result: Optional auto-precision result attached to the root.
+  :param strict: When True, each backend pass must quantize exactly its requested names.
+  :returns: The mutated root module.
+  """
 
   fp8_layers: list[str] = []
   fp8_skipped: dict[str, str] = {}
@@ -359,6 +458,8 @@ def execute_groups(module: nn.Module,
     if not names:
       continue
     quantized, skipped = run_group(module, config, quant_type, names)
+    if strict:
+      require_exact_quantized_layers(f"fixed_role {native_family(quant_type)}", names, quantized)
     if native_family(quant_type) == "fp8":
       fp8_layers.extend(quantized)
       fp8_skipped.update(skipped)
@@ -418,6 +519,7 @@ __all__ = [
   "native_family",
   "needs_unified_router",
   "quantize_mixed_native",
+  "require_exact_quantized_layers",
   "resolve_quant_type",
   "run_group",
   "set_mixed_metadata",
