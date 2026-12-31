@@ -787,8 +787,13 @@ class QuantizeConfig:
   # become the effective config metadata. Mutually exclusive with precision_plan
   # and config.observer; single-GPU only.
   auto_precision: Optional[Dict[str, Any]] = None
+  # Internal provenance for an exact auto-precision result whose base type is not NVFP4.
+  # This keeps its validated NVFP4 recipe serializable after the transient planner is removed.
+  _auto_precision_has_nvfp4: bool = dataclasses.field(default=False, repr=False)
 
   def __post_init__(self):
+    if type(self._auto_precision_has_nvfp4) is not bool:
+      raise TypeError("_auto_precision_has_nvfp4 is internal and must be a bool.")
     # Accept a plain dict from CLI/JSON callers; `None` keeps the feature off.
     if isinstance(self.observer, dict):
       self.observer = QuantizationObserverConfig(**self.observer)
@@ -861,11 +866,12 @@ class QuantizeConfig:
         raise ValueError("auto_precision manages its own calibration observer; leave "
                          "observer unset.")
       self.auto_precision = _resolve_auto_precision(self.auto_precision, self.quant_type)
-    uses_nvfp4 = self.quant_type in _CACHE_DIT_NVFP4_TYPES or (
+    uses_nvfp4 = self._auto_precision_has_nvfp4 or self.quant_type in _CACHE_DIT_NVFP4_TYPES or (
       isinstance(self.precision_plan, dict) and any(value in _CACHE_DIT_NVFP4_TYPES
                                                     for value in self.precision_plan.values())
-    ) or (isinstance(self.auto_precision, dict)
-          and self.auto_precision.get("high_quant_type") in _CACHE_DIT_NVFP4_TYPES)
+    ) or (isinstance(self.auto_precision, dict) and
+          (self.auto_precision.get("high_quant_type") in _CACHE_DIT_NVFP4_TYPES or
+           (self.auto_precision.get("policy") == "replay" and self.fp4_kwargs is not None)))
     if self.fp4_kwargs is not None:
       if not (self.backend == QuantizeBackend.CACHE_DIT and uses_nvfp4):
         raise ValueError("fp4_kwargs is only valid for native NVFP4 quantization "
@@ -1161,7 +1167,7 @@ class QuantizeConfig:
     """
 
     for key, value in kwargs.items():
-      if hasattr(self, key) and value is not None:
+      if hasattr(self, key) and not key.startswith("_") and value is not None:
         setattr(self, key, value)
     self.__post_init__()
     return self
@@ -1301,6 +1307,6 @@ class QuantizeConfig:
 
     valid_kwargs = {}
     for key, value in kwargs.items():
-      if key in cls.__dataclass_fields__:
+      if key in cls.__dataclass_fields__ and not key.startswith("_"):
         valid_kwargs[key] = value
     return cls(**valid_kwargs)
