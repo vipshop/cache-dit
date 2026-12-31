@@ -21,7 +21,7 @@ from ..native_select import (
   select_svdq_targets,
 )
 from ..shard import iter_quantizable_linears
-from .exact_plan import resolve_streaming_exact_targets
+from .exact_plan import resolve_streaming_exact_plan
 from .geometry import (
   column_slice_ranges,
   layer_packed_blocks,
@@ -1148,16 +1148,19 @@ def build_binding(
     if is_wrapper and not isinstance(submodule.linear, torch.nn.Linear):
       raise ValueError(f"TensorParallelLinear at {module_name!r} does not wrap nn.Linear; "
                        "streaming conversion supports plain nn.Linear layers only.")
+  recorded_auto_precision: dict[str, Any] | None = None
   if exact_plan is not None:
     if exact_targets is not None:
       raise ValueError("exact_targets and exact_plan cannot be combined.")
-    exact_targets = resolve_streaming_exact_targets(
+    resolution = resolve_streaming_exact_plan(
       exact_plan,
       shell=shell,
       linears=linears,
       config=config,
       tp_size=tp_size,
     )
+    exact_targets = resolution.targets
+    recorded_auto_precision = resolution.recorded_plan
   for path in plan_layers:
     raw_layer = plan_layers[path]
     if path:
@@ -1548,10 +1551,10 @@ def build_binding(
                                  _class_ref(type(shell)),
                                  component,
                                  component_config_digest=component_config_digest)
-  if exact_plan is not None:
+  if recorded_auto_precision is not None:
     config_digest = canonical_digest({
       "base": config_digest,
-      "auto_precision": exact_plan,
+      "auto_precision": recorded_auto_precision,
     })
   return ComponentBinding(
     component=component,
@@ -1567,5 +1570,5 @@ def build_binding(
     tp_plan=plan,
     tp_size=tp_size,
     tp_rank=tp_rank,
-    auto_precision=dict(exact_plan) if exact_plan is not None else None,
+    auto_precision=dict(recorded_auto_precision) if recorded_auto_precision is not None else None,
   )
