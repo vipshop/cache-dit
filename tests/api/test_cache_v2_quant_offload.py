@@ -1556,3 +1556,311 @@ def test_auto_precision_tampered_report_rejected_on_every_replay_path(monkeypatc
   with pytest.raises(ValueError, match=match):
     cache_dit.quantize(target, _ap_report_replay_config(path))
   _ap_report_assert_unchanged(target, snapshot)
+
+
+def _qk04_round_up(size, multiple):
+  return ((size + multiple - 1) // multiple) * multiple
+
+
+def _qk04_nvfp4_layer(weight):
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp4.packing import _pack_four_over_six
+
+  out_features, in_features = weight.shape
+  module = NVFP4Linear(in_features, out_features, bias=False, device=weight.device)
+  padded = torch.nn.functional.pad(weight.to(torch.bfloat16),
+                                   (0, module.quantized_in_features - in_features, 0,
+                                    module.quantized_out_features - out_features))
+  qweight, wscales, wglobal = _pack_four_over_six(padded)
+  with torch.no_grad():
+    module.qweight.copy_(qweight)
+    module.wscales.copy_(wscales)
+    module.wglobal_scales.copy_(wglobal)
+  module._is_inner_quantized = True
+  module.mark_native_buffers_ready()
+  return module
+
+
+def _qk04_fp8_layer(weight, *, mode="per_row"):
+  from cache_dit.kernels.fp8 import fp8_quantize_torch
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+
+  out_features, in_features = weight.shape
+  module = QW8A8Linear(in_features, out_features, mode=mode, bias=False, device=weight.device)
+  padded = torch.nn.functional.pad(weight.to(torch.bfloat16),
+                                   (0, module.quantized_in_features - in_features, 0,
+                                    module.quantized_out_features - out_features))
+  qweight, wscales = fp8_quantize_torch(padded, mode=mode, is_weight=True)
+  with torch.no_grad():
+    module.qweight.copy_(qweight)
+    module.wscales.copy_(wscales)
+  module._is_inner_quantized = True
+  module.mark_native_buffers_ready()
+  return module
+
+
+def _qk04_wrap_native(root, path, mode, rank):
+  from cache_dit.distributed.tensor_parallel import (ActivationLayout, ColumnParallelLinear,
+                                                     LinearShardSpec, RowParallelLinear)
+  from cache_dit.distributed.tensor_parallel.layers import local_chunk_bounds
+
+  dense = getattr(root, path)
+  weight = dense.weight.detach()
+  runtime = SimpleNamespace(tp_size=2, tp_rank=rank, tp_group=None)
+  if mode == "colwise":
+    start, length = local_chunk_bounds(weight.shape[0], 2, rank)
+    local_w = weight[start:start + length].contiguous()
+    inner = torch.nn.Linear(local_w.shape[1], local_w.shape[0], bias=False, dtype=torch.bfloat16)
+    inner.weight = torch.nn.Parameter(local_w, requires_grad=False)
+    wrapper = ColumnParallelLinear(
+      inner, runtime,
+      LinearShardSpec(mode="colwise",
+                      full_in_features=weight.shape[1],
+                      full_out_features=weight.shape[0]),
+      ActivationLayout("replicate", "shard_last"))
+  else:
+    start, length = local_chunk_bounds(weight.shape[1], 2, rank)
+    local_w = weight[:, start:start + length].contiguous()
+    inner = torch.nn.Linear(local_w.shape[1], local_w.shape[0], bias=False, dtype=torch.bfloat16)
+    inner.weight = torch.nn.Parameter(local_w, requires_grad=False)
+    wrapper = RowParallelLinear(
+      inner, runtime,
+      LinearShardSpec(mode="rowwise",
+                      full_in_features=weight.shape[1],
+                      full_out_features=weight.shape[0]),
+      ActivationLayout("shard_last", "replicate"))
+  wrapper._cache_dit_native_kind = dense._cache_dit_native_kind
+  wrapper._cache_dit_native_mode = dense._cache_dit_native_mode
+  setattr(root, path, wrapper)
+  return root
+
+
+def _qk04_ref_nvfp4(global_layer, mode, rank):
+  from cache_dit.distributed.tensor_parallel.layers import local_chunk_bounds
+  from cache_dit.quantization.fp4.linear import _scale_shape
+  from cache_dit.quantization.svdquant.packing import swizzle_fp4_scales
+  from cache_dit.quantization.svdquant.packing import unswizzle_fp4_scales
+
+  out_features = global_layer.out_features
+  in_features = global_layer.in_features
+  n_pad = global_layer.quantized_out_features
+  k_pad = global_layer.quantized_in_features
+  groups = k_pad // 16
+  row_major = unswizzle_fp4_scales(global_layer.wscales.contiguous().view(torch.uint8).reshape(-1),
+                                   n_pad, groups).view(torch.uint8)
+  q_bytes = global_layer.qweight.contiguous().view(torch.uint8)
+  if mode == "colwise":
+    out_start, out_len = local_chunk_bounds(out_features, 2, rank)
+    in_start, in_len = 0, in_features
+  else:
+    out_start, out_len = 0, out_features
+    in_start, in_len = local_chunk_bounds(in_features, 2, rank)
+  local_out = _qk04_round_up(out_len, 128)
+  local_in = _qk04_round_up(in_len, 256)
+  groups_local = local_in // 16
+  scales = torch.zeros((local_out, groups_local), dtype=torch.uint8)
+  copy_groups = min(groups_local, groups - in_start // 16)
+  scales[:out_len, :copy_groups] = row_major[out_start:out_start + out_len,
+                                             in_start // 16:in_start // 16 + copy_groups]
+  local_wscales = swizzle_fp4_scales(scales.view(torch.float8_e4m3fn)).view(
+    torch.float8_e4m3fn).reshape(_scale_shape(local_out, local_in))
+  local_q = torch.zeros((local_out, local_in // 2), dtype=torch.uint8)
+  copy_bytes = min((in_len + 1) // 2, local_in // 2, q_bytes.shape[1] - in_start // 2)
+  local_q[:out_len, :copy_bytes] = q_bytes[out_start:out_start + out_len,
+                                           in_start // 2:in_start // 2 + copy_bytes]
+  local_global = torch.zeros((local_out, ), dtype=torch.float32)
+  local_global[:out_len] = global_layer.wglobal_scales[out_start:out_start + out_len]
+  return local_q.view(torch.float4_e2m1fn_x2), local_wscales, local_global
+
+
+def _qk04_ref_fp8(global_layer, mode, rank):
+  from cache_dit.distributed.tensor_parallel.layers import local_chunk_bounds
+
+  out_features = global_layer.out_features
+  in_features = global_layer.in_features
+  if mode == "colwise":
+    out_start, out_len = local_chunk_bounds(out_features, 2, rank)
+    in_start, in_len = 0, in_features
+  else:
+    out_start, out_len = 0, out_features
+    in_start, in_len = local_chunk_bounds(in_features, 2, rank)
+  if global_layer.mode == "per_block":
+    n_multiple = k_multiple = 128
+  else:
+    n_multiple, k_multiple = 8, 16
+  local_out = _qk04_round_up(out_len, n_multiple)
+  local_in = _qk04_round_up(in_len, k_multiple)
+  local_q = torch.zeros((local_out, local_in), dtype=torch.float8_e4m3fn)
+  local_q[:out_len, :in_len] = global_layer.qweight[out_start:out_start + out_len,
+                                                    in_start:in_start + in_len]
+  if global_layer.mode == "per_tensor":
+    local_scales = global_layer.wscales.reshape(1).clone()
+  else:
+    local_scales = torch.zeros((local_out, ), dtype=torch.float32)
+    local_scales[:out_len] = global_layer.wscales[out_start:out_start + out_len]
+  return local_q, local_scales
+
+
+def test_qk04_nvfp4_packed_tp_shard_matches_global_slice() -> None:
+  import cache_dit.quantization.shard as shard_mod
+  from cache_dit.distributed.tensor_parallel.layers import local_chunk_bounds
+  from cache_dit.quantization.fp4.packing import _pack_four_over_six
+
+  weight = torch.randn((128, 512),
+                       generator=torch.Generator().manual_seed(101),
+                       dtype=torch.bfloat16)
+  weight[:, :256] *= 10.0
+  weight[:, 256:] *= 0.1
+  layer = _qk04_nvfp4_layer(weight)
+  global_dense = layer.dequantize_weight()
+  for mode in ("colwise", "rowwise"):
+    for rank in (0, 1):
+      root = torch.nn.Module()
+      root.proj = layer
+      assert shard_mod.dequantize_native_weights(root) == 1
+      root = _qk04_wrap_native(root, "proj", mode, rank)
+      assert shard_mod.requantize_native_shards(root) == 1
+      local = root.proj.linear
+      ref_q, ref_ws, ref_gw = _qk04_ref_nvfp4(layer, mode, rank)
+      assert torch.equal(local.qweight.view(torch.uint8), ref_q.view(torch.uint8))
+      assert torch.equal(local.wscales.view(torch.uint8), ref_ws.view(torch.uint8))
+      assert torch.equal(local.wglobal_scales, ref_gw)
+      if mode == "colwise":
+        start, length = local_chunk_bounds(weight.shape[0], 2, rank)
+        assert torch.equal(local.dequantize_weight(), global_dense[start:start + length])
+      else:
+        start, length = local_chunk_bounds(weight.shape[1], 2, rank)
+        assert torch.equal(local.dequantize_weight(), global_dense[:, start:start + length])
+  start, length = local_chunk_bounds(weight.shape[1], 2, 1)
+  old_q, old_ws, old_gw = _pack_four_over_six(global_dense[:, start:start + length].contiguous())
+  _ref_q, _ref_ws, ref_gw = _qk04_ref_nvfp4(layer, "rowwise", 1)
+  assert not torch.equal(old_gw[:length], ref_gw[:length])
+
+
+def test_qk04_fp8_packed_tp_shard_matches_global_slice() -> None:
+  import cache_dit.quantization.shard as shard_mod
+  from cache_dit.distributed.tensor_parallel.layers import local_chunk_bounds
+  from cache_dit.kernels.fp8 import fp8_quantize_torch
+
+  weight = torch.randn((128, 512),
+                       generator=torch.Generator().manual_seed(103),
+                       dtype=torch.bfloat16)
+  weight[:, :256] *= 10.0
+  weight[:, 256:] *= 0.1
+  layer = _qk04_fp8_layer(weight, mode="per_row")
+  global_dense = layer.dequantize_weight()
+  for rank in (0, 1):
+    root = torch.nn.Module()
+    root.proj = layer
+    assert shard_mod.dequantize_native_weights(root) == 1
+    root = _qk04_wrap_native(root, "proj", "rowwise", rank)
+    assert shard_mod.requantize_native_shards(root) == 1
+    local = root.proj.linear
+    ref_q, ref_ws = _qk04_ref_fp8(layer, "rowwise", rank)
+    assert torch.equal(local.qweight, ref_q)
+    assert torch.equal(local.wscales, ref_ws)
+    start, length = local_chunk_bounds(weight.shape[1], 2, rank)
+    assert torch.equal(local.dequantize_weight(), global_dense[:, start:start + length])
+  start, length = local_chunk_bounds(weight.shape[1], 2, 1)
+  old_q, old_s = fp8_quantize_torch(global_dense[:, start:start + length].to(torch.bfloat16),
+                                    mode="per_row",
+                                    is_weight=True)
+  _ref_q, ref_ws = _qk04_ref_fp8(layer, "rowwise", 1)
+  assert not torch.equal(old_s[:weight.shape[0]], ref_ws[:weight.shape[0]])
+
+  rows = torch.randn((128, 512), generator=torch.Generator().manual_seed(107), dtype=torch.bfloat16)
+  rows[:64] *= 10.0
+  rows[64:] *= 0.1
+  per_tensor = _qk04_fp8_layer(rows, mode="per_tensor")
+  root = torch.nn.Module()
+  root.proj = per_tensor
+  assert shard_mod.dequantize_native_weights(root) == 1
+  root = _qk04_wrap_native(root, "proj", "colwise", 1)
+  assert shard_mod.requantize_native_shards(root) == 1
+  local = root.proj.linear
+  assert torch.equal(local.wscales, per_tensor.wscales.reshape(1))
+  start, length = local_chunk_bounds(rows.shape[0], 2, 1)
+  old_q, old_s = fp8_quantize_torch(per_tensor.dequantize_weight()[start:start + length].to(
+    torch.bfloat16),
+                                    mode="per_tensor",
+                                    is_weight=True)
+  assert not torch.equal(old_s, per_tensor.wscales.reshape(1))
+
+
+def test_qk04_packed_slice_fallback_warns_and_keeps_old_path(monkeypatch) -> None:
+  import cache_dit.quantization.fp4.linear as fp4_linear_mod
+  import cache_dit.quantization.fp8.linear as fp8_linear_mod
+  import cache_dit.quantization.native_shard as native_shard_mod
+  import cache_dit.quantization.shard as shard_mod
+  from cache_dit.kernels.fp8 import fp8_quantize_torch
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp4.packing import _pack_four_over_six
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+
+  monkeypatch.setattr(fp4_linear_mod,
+                      "pack_nvfp4_weight",
+                      lambda weight, weight_scale_search="rtn": _pack_four_over_six(weight))
+  monkeypatch.setattr(fp8_linear_mod, "fp8_quantize", fp8_quantize_torch)
+  fp4_orig = NVFP4Linear.from_linear.__func__
+
+  def _fp4_cpu(cls, linear, *, quantize_device=None, weight_scale_search="rtn"):
+    if quantize_device is None:
+      quantize_device = linear.weight.device
+    return fp4_orig(cls,
+                    linear,
+                    quantize_device=quantize_device,
+                    weight_scale_search=weight_scale_search)
+
+  fp8_orig = QW8A8Linear.from_linear.__func__
+
+  def _fp8_cpu(cls, linear, mode, *, quantize_device=None):
+    if quantize_device is None:
+      quantize_device = linear.weight.device
+    return fp8_orig(cls, linear, mode, quantize_device=quantize_device)
+
+  monkeypatch.setattr(NVFP4Linear, "from_linear", classmethod(_fp4_cpu))
+  monkeypatch.setattr(QW8A8Linear, "from_linear", classmethod(_fp8_cpu))
+  warnings = []
+  monkeypatch.setattr(native_shard_mod.logger, "warning",
+                      lambda message, *_args, **_kw: warnings.append(message))
+  root = torch.nn.Module()
+  root.nvfp4 = _qk04_nvfp4_layer(
+    torch.randn((128, 393), generator=torch.Generator().manual_seed(109), dtype=torch.bfloat16))
+  root.fp8 = _qk04_fp8_layer(torch.randn((384, 256),
+                                         generator=torch.Generator().manual_seed(113),
+                                         dtype=torch.bfloat16),
+                             mode="per_block")
+  assert shard_mod.dequantize_native_weights(root) == 2
+  root = _qk04_wrap_native(root, "nvfp4", "rowwise", 0)
+  root = _qk04_wrap_native(root, "fp8", "colwise", 0)
+  assert shard_mod.requantize_native_shards(root) == 2
+  assert len(warnings) == 1
+  message = warnings[0]
+  assert "split_alignment=2" in message
+  assert "nvfp4 (split_alignment)" in message
+  assert "fp8 (split_alignment)" in message
+  assert "dequantize + local re-quantize" in message
+  assert isinstance(root.nvfp4.linear, NVFP4Linear)
+  assert root.nvfp4.linear.in_features == 197
+  assert isinstance(root.fp8.linear, QW8A8Linear)
+  assert root.fp8.linear.mode == "per_block"
+  assert torch.isfinite(root.nvfp4.linear.dequantize_weight().float()).all()
+  assert torch.isfinite(root.fp8.linear.dequantize_weight().float()).all()
+
+
+def test_qk04_legacy_full_copy_uses_packed_clone() -> None:
+  import cache_dit.quantization.native_shard as native_shard_mod
+
+  layer = _qk04_nvfp4_layer(
+    torch.randn((128, 512), generator=torch.Generator().manual_seed(127), dtype=torch.bfloat16))
+  root = torch.nn.Module()
+  root.proj = layer
+  assert native_shard_mod.dequantize_native_weights(root) == 1
+  assert hasattr(root, "_cache_dit_native_packed_sources")
+  assert native_shard_mod.requantize_native_shards(root) == 1
+  assert not hasattr(root, "_cache_dit_native_packed_sources")
+  local = root.proj
+  assert isinstance(local, native_shard_mod.NVFP4Linear)
+  assert torch.equal(local.qweight.view(torch.uint8), layer.qweight.view(torch.uint8))
+  assert torch.equal(local.wscales.view(torch.uint8), layer.wscales.view(torch.uint8))
+  assert torch.equal(local.wglobal_scales, layer.wglobal_scales)
