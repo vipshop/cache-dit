@@ -117,11 +117,15 @@ def quantize_fp8(module: nn.Module,
     label="cache-dit FP8",
     log_tag="FP8",
     only_layers=only_layers,
+    resolve_conflicts=True,
   )
   targets = selection.targets
   excluded = list(quantize_config.exclude_layers or [])
   skipped_layers = dict(selection.skipped_layers)
   num_linear = selection.num_linear
+  type_counts: dict[str, int] = {}
+  for target in targets:
+    type_counts[target.quant_type] = type_counts.get(target.quant_type, 0) + 1
   if not targets:
     reasons = "; ".join(f"{name}: {reason}" for name, reason in list(skipped_layers.items())[:5])
     raise ValueError(
@@ -168,9 +172,15 @@ def quantize_fp8(module: nn.Module,
       replace_submodule(region, local_name, replacement)
     quantized_layers.append(full_name)
 
-  logger.info("[FP8] Quantized %d/%d linear layers with %s (cache_dit backend); "
-              "%d skipped.", len(quantized_layers), num_linear, quantize_config.quant_type,
-              len(skipped_layers))
+  excluded_count = max(num_linear - len(quantized_layers) - len(skipped_layers), 0)
+  plan_summary = ""
+  if quantize_config.precision_plan and type_counts:
+    breakdown = ", ".join(f"{qtype}: {count}" for qtype, count in sorted(type_counts.items()))
+    plan_summary = f" [plan: {breakdown}]"
+  logger.info(
+    "[FP8] Quantized %d/%d linear layers with %s (cache_dit backend)%s; "
+    "%d skipped, %d excluded.", len(quantized_layers), num_linear, quantize_config.quant_type,
+    plan_summary, len(skipped_layers), excluded_count)
 
   module._is_quantized = True
   module._quantize_config = quantize_config

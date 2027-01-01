@@ -454,20 +454,54 @@ def iter_quantizable_linears(
     yield local_name, full_name, child, inner, candidate_names
 
 
+def _resolve_plan_type_for_names(
+  candidate_names: str | tuple[str, ...],
+  base_type: str,
+  precision_plan: dict[str, str] | None,
+) -> tuple[str, list[str], list[tuple[str, str]]]:
+  """Resolve one layer's planned quantization type with longest-pattern priority.
+
+  :param candidate_names: Layer full name or tuple of candidate names including TP aliases.
+  :param base_type: Fallback quantization type when no pattern matches.
+  :param precision_plan: Pattern-to-quantization-type mapping, or ``None``.
+  :returns: ``(quant_type, matched_patterns, conflicts)`` where ``conflicts`` lists the
+    equal-length longest patterns that matched with different quantization types.
+  """
+  names = (candidate_names, ) if isinstance(candidate_names, str) else tuple(candidate_names)
+  plan = precision_plan or {}
+  matches = [(pattern, qtype.strip().lower()) for pattern, qtype in plan.items()
+             if any(pattern in name for name in names)]
+  matched_patterns = [pattern for pattern, _ in matches]
+  if not matches:
+    return base_type, matched_patterns, []
+  max_len = max(len(pattern) for pattern, _ in matches)
+  top = [(pattern, qtype) for pattern, qtype in matches if len(pattern) == max_len]
+  if len({qtype for _, qtype in top}) > 1:
+    return base_type, matched_patterns, top
+  return top[0][1], matched_patterns, []
+
+
 def resolve_layer_quant_type(
   full_name: str | tuple[str, ...],
   base_type: str,
   precision_plan: dict[str, str] | None,
 ) -> str:
-  """Resolve the effective quantization type for one layer using longest pattern match."""
-  if not precision_plan:
-    return base_type
-  names = (full_name, ) if isinstance(full_name, str) else full_name
-  matches = [(pattern, qtype) for pattern, qtype in precision_plan.items()
-             if any(pattern in name for name in names)]
-  if not matches:
-    return base_type
-  return max(matches, key=lambda item: len(item[0]))[1]
+  """Resolve the effective quantization type for one layer using longest pattern match.
+
+  :param full_name: Layer full name or tuple of candidate names including TP aliases.
+  :param base_type: Fallback quantization type when no pattern matches.
+  :param precision_plan: Pattern-to-quantization-type mapping, or ``None``.
+  :returns: The resolved quantization type.
+  :raises ValueError: When equal-length patterns resolve the layer to different types.
+  """
+  quant_type, _matched, conflicts = _resolve_plan_type_for_names(full_name, base_type,
+                                                                 precision_plan)
+  if conflicts:
+    layer = full_name if isinstance(full_name,
+                                    str) else (full_name[0] if full_name else "<unknown>")
+    raise ValueError(f"Conflicting precision_plan patterns for layer {layer!r}: {conflicts}; "
+                     "use different pattern lengths to set priority.")
+  return quant_type
 
 
 __all__ = [
