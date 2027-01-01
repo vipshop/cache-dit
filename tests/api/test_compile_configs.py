@@ -524,3 +524,182 @@ def test_precision_plan_exclude_visibility_and_log_counts(monkeypatch):
     "Quantized 2/4 linear layers" in msg
     and "[plan: float8_per_row: 1, float8_weight_only: 1]" in msg and "1 skipped, 1 excluded" in msg
     for msg in infos), infos
+
+
+def _qk02_spec(n_pad, k_pad, mode, collective):
+  return SimpleNamespace(n_pad=n_pad, k_pad=k_pad, mode=mode, collective=collective)
+
+
+def _qk02_nvfp4_spec(collective):
+  return _qk02_spec(128, 64, "nvfp4", collective) if collective == "all_reduce" else None
+
+
+def _qk02_any_spec(mode, n_pad=64, k_pad=64):
+  return lambda collective: _qk02_spec(n_pad, k_pad, mode, collective)
+
+
+def _qk02_quantized_inner(spec_fn=None):
+  inner = SimpleNamespace(qweight=torch.empty(0))
+  if spec_fn is not None:
+    inner.tp_overlap_spec = spec_fn
+  return inner
+
+
+def _qk02_bf16_inner(n=8, k=8):
+  return torch.nn.Linear(k, n, bias=False, dtype=torch.bfloat16)
+
+
+def _qk02_layer(cls, inner, *, tp_size=2, input_layout, output_layout, full_out=0):
+  layer = object.__new__(cls)
+  torch.nn.Module.__init__(layer)
+  layer.linear = inner
+  layer.runtime = SimpleNamespace(tp_size=tp_size, tp_group=None)
+  layer.layout = SimpleNamespace(input_layout=input_layout, output_layout=output_layout)
+  layer.shard_spec = SimpleNamespace(full_out_features=full_out, packed_blocks=(full_out or 1, ))
+  layer._overlap_plan = None
+  return layer
+
+
+def _qk02_ar(inner, *, tp_size=2):
+  from cache_dit.distributed.tensor_parallel.layers import RowParallelLinear
+  return _qk02_layer(RowParallelLinear,
+                     inner,
+                     tp_size=tp_size,
+                     input_layout="shard_last",
+                     output_layout="replicate")
+
+
+def _qk02_rs(inner):
+  from cache_dit.distributed.tensor_parallel.layers import RowParallelLinear
+  return _qk02_layer(RowParallelLinear, inner, input_layout="shard_last", output_layout="shard_seq")
+
+
+def _qk02_ag(inner):
+  from cache_dit.distributed.tensor_parallel.layers import ColumnParallelLinear
+  return _qk02_layer(ColumnParallelLinear,
+                     inner,
+                     input_layout="shard_seq",
+                     output_layout="shard_last")
+
+
+class _Qk02Toy(torch.nn.Module):
+
+  def __init__(self, **layers):
+    super().__init__()
+    for name, layer in layers.items():
+      setattr(self, name, layer)
+
+
+def _qk02_env(monkeypatch):
+  from cache_dit.distributed import tp_overlap as tp_overlap_mod
+  from cache_dit.kernels.gc_tp import GcTpSession
+
+  monkeypatch.setattr(tp_overlap_mod, "current_platform", SimpleNamespace(device_type="cuda"))
+  monkeypatch.setattr(tp_overlap_mod, "_device_error_for_layers", lambda modules: None)
+  monkeypatch.setattr(tp_overlap_mod.dist, "is_initialized", lambda: False)
+  opened = []
+  warnings = []
+
+  def _fake_open(group, specs, **_kwargs):
+    opened.append((group, list(specs)))
+    return GcTpSession(SimpleNamespace(close=lambda *_args: None), [],
+                       list(range(1,
+                                  len(specs) + 1)))
+
+  monkeypatch.setattr(tp_overlap_mod, "open_gc_tp_session", _fake_open)
+  monkeypatch.setattr(tp_overlap_mod.logger, "warning",
+                      lambda message, *_args, **_kw: warnings.append(message))
+  return tp_overlap_mod, opened, warnings
+
+
+def test_qk02_tp_overlap_all_quantized_covered_no_warning(monkeypatch) -> None:
+  mod, opened, warnings = _qk02_env(monkeypatch)
+  model = _Qk02Toy(
+    fp8_ar=_qk02_ar(_qk02_quantized_inner(_qk02_any_spec("per_row"))),
+    nvfp4_ar=_qk02_ar(_qk02_quantized_inner(_qk02_nvfp4_spec)),
+    svdq_ar=_qk02_ar(_qk02_quantized_inner(_qk02_any_spec("svdq_w8a8", 128, 128))),
+  )
+  sessions = mod.enable_tp_overlap([model])
+  assert sessions
+  assert warnings == []
+  assert opened[0][1] == [
+    (64, 64, "per_row", "all_reduce"),
+    (128, 64, "nvfp4", "all_reduce"),
+    (128, 128, "svdq_w8a8", "all_reduce"),
+  ]
+  mod.release_tp_overlap(model)
+
+
+def test_qk02_tp_overlap_mixed_skips_warn_once(monkeypatch) -> None:
+  mod, opened, warnings = _qk02_env(monkeypatch)
+  model = _Qk02Toy(
+    nvfp4_ar=_qk02_ar(_qk02_quantized_inner(_qk02_nvfp4_spec)),
+    nvfp4_rs=_qk02_rs(_qk02_quantized_inner(_qk02_nvfp4_spec)),
+    nvfp4_ag=_qk02_ag(_qk02_quantized_inner(_qk02_nvfp4_spec)),
+    tp8_svdq=_qk02_ar(_qk02_quantized_inner(_qk02_any_spec("svdq_w8a8")), tp_size=8),
+    missing_spec=_qk02_ar(_qk02_quantized_inner()),
+    bf16_aligned=_qk02_ar(_qk02_bf16_inner()),
+    bf16_unaligned=_qk02_ar(_qk02_bf16_inner(n=6)),
+  )
+  sessions = mod.enable_tp_overlap([model])
+  assert sessions
+  assert len(warnings) == 1
+  message = warnings[0]
+  assert "covers 2/7 collective TP layers" in message
+  assert "1 quantized overlapped" in message
+  assert "4 quantized skipped" in message
+  assert "collective_unsupported=2" in message
+  assert "missing_tp_overlap_spec=1" in message
+  assert "tp8_mode_unsupported=1" in message
+  assert "1 non-quantized skipped" in message
+  assert "keep the default collective path" in message
+  assert "nvfp4_ag (collective_unsupported)" in message
+  assert "missing_spec (missing_tp_overlap_spec)" in message
+  assert model.nvfp4_ar.is_overlap_active() and model.bf16_aligned.is_overlap_active()
+  for name in ("nvfp4_rs", "nvfp4_ag", "tp8_svdq", "missing_spec", "bf16_unaligned"):
+    assert not getattr(model, name).is_overlap_active(), name
+  assert opened[0][1] == [(8, 8, "bf16", "all_reduce"), (128, 64, "nvfp4", "all_reduce")]
+  mod.release_tp_overlap(model)
+
+
+def test_qk02_tp_overlap_bf16_unaligned_skip_not_reported_as_quantized(monkeypatch) -> None:
+  mod, _, warnings = _qk02_env(monkeypatch)
+  model = _Qk02Toy(bf16_unaligned=_qk02_ar(_qk02_bf16_inner(n=6)))
+  scan = mod._OverlapScan()
+  assert mod._collect_entries([model], scan=scan) == {}
+  coverage = scan.coverage_for(None)
+  assert (coverage.collective_layers, coverage.overlapped_layers) == (1, 0)
+  assert coverage.skipped_quantized_reasons == {}
+  assert coverage.skipped_non_quantized == 1
+  assert mod._coverage_warning_message([coverage]) is None
+  aligned = _Qk02Toy(bf16_aligned=_qk02_ar(_qk02_bf16_inner()))
+  assert mod.enable_tp_overlap([aligned]) and warnings == []
+  mod.release_tp_overlap(aligned)
+
+
+def test_qk02_tp_overlap_svdq_without_spec_still_fails_closed(monkeypatch) -> None:
+  from cache_dit.quantization.svdquant.wNa4 import SVDQW4A4Linear
+
+  mod, _, warnings = _qk02_env(monkeypatch)
+  layer = _qk02_ar(SVDQW4A4Linear(64, 64, rank=32, bias=False, torch_dtype=torch.bfloat16))
+  with pytest.raises(ValueError, match="tp_overlap does not support SVDQ layer 'svdq'"):
+    mod._entry_for_layer(layer, "svdq")
+  with pytest.raises(ValueError, match="tp_overlap does not support SVDQ layer 'svdq'"):
+    mod.enable_tp_overlap([_Qk02Toy(svdq=layer)])
+  assert warnings == []
+
+
+def test_qk02_tp_overlap_reenable_restarts_counts(monkeypatch) -> None:
+  mod, _, warnings = _qk02_env(monkeypatch)
+  model = _Qk02Toy(
+    nvfp4_ar=_qk02_ar(_qk02_quantized_inner(_qk02_nvfp4_spec)),
+    nvfp4_rs=_qk02_rs(_qk02_quantized_inner(_qk02_nvfp4_spec)),
+  )
+  first = mod.enable_tp_overlap([model])
+  assert len(warnings) == 1 and "covers 1/2 collective TP layers" in warnings[0]
+  mod.release_tp_overlap(model)
+  assert not model.nvfp4_ar.is_overlap_active()
+  second = mod.enable_tp_overlap([model])
+  assert second is not first
+  assert len(warnings) == 2 and warnings[1] == warnings[0]
+  mod.release_tp_overlap(model)

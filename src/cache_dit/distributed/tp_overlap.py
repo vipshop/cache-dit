@@ -10,7 +10,7 @@ from __future__ import annotations
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import torch.distributed as dist
@@ -21,6 +21,7 @@ from ..kernels.gc_tp import (
   gc_tp_plans,
   open_gc_tp_session,
 )
+from ..logger import init_logger
 from ..platforms import current_platform
 from ..utils import iter_transformer_modules
 from .config import validate_tp_compatibility
@@ -31,6 +32,21 @@ from .tensor_parallel.layers import (
   TensorParallelLinear,
   local_chunk_bounds,
 )
+
+logger = init_logger(__name__)
+
+_QUANTIZED_WEIGHT_CLASS_NAMES = frozenset({
+  "AffineQuantizedTensor",
+  "Float8Tensor",
+  "Int4Tensor",
+  "Int8Params",
+  "Int8Tensor",
+  "Params4bit",
+})
+_SKIP_REASON_COLLECTIVE = "collective_unsupported"
+_SKIP_REASON_TP8_MODE = "tp8_mode_unsupported"
+_SKIP_REASON_MISSING_SPEC = "missing_tp_overlap_spec"
+_SKIP_REASON_UNALIGNED_BF16 = "unaligned_bf16"
 
 __all__ = [
   "enable_tp_overlap",
@@ -45,6 +61,114 @@ class _OverlapEntry:
   is_active: bool
   bind: Callable[[int | dict[int, int]], Callable[[], None]]
   name: str = ""
+
+
+@dataclass
+class _GroupOverlapCoverage:
+  """Per-TP-group overlap coverage counters collected during one layer scan."""
+
+  collective_layers: int = 0
+  overlapped_layers: int = 0
+  overlapped_quantized: int = 0
+  skipped_quantized_reasons: dict[str, list[str]] = field(default_factory=dict)
+  skipped_non_quantized: int = 0
+
+
+@dataclass
+class _OverlapScan:
+  """Call-local coverage counters keyed by TP process group identity."""
+
+  groups: dict[int, _GroupOverlapCoverage] = field(default_factory=dict)
+
+  def coverage_for(self, group: object) -> _GroupOverlapCoverage:
+    """Return the coverage bucket for ``group``.
+
+    :param group: TP process group, or ``None`` in unit fixtures.
+    :returns: Mutable coverage counters owned by this scan.
+    """
+    return self.groups.setdefault(id(group), _GroupOverlapCoverage())
+
+
+def _inner_is_quantized(inner: torch.nn.Module | None) -> bool:
+  """Return whether a TP layer's local linear runs a quantized or packed backend.
+
+  Attribute-only inspection keeps this module free of quantization backend imports. The markers
+  mirror :func:`cache_dit.utils.has_quantized_modules` for a single layer: native packed linears
+  expose ``qweight`` or ``weight_packed`` even when ``_is_inner_quantized`` is only attached by a
+  factory, and TorchAO keeps ``nn.Linear`` with a quantized tensor-subclass weight.
+
+  :param inner: Local module inside a ``TensorParallelLinear`` wrapper.
+  :returns: ``True`` when ``inner`` stores packed or quantized weights, else ``False``.
+  """
+  if inner is None:
+    return False
+  if getattr(inner, "_is_inner_quantized", False):
+    return True
+  if (getattr(inner, "qweight", None) is not None
+      or getattr(inner, "weight_packed", None) is not None):
+    return True
+  weight = getattr(inner, "weight", None)
+  if weight is None:
+    return False
+  if type(weight).__name__ in _QUANTIZED_WEIGHT_CLASS_NAMES:
+    return True
+  if type(weight).__module__.startswith("torchao") and hasattr(weight, "dequantize"):
+    return True
+  return getattr(weight, "dtype", None) in (torch.float8_e4m3fn, torch.float8_e5m2)
+
+
+def _record_skipped(
+  scan: _OverlapScan | None,
+  group: object,
+  *,
+  reason: str,
+  name: str,
+  quantized: bool,
+) -> None:
+  """Record one collective-bearing TP layer left on the default collective path.
+
+  :param scan: Coverage collector for the current call, or ``None`` when scanning is disabled.
+  :param group: TP process group owning the layer.
+  :param reason: Stable skip reason code.
+  :param name: Qualified layer name reported in diagnostics.
+  :param quantized: Whether the local linear uses a quantized or packed backend.
+  """
+  if scan is None:
+    return
+  coverage = scan.coverage_for(group)
+  if quantized:
+    coverage.skipped_quantized_reasons.setdefault(reason, []).append(name or "<root>")
+  else:
+    coverage.skipped_non_quantized += 1
+
+
+def _coverage_warning_message(coverages: Sequence[_GroupOverlapCoverage]) -> str | None:
+  """Build the single aggregated coverage warning for a scan.
+
+  :param coverages: Per-group coverage counters included in this call.
+  :returns: Warning text when at least one collective-bearing quantized layer was skipped, else
+    ``None``.
+  """
+  collective = sum(coverage.collective_layers for coverage in coverages)
+  overlapped = sum(coverage.overlapped_layers for coverage in coverages)
+  overlapped_quantized = sum(coverage.overlapped_quantized for coverage in coverages)
+  skipped_non_quantized = sum(coverage.skipped_non_quantized for coverage in coverages)
+  reasons: dict[str, list[str]] = {}
+  for coverage in coverages:
+    for reason, names in coverage.skipped_quantized_reasons.items():
+      reasons.setdefault(reason, []).extend(names)
+  skipped_quantized = sum(len(names) for names in reasons.values())
+  if skipped_quantized <= 0:
+    return None
+  ordered = sorted(reasons.items(), key=lambda item: (-len(item[1]), item[0]))
+  reason_text = ", ".join(f"{reason}={len(names)}" for reason, names in ordered)
+  examples = [f"{name} ({reason})" for reason, names in ordered for name in sorted(names)][:3]
+  return (f"TP overlap covers {overlapped}/{collective} collective TP layers "
+          f"({overlapped_quantized} quantized overlapped, {skipped_quantized} quantized skipped: "
+          f"{reason_text}; {skipped_non_quantized} non-quantized skipped). "
+          f"Examples: {', '.join(examples)}. Skipped quantized layers keep the default "
+          "collective path: results remain correct, but overlap acceleration does not cover "
+          "them.")
 
 
 def _layer_collective(layer: TensorParallelLinear) -> str | None:
@@ -106,6 +230,27 @@ def _svdq_overlap_unsupported(inner: torch.nn.Module, name: str) -> str | None:
             f"({type(inner).__name__}); SVDQ W4A4/W4A8/W6A6/W1-W3 and unsupported W8A8 "
             "geometries have no overlap spec. Run the model with tp_overlap=False.")
   return None
+
+
+def _skip_reason_for_layer(layer: torch.nn.Module, inner: torch.nn.Module | None,
+                           collective: str) -> str:
+  """Classify why a collective-bearing layer produced no overlap entry.
+
+  The classification mirrors the skip branches of :func:`_entry_for_layer` for diagnostics only;
+  it never changes which layers overlap.
+
+  :param layer: Tensor-parallel layer that :func:`_entry_for_layer` skipped.
+  :param inner: Local module inside the ``TensorParallelLinear`` wrapper.
+  :param collective: Collective name resolved by :func:`_layer_collective`.
+  :returns: Stable skip reason code reported in the aggregated coverage warning.
+  """
+  spec_fn = getattr(inner, "tp_overlap_spec", None)
+  if callable(spec_fn):
+    return _SKIP_REASON_COLLECTIVE if spec_fn(collective) is None else _SKIP_REASON_TP8_MODE
+  if (isinstance(inner, torch.nn.Linear) and inner.weight.dtype == torch.bfloat16
+      and type(inner.weight.data) is torch.Tensor):
+    return _SKIP_REASON_UNALIGNED_BF16
+  return _SKIP_REASON_MISSING_SPEC
 
 
 def _entry_for_layer(
@@ -199,7 +344,16 @@ def _device_error_for_layers(modules: Sequence[torch.nn.Module]) -> str | None:
 
 
 def _collect_entries(
-  modules: Sequence[torch.nn.Module], ) -> dict[dist.ProcessGroup, list[_OverlapEntry]]:
+  modules: Sequence[torch.nn.Module],
+  *,
+  scan: _OverlapScan | None = None,
+) -> dict[dist.ProcessGroup, list[_OverlapEntry]]:
+  """Collect eligible overlap entries per TP process group.
+
+  :param modules: Root transformer modules to scan.
+  :param scan: Optional call-local coverage collector populated during the scan.
+  :returns: Eligible overlap entries keyed by TP process group, ordered by layer name.
+  """
   # TODO(tp-sp): add non-CUDA (e.g. Ascend NPU) or multi-arch fallback for tp_overlap.
   if current_platform.device_type != "cuda":
     raise RuntimeError("tp_overlap=True requires CUDA SM120 GPUs, got "
@@ -219,8 +373,25 @@ def _collect_entries(
       layer_name = module_name if root_index == 0 else f"{root_index}:{module_name}"
       matched = _entry_for_layer(layer, layer_name)
       if matched is not None:
+        if scan is not None:
+          coverage = scan.coverage_for(matched[0])
+          coverage.collective_layers += 1
+          coverage.overlapped_layers += 1
+          if _inner_is_quantized(getattr(layer, "linear", None)):
+            coverage.overlapped_quantized += 1
         groups.setdefault(matched[0],
                           []).append(replace(matched[1], name=f"{root_index}:{module_name}"))
+      elif scan is not None and isinstance(layer, TensorParallelLinear):
+        collective = _layer_collective(layer)
+        if collective is not None:
+          inner = getattr(layer, "linear", None)
+          group = getattr(layer.runtime, "tp_group", None)
+          scan.coverage_for(group).collective_layers += 1
+          _record_skipped(scan,
+                          group,
+                          reason=_skip_reason_for_layer(layer, inner, collective),
+                          name=layer_name,
+                          quantized=_inner_is_quantized(inner))
   for entries in groups.values():
     entries.sort(key=lambda entry: entry.name)
   return groups
@@ -320,7 +491,8 @@ def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[GcTpSessi
     pending = [transformer for transformer, current in zip(transformers, attached) if not current]
     return existing + enable_tp_overlap(pending) if pending else existing
 
-  groups = _collect_entries(transformers)
+  scan = _OverlapScan()
+  groups = _collect_entries(transformers, scan=scan)
   distributed = dist.is_initialized()
   pending_err = _pending_few_shot_error(transformers) if distributed else None
   device_err = _device_error_for_layers(transformers)
@@ -368,6 +540,9 @@ def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[GcTpSessi
     ]
   for transformer in transformers:
     transformer._cache_dit_tp_overlap_sessions = list(sessions)
+  message = _coverage_warning_message([scan.coverage_for(group) for group in groups])
+  if message is not None:
+    logger.warning(message)
   return sessions
 
 
@@ -430,7 +605,8 @@ def tp_overlap_context(
     raise ValueError("row_sizes is required for tp_overlap_context.")
 
   rows = tuple(dict.fromkeys(row_sizes))
-  groups = _collect_entries([model])
+  scan = _OverlapScan()
+  groups = _collect_entries([model], scan=scan)
   if not groups:
     _raise_no_eligible_layers([model],
                               "No eligible TP layers found for tp_overlap_context.",
@@ -474,6 +650,9 @@ def tp_overlap_context(
         if entry.spec[2:] == ("svdq_w8a8", "all_reduce"):
           by_planned.update({m: by_planned[(m + 127) // 128 * 128] for m in rows})
         detaches.append(entry.bind(by_planned))
+      message = _coverage_warning_message([scan.coverage_for(active_group)])
+      if message is not None:
+        logger.warning(message)
       yield model
     finally:
       for detach in detaches:
