@@ -1,15 +1,13 @@
+import math
+import numbers
 import os
 import re
-import cv2
 import pathlib
 import argparse
 import numpy as np
 from tqdm import tqdm
 from functools import partial
 from typing import Callable, Union, Tuple, List
-from skimage.metrics import mean_squared_error
-from skimage.metrics import peak_signal_noise_ratio
-from skimage.metrics import structural_similarity
 
 from .utils import _safe_import
 from .config import set_metrics_verbose
@@ -25,10 +23,22 @@ compute_lpips_img = _safe_import(".metrics", "compute_lpips_img")
 compute_clip_score = _safe_import(".clip_score", "compute_clip_score")
 compute_reward_score = _safe_import(".image_reward", "compute_reward_score")
 
+# Optional third-party image/quality backends are resolved lazily through `_safe_import` so the
+# pure numpy metrics (`calculate_psnr`, sorting/pairing helpers, stubbed directory metrics) stay
+# importable in minimal CPU environments without OpenCV or scikit-image.
+_imread = _safe_import("cv2", "imread")
+_video_capture = _safe_import("cv2", "VideoCapture")
+_video_frame_count_prop = _safe_import("cv2", "CAP_PROP_FRAME_COUNT")
+_mean_squared_error = _safe_import("skimage.metrics", "mean_squared_error")
+_peak_signal_noise_ratio = _safe_import("skimage.metrics", "peak_signal_noise_ratio")
+_structural_similarity = _safe_import("skimage.metrics", "structural_similarity")
+
 logger = init_logger(__name__)
 
 DISABLE_VERBOSE = not get_metrics_verbose()
 PSNR_TYPE = "custom"
+_ALLOWED_PSNR_TYPES = ("skimage", "custom")
+_WARNED_FLOAT_PSNR_RANGE = False
 
 
 def compute_lpips_file(
@@ -61,9 +71,17 @@ def compute_lpips_file(
 
 
 def set_psnr_type(psnr_type: str):
+  """Select the PSNR implementation used by the file and directory metrics.
+
+  :param psnr_type: Either ``"skimage"`` or ``"custom"``.
+  :raises ValueError: When `psnr_type` is not a supported PSNR backend.
+  """
+
   global PSNR_TYPE
+  if psnr_type not in _ALLOWED_PSNR_TYPES:
+    raise ValueError(f"Unsupported psnr_type {psnr_type!r}; expected one of "
+                     f"{list(_ALLOWED_PSNR_TYPES)}.")
   PSNR_TYPE = psnr_type
-  assert PSNR_TYPE in ["skimage", "custom"]
 
 
 def get_psnr_type():
@@ -71,10 +89,50 @@ def get_psnr_type():
   return PSNR_TYPE
 
 
+def _validate_data_range(data_range: float) -> float:
+  """Validate an explicit PSNR peak value and return it as `float`.
+
+  :param data_range: Candidate peak value.
+  :returns: The validated peak value as `float`.
+  :raises ValueError: When `data_range` is not a finite positive number.
+  """
+
+  if isinstance(data_range, bool) or not isinstance(data_range, numbers.Real):
+    raise ValueError(f"data_range must be a finite positive number, got {data_range!r}.")
+  value = float(data_range)
+  if not math.isfinite(value) or value <= 0.0:
+    raise ValueError(f"data_range must be a finite positive number, got {data_range!r}.")
+  return value
+
+
+def _warn_once_about_float_psnr_range(image_true: np.ndarray, image_test: np.ndarray) -> None:
+  """Warn once when float PSNR inputs look like normalized `[0, 1]` images.
+
+  :param image_true: Reference image converted to `float64`.
+  :param image_test: Test image converted to `float64`.
+  """
+
+  global _WARNED_FLOAT_PSNR_RANGE
+  if _WARNED_FLOAT_PSNR_RANGE:
+    return
+  if image_true.size == 0 or image_test.size == 0:
+    return
+  in_unit_range = (float(np.min(image_true)) >= -1e-6 and float(np.max(image_true)) <= 1.0 + 1e-6
+                   and float(np.min(image_test)) >= -1e-6
+                   and float(np.max(image_test)) <= 1.0 + 1e-6)
+  if in_unit_range:
+    _WARNED_FLOAT_PSNR_RANGE = True
+    logger.warning(
+      "calculate_psnr got float images in [0, 1] but the default peak stays 255.0 for backward "
+      "compatibility; pass data_range=1.0 explicitly for the [0, 1] scale.")
+
+
 def calculate_psnr(
   image_true: np.ndarray,
   image_test: np.ndarray,
-):
+  *,
+  data_range: float | None = None,
+) -> float:
   """Calculate PSNR (Peak Signal-to-Noise Ratio).
 
   Ref: https://en.wikipedia.org/wiki/Peak_signal-to-noise_ratio
@@ -84,39 +142,73 @@ def calculate_psnr(
   differences modulo 256 and the resulting MSE is far too small (PSNR inflates
   by 5-21 dB, the more so the larger the difference is).
 
-  :param image_true: Reference image, uint8 `[0, 255]` or float `[0, 255]`.
-  :param image_test: Test image, same dtype/range as `image_true`.
-  :returns: PSNR in dB against a peak of 255; `inf` when the two are identical.
+  When `data_range` is not given, unsigned integer inputs use their dtype
+  maximum as the peak (`uint8` -> `255.0`, `uint16` -> `65535.0`). Float and
+  signed integer inputs keep the historical peak of `255.0` for backward
+  compatibility; pass `data_range` explicitly for other scales (for example
+  `data_range=1.0` for float images in `[0, 1]`).
+
+  :param image_true: Reference image array.
+  :param image_test: Test image array, same shape as `image_true`.
+  :param data_range: Optional explicit peak value. Must be a finite positive
+    number; `None` infers it from the input dtype as described above.
+  :returns: PSNR in dB; `inf` when the two images are identical.
+  :raises ValueError: When `data_range` is not a finite positive number.
   """
-  image_true = np.asarray(image_true, dtype=np.float64)
-  image_test = np.asarray(image_test, dtype=np.float64)
+
+  true_raw = np.asarray(image_true)
+  test_raw = np.asarray(image_test)
+  original_dtype = np.result_type(true_raw.dtype, test_raw.dtype)
+  image_true = true_raw.astype(np.float64, copy=False)
+  image_test = test_raw.astype(np.float64, copy=False)
+  if data_range is not None:
+    effective_range = _validate_data_range(data_range)
+  else:
+    effective_range = 255.0
+    if np.issubdtype(original_dtype, np.unsignedinteger):
+      effective_range = float(np.iinfo(original_dtype).max)
+    elif np.issubdtype(original_dtype, np.floating):
+      _warn_once_about_float_psnr_range(image_true, image_test)
   mse = np.mean((image_true - image_test) ** 2)
   if mse == 0:
     return float("inf")
-  return 20 * np.log10(255.0 / np.sqrt(mse))
+  return 20 * np.log10(effective_range / np.sqrt(mse))
 
 
 def compute_psnr_file(
   image_true: np.ndarray | str,
   image_test: np.ndarray | str,
+  *,
+  data_range: float | None = None,
 ) -> float:
   """Load two images when needed and compute their PSNR.
 
   :param image_true: Reference image array or reference image path.
   :param image_test: Test image array or test image path.
+  :param data_range: Optional explicit peak value forwarded to the active PSNR implementation;
+    `None` keeps the dtype-based default described in `calculate_psnr`.
   :returns: The PSNR value for the image pair.
+  :raises ValueError: When `data_range` is not a finite positive number.
   """
+
+  if data_range is not None:
+    data_range = _validate_data_range(data_range)
   if isinstance(image_true, str):
-    image_true = cv2.imread(image_true)
+    image_true = _imread(image_true)
   if isinstance(image_test, str):
-    image_test = cv2.imread(image_test)
+    image_test = _imread(image_test)
   if get_psnr_type() == "skimage":
-    return peak_signal_noise_ratio(
+    if data_range is not None:
+      return _peak_signal_noise_ratio(
+        image_true,
+        image_test,
+        data_range=data_range,
+      )
+    return _peak_signal_noise_ratio(
       image_true,
       image_test,
     )
-  else:
-    return calculate_psnr(image_true, image_test)
+  return calculate_psnr(image_true, image_test, data_range=data_range)
 
 
 def compute_mse_file(
@@ -130,10 +222,10 @@ def compute_mse_file(
   :returns: The MSE value for the image pair.
   """
   if isinstance(image_true, str):
-    image_true = cv2.imread(image_true)
+    image_true = _imread(image_true)
   if isinstance(image_test, str):
-    image_test = cv2.imread(image_test)
-  return mean_squared_error(
+    image_test = _imread(image_test)
+  return _mean_squared_error(
     image_true,
     image_test,
   )
@@ -150,10 +242,10 @@ def compute_ssim_file(
   :returns: The SSIM value for the image pair.
   """
   if isinstance(image_true, str):
-    image_true = cv2.imread(image_true)
+    image_true = _imread(image_true)
   if isinstance(image_test, str):
-    image_test = cv2.imread(image_test)
-  return structural_similarity(
+    image_test = _imread(image_test)
+  return _structural_similarity(
     image_true,
     image_test,
     multichannel=True,
@@ -379,12 +471,54 @@ def calculate_mel_ssim(
   if win_size < 3:
     raise ValueError(f"Audio is too short for SSIM: the log-mel spectrogram is {mel_true.shape}, "
                      f"which needs at least 3 frames and 3 mel bins.")
-  return structural_similarity(
+  return _structural_similarity(
     mel_true,
     mel_test,
     data_range=data_range,
     win_size=win_size,
   )
+
+
+def _natural_sort_key(path: str) -> Tuple[int, int, str]:
+  """Build a type-stable natural sort key from one file's basename.
+
+  The key only inspects the basename, so digits in parent directory names cannot
+  collide across different files, and it always returns a `(int, int, str)`
+  tuple so numbered and unnumbered names sort together without a `TypeError`.
+
+  :param path: File path whose basename should be keyed.
+  :returns: `(0, number, basename)` when the number before the extension is
+    present, otherwise `(1, 0, basename)`.
+  """
+
+  name = os.path.basename(path)
+  match = re.search(r"(\d+)\D*$", name)
+  if match:
+    return (0, int(match.group(1)), name)
+  return (1, 0, name)
+
+
+def _pair_files_by_basename(true_files: List[str], test_files: List[str]) -> List[Tuple[str, str]]:
+  """Pair two file lists by identical basename without index misalignment.
+
+  Files are visited in natural-sort order and each reference file takes the first still-unpaired
+  test file with the same basename, so an extra unmatched file on either side cannot shift the
+  remaining pairs.
+
+  :param true_files: Reference file paths.
+  :param test_files: Test file paths.
+  :returns: Matched `(true_file, test_file)` pairs.
+  """
+
+  test_queues: dict[str, List[str]] = {}
+  for test_file in sorted(test_files, key=_natural_sort_key):
+    test_queues.setdefault(os.path.basename(test_file), []).append(test_file)
+  pairs: List[Tuple[str, str]] = []
+  for true_file in sorted(true_files, key=_natural_sort_key):
+    queue = test_queues.get(os.path.basename(true_file))
+    if queue:
+      pairs.append((true_file, queue.pop(0)))
+  return pairs
 
 
 def compute_audio_metric(
@@ -410,10 +544,6 @@ def compute_audio_metric(
   if not os.path.isdir(audio_true) or not os.path.isdir(audio_test):
     return compute_file_func(audio_true, audio_test), 1
 
-  def natural_sort_key(filename):
-    match = re.search(r"(\d+)\D*$", filename)
-    return int(match.group(1)) if match else filename
-
   audio_true_dir: pathlib.Path = pathlib.Path(audio_true)
   audio_test_dir: pathlib.Path = pathlib.Path(audio_test)
   audio_true_files = [
@@ -424,13 +554,10 @@ def compute_audio_metric(
     file.as_posix() for ext in _AUDIO_EXTENSIONS
     for file in audio_test_dir.rglob("*.{}".format(ext))
   ]
-  audio_true_files = sorted(audio_true_files, key=natural_sort_key)
-  audio_test_files = sorted(audio_test_files, key=natural_sort_key)
+  audio_true_files = sorted(audio_true_files, key=_natural_sort_key)
+  audio_test_files = sorted(audio_test_files, key=_natural_sort_key)
 
-  pairs = []
-  for i in range(min(len(audio_true_files), len(audio_test_files))):
-    if os.path.basename(audio_true_files[i]) == os.path.basename(audio_test_files[i]):
-      pairs.append((audio_true_files[i], audio_test_files[i]))
+  pairs = _pair_files_by_basename(audio_true_files, audio_test_files)
   if len(pairs) == 0:
     logger.error("No valid Audio pairs, please note that Audio "
                  "pairs must have the same basename.")
@@ -454,7 +581,20 @@ def compute_dir_metric(
   image_true_dir: np.ndarray | str,
   image_test_dir: np.ndarray | str,
   compute_file_func: callable = compute_psnr_file,
+  *,
+  skip_inf: bool = True,
 ) -> Union[Tuple[float, int], Tuple[None, None]]:
+  """Compute one metric across an image pair, or across basename-matched image directories.
+
+  :param image_true_dir: Reference image array or path, or reference image directory.
+  :param image_test_dir: Test image array or path, or test image directory.
+  :param compute_file_func: Callable used to score each matched image pair.
+  :param skip_inf: When `True` (default), pairs scoring `inf` are excluded from the directory
+    average; when `False`, any `inf` pair makes the returned average `inf`.
+  :returns: A tuple `(metric_value, pair_count)`, or `(None, None)` when no valid pair is
+    found. When every directory pair is identical and `skip_inf` is `True`, returns
+    `(None, pair_count)`.
+  """
   # Image
   if isinstance(image_true_dir, np.ndarray) or isinstance(image_test_dir, np.ndarray):
     return compute_file_func(image_true_dir, image_test_dir), 1
@@ -464,82 +604,67 @@ def compute_dir_metric(
 
   # Dir
   # compute dir metric
-  def natural_sort_key(filename):
-    match = re.search(r"(\d+)\D*$", filename)
-    return int(match.group(1)) if match else filename
-
-  image_true_dir: pathlib.Path = pathlib.Path(image_true_dir)
+  image_true_path: pathlib.Path = pathlib.Path(image_true_dir)
   image_true_files = [
-    file for ext in _IMAGE_EXTENSIONS for file in image_true_dir.rglob("*.{}".format(ext))
+    file.as_posix() for ext in _IMAGE_EXTENSIONS
+    for file in image_true_path.rglob("*.{}".format(ext))
   ]
-  image_true_files = [file.as_posix() for file in image_true_files]
-  image_true_files = sorted(image_true_files, key=natural_sort_key)
-
-  image_test_dir: pathlib.Path = pathlib.Path(image_test_dir)
+  image_test_path: pathlib.Path = pathlib.Path(image_test_dir)
   image_test_files = [
-    file for ext in _IMAGE_EXTENSIONS for file in image_test_dir.rglob("*.{}".format(ext))
+    file.as_posix() for ext in _IMAGE_EXTENSIONS
+    for file in image_test_path.rglob("*.{}".format(ext))
   ]
-  image_test_files = [file.as_posix() for file in image_test_files]
-  image_test_files = sorted(image_test_files, key=natural_sort_key)
 
   # select valid files
-  image_true_files_selected = []
-  image_test_files_selected = []
-  for i in range(min(len(image_true_files), len(image_test_files))):
-    selected_image_true = image_true_files[i]
-    selected_image_test = image_test_files[i]
-    # Image pair must have the same basename
-    if os.path.basename(selected_image_test) == os.path.basename(selected_image_true):
-      image_true_files_selected.append(selected_image_true)
-      image_test_files_selected.append(selected_image_test)
-
-  image_true_files = image_true_files_selected.copy()
-  image_test_files = image_test_files_selected.copy()
-  if len(image_true_files) == 0:
+  pairs = _pair_files_by_basename(image_true_files, image_test_files)
+  if len(pairs) == 0:
     logger.error("No valid Image pairs, please note that Image "
                  "pairs must have the same basename.")
     return None, None
 
-  logger.debug(f"image_true_files: {image_true_files}")
-  logger.debug(f"image_test_files: {image_test_files}")
+  logger.debug(f"image_true_files: {[true_file for true_file, _ in pairs]}")
+  logger.debug(f"image_test_files: {[test_file for _, test_file in pairs]}")
 
   total_metric = 0.0
   valid_files = 0
-  total_files = 0
+  total_files = len(pairs)
   for image_true, image_test in tqdm(
-      zip(image_true_files, image_test_files),
-      total=len(image_true_files),
+      pairs,
+      total=total_files,
       disable=DISABLE_VERBOSE,
   ):
     metric = compute_file_func(image_true, image_test)
-    if metric != float("inf"):  # means no cache apply to image_test
-      total_metric += metric
-      valid_files += 1
-    total_files += 1
+    if metric == float("inf"):  # means no cache apply to image_test
+      if skip_inf:
+        continue
+      return float("inf"), total_files
+    total_metric += metric
+    valid_files += 1
 
   if valid_files > 0:
     average_metric = total_metric / valid_files
     logger.debug(f"Average: {average_metric:.2f}")
     return average_metric, total_files
-  else:
-    logger.debug("No valid files to compare")
-    return None, None
+  logger.info(
+    "All %d compared image pairs are identical (PSNR=inf); returning "
+    "(None, %d). Pass skip_inf=False to include identical pairs.", total_files, total_files)
+  return None, total_files
 
 
 def _fetch_video_frames(
   video_true: str,
   video_test: str,
 ):
-  cap1 = cv2.VideoCapture(video_true)
-  cap2 = cv2.VideoCapture(video_test)
+  cap1 = _video_capture(video_true)
+  cap2 = _video_capture(video_test)
 
   if not cap1.isOpened() or not cap2.isOpened():
     logger.error("Could not open video files")
     return [], [], 0
 
   frame_count = min(
-    int(cap1.get(cv2.CAP_PROP_FRAME_COUNT)),
-    int(cap2.get(cv2.CAP_PROP_FRAME_COUNT)),
+    int(cap1.get(_video_frame_count_prop)),
+    int(cap2.get(_video_frame_count_prop)),
   )
 
   valid_frames = 0
