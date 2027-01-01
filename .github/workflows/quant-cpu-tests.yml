@@ -1,0 +1,142 @@
+# CPU-only coverage for the pure-CPU, offline subset of tests/quantization/:
+# test_ap_budget_zero, test_ap_cli_replay_excl, test_ap_help_docs, test_ap_plan_eval,
+# test_ap_plan_path, test_ap_report_bind, test_ap_role_groups, test_ap_snapshot_bind,
+# test_ap_tp_plan_meta, test_comp_quant_assert, test_loadcfg_strict_quant, test_mindiesd,
+# test_observer_dump_throttle, test_plan_conflict_exclude, test_plan_explain, test_plan_glob_re,
+# test_stream_nonpersist, test_svdquant_fp8_fused_passes, test_svdquant_imports and
+# test_svdquant_quantizer. The other tests/quantization suites are excluded from this lane
+# because they need CUDA or the compiled extension, external weights or network access, exceed
+# the per-file time budget, fail in a CPU-only torch environment, or skip most of their cases
+# on a CPU-only runner. Keep the list above and the two `matrix.include` `files` lists in sync;
+# each of the 20 files must appear in exactly one shard. The 20 files run in parallel across two
+# matrix shards (10 files per shard, balanced by measured per-file duration) so one job stays
+# well inside `timeout-minutes`. Inside each shard the bash loop runs each file in its own fresh
+# `pytest` process (`pytest quantization/<file>.py -v -s`), continues past failing or
+# collection-crashing files, prints each file in a collapsible log group, and exits non-zero at
+# the end listing every failed file. `PYTHONPATH` explicitly includes the repository root (plus
+# `tests` and `src`) so quantization suites can import shared helpers from `tests.quantization.*`;
+# `cache_dit` itself resolves through the editable install. Dependencies are installed by the shared local composite action
+# `.github/actions/install-cpu-deps` (`id: install_deps` kept on the `uses:` step so downstream
+# `steps.install_deps.outcome` guards stay valid); this is a minimal-deps lane (both `einops` and
+# `accelerate` are disabled), matching cpu-tests.yml.
+# pytest >= 9.1 is required: caplog only captures loggers with propagate=False from 9.1.0 on
+# (pytest#3697), and cache-dit sets propagate=False on every logger.
+# No -x on purpose: each file reports every failure instead of stopping at the first one.
+name: Run Quant CPU Tests
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '.assets/**'
+      - '**.md'
+      - '.gitignore'
+      - '.gitattributes'
+      - 'LICENSE'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '.assets/**'
+      - '**.md'
+      - '.gitignore'
+      - '.gitattributes'
+      - 'LICENSE'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  Quant_CPU_Tests:
+    name: Quant_CPU_Tests (${{ matrix.python-version }}, shard ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.12"
+            shard: 1
+            files: |
+              quantization/test_ap_budget_zero.py
+              quantization/test_ap_help_docs.py
+              quantization/test_ap_plan_eval.py
+              quantization/test_ap_plan_path.py
+              quantization/test_ap_role_groups.py
+              quantization/test_ap_tp_plan_meta.py
+              quantization/test_loadcfg_strict_quant.py
+              quantization/test_plan_conflict_exclude.py
+              quantization/test_stream_nonpersist.py
+              quantization/test_svdquant_fp8_fused_passes.py
+          - python-version: "3.12"
+            shard: 2
+            files: |
+              quantization/test_ap_cli_replay_excl.py
+              quantization/test_ap_report_bind.py
+              quantization/test_ap_snapshot_bind.py
+              quantization/test_comp_quant_assert.py
+              quantization/test_mindiesd.py
+              quantization/test_observer_dump_throttle.py
+              quantization/test_plan_explain.py
+              quantization/test_plan_glob_re.py
+              quantization/test_svdquant_imports.py
+              quantization/test_svdquant_quantizer.py
+    env:
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/tests:${{ github.workspace }}/src
+    steps:
+      - name: Checkout code (for test files)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: 'pip'
+
+      - name: Install dependencies
+        id: install_deps
+        uses: ./.github/actions/install-cpu-deps
+        with:
+          einops: 'false'
+          accelerate: 'false'
+
+      - name: Verify cache_dit installation
+        id: verify
+        run: |
+          python -c "import cache_dit; print(f'cache_dit imported successfully, version: {cache_dit.__version__}')"
+          python -c "import torch; assert torch.version.cuda is None, f'Expected CPU-only torch, got {torch.__version__} with CUDA {torch.version.cuda}'"
+
+      - name: Run Quant CPU Tests shard ${{ matrix.shard }} (pytest)
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        env:
+          TEST_FILES: ${{ matrix.files }}
+        run: |
+          cd tests
+          failed_files=""
+          for test_file in $TEST_FILES; do
+            echo "::group::pytest $test_file"
+            status=0
+            pytest "$test_file" -v -s || status=$?
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::Quant CPU test failed: $test_file"
+              failed_files="$failed_files $test_file"
+            fi
+          done
+          if [ -n "$failed_files" ]; then
+            echo "Failed test files:$failed_files"
+            exit 1
+          fi
