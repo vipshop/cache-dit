@@ -1255,7 +1255,7 @@ def gc_tp_plans(
       if collective == "reduce_scatter" and mode == "svdq_w8a8":
         rows_need = max(128, ((batch_size * ((shape[0] + 1) // 2) + 127) // 128) * 128)
       elif collective == "reduce_scatter" and mode == "nvfp4":
-        rows_need = batch_size * ((shape[0] + 1) // 2)
+        rows_need = max(128, batch_size * ((shape[0] + 1) // 2))
       else:
         rows_need = shape[0]
       need_whole_bytes.append(rows_need * shape[1] * _MODE_SPECS[mode].elem_bytes)

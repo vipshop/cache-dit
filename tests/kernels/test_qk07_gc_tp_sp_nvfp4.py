@@ -165,6 +165,79 @@ def test_qk07_sp_nvfp4_ag_pack_bytes_and_fake_ops() -> None:
         bad_call()
 
 
+def test_qk07_sp_nvfp4_rs_arena_rows_floor() -> None:
+  from contextlib import ExitStack
+  from types import SimpleNamespace
+  from unittest import mock
+
+  class _FakePlan:
+
+    def __init__(self, seen: list[int]) -> None:
+      self._seen = seen
+
+    def max_workspace_capacity_bytes(self, tp_size: int) -> int:
+      return 12 << 20
+
+    def workspace_bytes(self, whole_bytes: int, tp_size: int, include_flashinfer: bool) -> int:
+      self._seen.append(whole_bytes)
+      return max(16, whole_bytes)
+
+    def __call__(self, *args: object) -> object:
+      return object()
+
+  class _FakeIpc:
+
+    class _Workspace:
+
+      def ensure_rs_send_scratch(self) -> None:
+        return None
+
+    def __init__(self) -> None:
+      self.workspace = self._Workspace()
+
+    def close(self, plan_ids: object = None) -> None:
+      return None
+
+  class _FakeGroup:
+
+    def size(self) -> int:
+      return 2
+
+    def rank(self) -> int:
+      return 0
+
+  def arena_rows(m: int, batch_size: int, collective: str) -> int:
+    seen: list[int] = []
+    fake_ops = SimpleNamespace(gc_tp_fp8_plan=_FakePlan(seen))
+    request = ((m, 1024, 1024), "nvfp4", None, collective, batch_size)
+    with ExitStack() as stack:
+      stack.enter_context(
+        mock.patch.object(gc_tp_mod, "_negotiate_group", return_value=(fake_ops, None)))
+      stack.enter_context(
+        mock.patch.object(gc_tp_mod,
+                          "_negotiate_schedule_k",
+                          side_effect=lambda group, size, pads: list(pads)))
+      stack.enter_context(mock.patch.object(gc_tp_mod, "_first_group_error", return_value=None))
+      stack.enter_context(
+        mock.patch.object(gc_tp_mod, "_open_ipc_workspace", return_value=_FakeIpc()))
+      with gc_tp_mod.gc_tp_plans(_FakeGroup(), [request]) as plan_ids:
+        created = list(plan_ids)
+    for plan_id in created:
+      gc_tp_mod._plans.pop(plan_id, None)
+      gc_tp_mod._plan_ranks.pop(plan_id, None)
+    assert len(seen) == 1 and seen[0] % 2048 == 0
+    return seen[0] // 2048
+
+  # Tiny M floor to one 128-row aligned slice; larger M are not rounded up.
+  assert arena_rows(3, 1, "reduce_scatter") == 128
+  assert arena_rows(3, 2, "reduce_scatter") == 128
+  assert arena_rows(129, 1, "reduce_scatter") == 128
+  assert arena_rows(500, 1, "reduce_scatter") == 250
+  assert arena_rows(257, 1, "reduce_scatter") == 129
+  # AllReduce arena rows stay M: the floor is scoped to ReduceScatter arenas.
+  assert arena_rows(3, 1, "all_reduce") == 3
+
+
 # 2-GPU SM120 integration suite.
 
 

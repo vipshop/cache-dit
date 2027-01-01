@@ -1131,3 +1131,79 @@ def test_qk07_sp_nvfp4_rs_row_plans():
       m0, m1 = (m + 1) // 2, m // 2
       assert sum(local0) == batch_size * m0 and sum(peer0) == batch_size * m1
       assert all(r % 128 == 0 for r in local0[:-1]) and all(r % 128 == 0 for r in peer0[:-1])
+
+
+def test_qk07_sp_nvfp4_rs_arena_rows_floor():
+  from contextlib import ExitStack
+  from types import SimpleNamespace
+  from unittest import mock
+
+  from cache_dit.kernels import gc_tp as gc_tp_mod
+
+  class _FakePlan:
+
+    def __init__(self, seen):
+      self._seen = seen
+
+    def max_workspace_capacity_bytes(self, tp_size):
+      return 12 << 20
+
+    def workspace_bytes(self, whole_bytes, tp_size, include_flashinfer):
+      self._seen.append(whole_bytes)
+      return max(16, whole_bytes)
+
+    def __call__(self, *args):
+      return object()
+
+  class _FakeWorkspace:
+
+    def ensure_rs_send_scratch(self):
+      return None
+
+  class _FakeIpc:
+
+    def __init__(self):
+      self.workspace = _FakeWorkspace()
+
+    def close(self, plan_ids=None):
+      return None
+
+  class _FakeGroup:
+
+    def size(self):
+      return 2
+
+    def rank(self):
+      return 0
+
+  def arena_whole_bytes(m, batch_size, collective="reduce_scatter"):
+    seen = []
+    fake_ops = SimpleNamespace(gc_tp_fp8_plan=_FakePlan(seen))
+    request = ((m, 1024, 1024), "nvfp4", None, collective, batch_size)
+    with ExitStack() as stack:
+      stack.enter_context(
+        mock.patch.object(gc_tp_mod, "_negotiate_group", return_value=(fake_ops, None)))
+      stack.enter_context(
+        mock.patch.object(gc_tp_mod,
+                          "_negotiate_schedule_k",
+                          side_effect=lambda group, size, pads: list(pads)))
+      stack.enter_context(mock.patch.object(gc_tp_mod, "_first_group_error", return_value=None))
+      stack.enter_context(
+        mock.patch.object(gc_tp_mod, "_open_ipc_workspace", return_value=_FakeIpc()))
+      with gc_tp_mod.gc_tp_plans(_FakeGroup(), [request]) as plan_ids:
+        created = list(plan_ids)
+    for plan_id in created:
+      gc_tp_mod._plans.pop(plan_id, None)
+      gc_tp_mod._plan_ranks.pop(plan_id, None)
+    assert len(seen) == 1
+    return seen[0]
+
+  # ReduceScatter arena must cover at least one 128-row aligned slice for tiny M.
+  assert arena_whole_bytes(3, 1) == 128 * 1024 * 2
+  assert arena_whole_bytes(3, 2) == 128 * 1024 * 2
+  assert arena_whole_bytes(129, 1) == 128 * 1024 * 2
+  # M=500 (250 rows per rank) and M=257 (129 rows) sit above the floor and are not rounded up.
+  assert arena_whole_bytes(500, 1) == 250 * 1024 * 2
+  assert arena_whole_bytes(257, 1) == 129 * 1024 * 2
+  # AllReduce arena rows stay M: the 128-row floor is scoped to ReduceScatter arenas.
+  assert arena_whole_bytes(3, 1, collective="all_reduce") == 3 * 1024 * 2
