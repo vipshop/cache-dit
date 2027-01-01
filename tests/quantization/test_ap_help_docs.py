@@ -207,3 +207,18 @@ def test_worktree_skill_docs_list_auto_precision_and_keep_valid_frontmatter():
   frontmatter = skill.split("---\n", 2)[1]
   metadata = yaml.safe_load(frontmatter)
   assert isinstance(metadata, dict) and metadata.get("name")
+
+
+def test_auto_precision_docs_and_help_do_not_claim_single_gpu_only():
+  cli_md = (REPO_ROOT / "docs/user_guide/CLI.md").read_text(encoding="utf-8")
+  cli_row = next(line for line in cli_md.splitlines() if line.startswith("| `auto_precision` |"))
+  assert "single gpu" not in cli_row.lower()
+  assert "单卡" not in cli_row
+  help_text = get_base_args(parse=False).format_help()
+  assert "single gpu" not in help_text.lower()
+  options = (REPO_ROOT / ".agents/skills/cache-dit-generate-cli/references/options.md").read_text(
+    encoding="utf-8")
+  options_row = next(line for line in options.splitlines()
+                     if line.startswith("| `auto_precision` |"))
+  assert "single gpu" not in options_row.lower()
+  assert "单卡" not in options_row
