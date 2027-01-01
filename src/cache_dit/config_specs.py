@@ -470,6 +470,7 @@ SVDQ_PARAM_SPECS: Dict[str, Caster] = {
   "few_shot_auto_compile": _as_bool,
   "fused_mlp": _as_bool,
   "svd_refine_iters": int,
+  "nvfp4_residual_scale_search": _one_of(("default", "4o6")),
   "packed_a4_stages": int,
   "packed_a4_inner_group": int,
   "calibration_spans_path": _optional(str),

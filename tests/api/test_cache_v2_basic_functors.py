@@ -877,3 +877,47 @@ def test_evaluate_auto_precision_plans_baselines_nonfinite_and_errors(
     }],
                                   inputs,
                                   quant_type="nvfp4")
+
+
+def test_fp4_fused_producer_source_contract():
+  """The fused NVFP4 producer dispatch and padding ownership stay pinned."""
+
+  from pathlib import Path
+
+  import cache_dit
+
+  source_path = Path(cache_dit.__file__).resolve().parents[2] / "csrc" / "kernels" / "fp4"
+  source = (source_path / "quantize.cu").read_text(encoding="utf-8")
+  whitelist = (3072, 4096, 6144, 8192, 9216, 12288, 15360)
+  for cols in whitelist:
+    assert source.count(f"case {cols}:") >= 2, f"missing fused dispatch for K={cols}"
+  assert "cudaMemsetAsync(" not in source
+  assert source.count("zero_padding_row_scales(") >= 3
+
+
+def test_fp4_quantize_metadata_covers_fused_columns():
+  """Python metadata for every fused column matches the native contract."""
+
+  from torch._subclasses.fake_tensor import FakeTensorMode
+
+  from cache_dit.kernels.fp4 import fp4_quantize
+  from cache_dit.kernels.fp4 import fp4_quantize_swiglu
+
+  with FakeTensorMode():
+    for cols in (3072, 4096, 6144, 8192, 9216, 12288, 15360, 1024):
+      rows = 129
+      activation = torch.empty((rows, cols), dtype=torch.bfloat16, device="cuda")
+      qdata, scales, global_scales = fp4_quantize(activation, level1=True)
+      assert qdata.shape == (rows, cols // 2)
+      assert qdata.dtype == torch.float4_e2m1fn_x2
+      assert scales.shape == ((rows + 127) // 128 * 32, cols // 64 * 16)
+      assert scales.dtype == torch.float8_e4m3fn
+      assert global_scales.shape == (rows, )
+      assert global_scales.dtype == torch.float32
+    value = torch.empty((11, 3072), dtype=torch.bfloat16, device="cuda")
+    gate = torch.empty((11, 3072), dtype=torch.bfloat16, device="cuda")
+    for result in (fp4_quantize_swiglu(value,
+                                       gate), fp4_quantize_swiglu(torch.cat((value, gate), dim=1))):
+      assert result[0].shape == (11, 1536)
+      assert result[1].shape == (32, 768)
+      assert result[2].shape == (11, )

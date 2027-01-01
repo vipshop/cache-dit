@@ -312,13 +312,25 @@ def _restore_fused_mlp_forwards(module: torch.nn.Module) -> int:
 
 
 def dequantize_native_weights(module: torch.nn.Module) -> int:
-  """Replace native FP8/NVFP4 modules with dense bf16 ``nn.Linear`` layers."""
+  """Replace native FP8/NVFP4 modules with dense bf16 ``nn.Linear`` layers.
+
+  The original packed buffers are captured on ``module`` so
+  :func:`requantize_native_shards` can slice them directly after the native TP plan shards the
+  dense weights, avoiding a second local quantization.
+
+  :param module: Transformer whose native quantized layers should be densified.
+  :returns: Number of replaced modules.
+  """
   from .fp4.linear import NVFP4Linear
   from .fp8.linear import QW8A8Linear
   from ..distributed.tensor_parallel.sharding import replace_submodule
+  from .native_shard import _capture_packed_source
+  from .native_shard import _store_packed_sources
 
   _restore_fused_mlp_forwards(module)
+  _store_packed_sources(module, {})
   replaced = 0
+  records = {}
   for name, child in list(module.named_modules()):
     if not name or not isinstance(child, (QW8A8Linear, NVFP4Linear)):
       continue
@@ -337,10 +349,16 @@ def dequantize_native_weights(module: torch.nn.Module) -> int:
     is_fp8 = isinstance(child, QW8A8Linear)
     weight_only = bool(getattr(child, "weight_only", False))
     kind = ("fp8" if is_fp8 else "fp4") + ("_wo" if weight_only else "")
+    mode = child.mode if is_fp8 and not weight_only else None
     dense._cache_dit_native_kind = kind
-    dense._cache_dit_native_mode = child.mode if is_fp8 and not weight_only else None
+    dense._cache_dit_native_mode = mode
+    if not isinstance(child, TpShardLinearMixin):
+      source = _capture_packed_source(child, kind, mode)
+      if source is not None:
+        records[name] = source
     replace_submodule(module, name, dense)
     replaced += 1
+  _store_packed_sources(module, records)
   return replaced
 
 
@@ -355,8 +373,31 @@ def reject_tp_sp_per_tensor_fp8(layer: torch.nn.Module, mode: str) -> None:
     validate_tp_compatibility(tp_sequence_parallel=True, quant_type="float8_per_tensor")
 
 
+def _is_fused_tp_layer(layer: torch.nn.Module) -> bool:
+  """Return whether a native TP wrapper represents a fused or multi-block projection.
+
+  :param layer: Candidate ``TensorParallelLinear`` wrapper.
+  :returns: ``True`` when the wrapper merges multiple projections or packed blocks.
+  """
+  shard_spec = getattr(layer, "shard_spec", None)
+  if tuple(getattr(shard_spec, "packed_blocks", (1, ))) != (1, ):
+    return True
+  if len(getattr(layer, "_source_layer_names", ())) > 1:
+    return True
+  return hasattr(layer, "_source_out_features")
+
+
 def requantize_native_shards(module: torch.nn.Module) -> int:
-  """Re-quantize rank-local bf16 shards of densified native FP8/NVFP4 layers."""
+  """Re-quantize rank-local bf16 shards of densified native FP8/NVFP4 layers.
+
+  Layers captured by :func:`dequantize_native_weights` reuse their original packed buffers by
+  direct slicing when the TP split is lossless; unsupported shapes fall back to local
+  re-quantization with one aggregated warning.
+
+  :param module: Transformer whose layers were passed through
+    :func:`dequantize_native_weights` and then sharded by the native TP plan.
+  :returns: Number of re-quantized modules.
+  """
   from .fp4.linear import NVFP4Linear
   from .fp4.linear import NVFP4WeightOnlyLinear
   from .fp4.passes import apply_fused_mlp_passes as apply_fp4_fused_mlp_passes
@@ -365,12 +406,27 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
   from .fp8.passes import apply_fused_mlp_passes as apply_fp8_fused_mlp_passes
   from ..distributed.tensor_parallel.layers import TensorParallelLinear
   from ..distributed.tensor_parallel.sharding import replace_submodule
+  from .native_shard import _build_packed_module
+  from .native_shard import _FALLBACK_FUSED
+  from .native_shard import _FALLBACK_MISSING_RECORD
+  from .native_shard import _FALLBACK_UNSUPPORTED
+  from .native_shard import _FALLBACK_WEIGHT_MISMATCH
+  from .native_shard import _packed_local_matches_dense
+  from .native_shard import _SLICE_COLUMN
+  from .native_shard import _SLICE_FULL
+  from .native_shard import _SLICE_REPLICATE
+  from .native_shard import _SLICE_ROW
+  from .native_shard import _slice_packed_tensors
+  from .native_shard import _take_packed_sources
+  from .native_shard import _warn_packed_fallback
 
   replaced = 0
   sharded = False
   config = getattr(module, "_quantize_config", None)
   weight_scale_search = ((config.get_fp4_kwargs().get("weight_scale_search", "rtn")
                           if config is not None and hasattr(config, "get_fp4_kwargs") else "rtn"))
+  records = _take_packed_sources(module)
+  fallback_reasons: dict[str, list[str]] = {}
   for name, child in list(module.named_modules()):
     kind = getattr(child, "_cache_dit_native_kind", None) if name else None
     if kind is None:
@@ -379,16 +435,66 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
     if kind == "fp8":
       reject_tp_sp_per_tensor_fp8(child, child._cache_dit_native_mode)
     source = child.linear if is_tp else child
-    if kind == "fp8":
-      quantized = QW8A8Linear.from_linear(source, child._cache_dit_native_mode)
-    elif kind == "fp8_wo":
-      quantized = QW8A16Linear.from_linear(source)
-    elif kind == "fp4":
-      quantized = NVFP4Linear.from_linear(source, weight_scale_search=weight_scale_search)
-    elif kind == "fp4_wo":
-      quantized = NVFP4WeightOnlyLinear.from_linear(source, weight_scale_search=weight_scale_search)
-    else:
-      raise ValueError(f"Unknown native quantization kind {kind!r} at {name!r}.")
+    quantized = None
+    fallback_reason = None
+    record = records.get(name)
+    if record is not None:
+      mode = getattr(child, "_cache_dit_native_mode", None)
+      if record.kind != kind or (kind == "fp8" and record.mode != mode):
+        fallback_reason = _FALLBACK_UNSUPPORTED
+      else:
+        if is_tp:
+          if _is_fused_tp_layer(child):
+            fallback_reason = _FALLBACK_FUSED
+          else:
+            slice_mode = {
+              "colwise": _SLICE_COLUMN,
+              "rowwise": _SLICE_ROW,
+              "replicate": _SLICE_REPLICATE,
+            }.get(child.shard_spec.mode)
+            tp_size, tp_rank = child.runtime.tp_size, child.runtime.tp_rank
+            if slice_mode is None:
+              fallback_reason = _FALLBACK_UNSUPPORTED
+        else:
+          slice_mode = _SLICE_FULL
+          tp_size, tp_rank = 1, 0
+        if fallback_reason is None:
+          local_out, local_in = source.weight.shape
+          local, reason = _slice_packed_tensors(record,
+                                                slice_mode=slice_mode,
+                                                tp_size=tp_size,
+                                                tp_rank=tp_rank,
+                                                local_out=local_out,
+                                                local_in=local_in)
+          if local is None:
+            fallback_reason = reason
+          elif not _packed_local_matches_dense(record, local, source.weight):
+            fallback_reason = _FALLBACK_WEIGHT_MISMATCH
+          else:
+            quantized = _build_packed_module(record,
+                                             local,
+                                             source_bias=getattr(source, "bias", None),
+                                             device=source.weight.device,
+                                             shard_spec=None)
+            if quantized is None:
+              fallback_reason = _FALLBACK_UNSUPPORTED
+    elif records:
+      fallback_reason = (_FALLBACK_FUSED
+                         if is_tp and _is_fused_tp_layer(child) else _FALLBACK_MISSING_RECORD)
+    if quantized is None:
+      if fallback_reason is not None:
+        fallback_reasons.setdefault(fallback_reason, []).append(name)
+      if kind == "fp8":
+        quantized = QW8A8Linear.from_linear(source, child._cache_dit_native_mode)
+      elif kind == "fp8_wo":
+        quantized = QW8A16Linear.from_linear(source)
+      elif kind == "fp4":
+        quantized = NVFP4Linear.from_linear(source, weight_scale_search=weight_scale_search)
+      elif kind == "fp4_wo":
+        quantized = NVFP4WeightOnlyLinear.from_linear(source,
+                                                      weight_scale_search=weight_scale_search)
+      else:
+        raise ValueError(f"Unknown native quantization kind {kind!r} at {name!r}.")
     if is_tp:
       child.replace_local_linear(quantized)
       delattr(child, "_cache_dit_native_kind")
@@ -399,6 +505,7 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
     replace_submodule(module, name, quantized)
     replaced += 1
 
+  _warn_packed_fallback(fallback_reasons)
   if config is not None and config.fp8_fused_mlp:
     module._fp8_fused_mlp_targets = apply_fp8_fused_mlp_passes(module)
   # TODO(tp-sp): support TP-sharded native NVFP4 layers in requantize_native_shards fp4_fused_mlp.

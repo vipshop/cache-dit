@@ -41,7 +41,7 @@ VAE quantization is not available:
 | Option | Meaning |
 |:---|:---|
 | `--quantize-config "float8_per_row,text:float8_wo"` | Generic options: a bare or `quant_type=` transformer type (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`\|`mindiesd`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback` (legacy PyTorch DTensor TP fallback; native zero-DTensor TP ignores it), `exclude_layers` (`+`-separated), `precision_plan` (`pattern1:type1+pattern2:type2`, see [Precision Plan](#hybrid-precision-plan)), `observer` (`true`/`false` or `enabled=true+json_path=./obs.json+max_steps=1+keep_refs_on_gpu=false`), `fp4_kwargs` (`weight_scale_search=rtn\|4o6`, native NVFP4 offline weight packing), `auto_precision` (`policy=fixed_role` or `policy=replay`, see [Automatic Mixed-Precision Plan](#automatic-mixed-precision-plan-auto_precision-v1)), `text:`/`text_encoder:` (a text encoder type, or `true` to reuse the transformer type), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. Because `,` separates top-level entries, inner plan/observer separators are `+` and `:`/`=`, never `,`. |
-| `--svdq-config "k=v,k=v"` | SVDQuant options for an `svdq_*` type; the keys are the `svdq_kwargs` fields (`smooth_strategy`, `calibrate_precision`, `runtime_kernel`, `lora_layout`, `few_shot_*`, `packed_a4_*`, ...). Layerwise enable, placement and transfer options belong to `--offload-config 'svdq,...'`. |
+| `--svdq-config "k=v,k=v"` | SVDQuant options for an `svdq_*` type; the keys are the `svdq_kwargs` fields (`smooth_strategy`, `calibrate_precision`, `runtime_kernel`, `lora_layout`, `few_shot_*`, `packed_a4_*`, `svd_refine_iters`, `nvfp4_residual_scale_search`, ...). Layerwise enable, placement and transfer options belong to `--offload-config 'svdq,...'`. |
 
 Convenience aliases: `float8` / `fp8` expand to `float8_per_row`; append `torchao` or `cache_dit`
 to pick the backend (`float8,cache_dit`, `nvfp4,cache_dit`); `SVDQ,rank=32` expands to
@@ -1928,6 +1928,22 @@ quant_config = QuantizeConfig(
   serialize_to="./FLUX.2-klein-4B-svdq-nvfp4/",
   svdq_kwargs={
     "svd_refine_iters": 1,
+  },
+)
+pipe.transformer = cache_dit.quantize(pipe.transformer, quant_config)
+```
+
+<span style="color:green;">nvfp4_residual_scale_search</span> (default <span style="color:green;">default</span>) selects the offline block-scale packing of the NVFP4 residual weight. `default` keeps the original per-16 round-to-nearest scales (`channel = row_amax / (448 * 6)`), so existing checkpoints and behavior stay bit-identical. `4o6` mirrors the native NVFP4 Four Over Six search (see [NVFP4 Weight Scale Search](#nvfp4-weight-scale-search)): the channel scale uses a `6 * 256` denominator and each 16-value block takes the lower-MSE E4M3 block scale between `M=6` (`block_amax / 6`) and `M=4` (`block_amax / 4`). Only the packed residual scales change; the smooth factors, the low-rank branch, the runtime GEMM/LoRA kernels and the checkpoint schema stay untouched.
+
+Measured on FLUX.1-dev (`svdq_nvfp4_r32_dq`, 494 quantized linears, fixed 2 prompts x 5 timesteps, single-step velocity relative L2 against BF16): `default` `0.08554` to `4o6` `0.08296` (**-3.02%** mean; -3.95% / -1.84% per prompt). Offline quantization time grows from ~9.0s to ~20.1s (2.2x), while per-forward latency is unchanged (0.08066s vs 0.08066s measured interleaved, +0.0015%). The velocity gain is below the 5% adoption bar, so `default` remains the default and `4o6` is an opt-in accuracy/research knob. The option is only valid for NVFP4 SVDQuant types (other SVDQ precisions reject a non-default value) and is available through `--svdq-config nvfp4_residual_scale_search=4o6`.
+
+```python
+quant_config = QuantizeConfig(
+  quant_type="svdq_nvfp4_r32",
+  calibrate_fn=calibrate_fn,
+  serialize_to="./FLUX.2-klein-4B-svdq-nvfp4/",
+  svdq_kwargs={
+    "nvfp4_residual_scale_search": "4o6",
   },
 )
 pipe.transformer = cache_dit.quantize(pipe.transformer, quant_config)
