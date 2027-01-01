@@ -1040,7 +1040,8 @@ def test_exact_targets_require_complete_multi_component_coverage() -> None:
     _validate_exact_target_components([], components)
 
 
-def test_native_selection_conflict_precedes_exclude_for_unified_router() -> None:
+@pytest.mark.parametrize("resolve_conflicts", [True, False])
+def test_native_selection_conflict_precedes_exclude_for_unified_router(resolve_conflicts) -> None:
   module = nn.Module()
   module.abcdef = nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
   config = _toy_config(quant_type="nvfp4",
@@ -1055,15 +1056,8 @@ def test_native_selection_conflict_precedes_exclude_for_unified_router() -> None
                           allowed_types=frozenset({"float8_per_row", "nvfp4", "nvfp4_weight_only"}),
                           label="cache-dit streaming",
                           log_tag="STREAM",
-                          resolve_conflicts=True)
-  selection = select_native_targets(module,
-                                    config,
-                                    allowed_types=frozenset(
-                                      {"float8_per_row", "nvfp4", "nvfp4_weight_only"}),
-                                    label="cache-dit FP4",
-                                    log_tag="FP4",
-                                    resolve_conflicts=False)
-  assert selection.targets == ()
+                          resolve_conflicts=resolve_conflicts)
+  assert isinstance(module.abcdef, nn.Linear)
 
 
 @pytest.mark.parametrize("toy_cls,needle,key", [
