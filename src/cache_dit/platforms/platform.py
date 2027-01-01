@@ -1,7 +1,8 @@
 # Adapted from: https://github.com/vllm-project/vllm/tree/main/vllm/platforms
-import torch
 from abc import ABC
 from typing import Union
+
+import torch
 
 CUDA_ALIKE_DEVICE_TYPES = ("cuda", "musa")
 
@@ -93,6 +94,21 @@ class BasePlatform(ABC):
   @staticmethod
   def get_device_capability(*args, **kwargs):
     raise NotImplementedError
+
+  @classmethod
+  def supports_flash_attention(cls) -> bool:
+    """Whether a CUDA-alike FlashAttention provider is available."""
+    return cls.device_type == "cuda"
+
+  @classmethod
+  def supports_mixed_dtype_mm(cls) -> bool:
+    """Whether ``torch.mm`` accepts mixed input dtypes with ``out_dtype``."""
+    return cls.device_type == "cuda"
+
+  @classmethod
+  def supports_packed_nvfp4(cls) -> bool:
+    """Whether the packed NVFP4/FlashInfer path is available."""
+    return cls.device_type == "cuda"
 
 
 class CpuPlatform(BasePlatform):

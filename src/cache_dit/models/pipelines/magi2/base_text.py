@@ -32,6 +32,7 @@ import torch
 import torch.nn as nn
 from PIL import Image
 
+from ....platforms import current_platform, is_cuda_alike_device
 from .base_references import MAX_REFERENCE_SECONDS, ffmpeg_exe, load_image, media_seconds, video_size
 
 # The conditioning text format, verbatim: changing (or translating) it changes the features.
@@ -130,7 +131,8 @@ def _reference_sdpa_backend(device: torch.device):
   by a few percent, so the choice is pinned for the duration of one encode.
   """
 
-  if device.type != "cuda":
+  if (not current_platform.is_cuda_alike() or not is_cuda_alike_device(device)
+      or not hasattr(torch.backends, "cuda")):
     yield
     return
   enabled = torch.backends.cuda.cudnn_sdp_enabled()

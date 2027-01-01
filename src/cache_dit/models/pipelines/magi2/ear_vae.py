@@ -192,11 +192,12 @@ class RotaryEmbedding(nn.Module):
     inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
     self.register_buffer("inv_freq", inv_freq)
 
-  @torch.amp.autocast("cuda", enabled=False)
   def forward_from_seq_len(self, seq_len):
-    t = torch.arange(seq_len, device=self.inv_freq.device).to(torch.float32)
-    freqs = torch.einsum("i , j -> i j", t, self.inv_freq)
-    return torch.cat((freqs, freqs), dim=-1)
+    device_type = self.inv_freq.device.type
+    with torch.amp.autocast(device_type=device_type, enabled=False):
+      t = torch.arange(seq_len, device=self.inv_freq.device).to(torch.float32)
+      freqs = torch.einsum("i , j -> i j", t, self.inv_freq)
+      return torch.cat((freqs, freqs), dim=-1)
 
 
 def rotate_half(x):
@@ -205,8 +206,12 @@ def rotate_half(x):
   return torch.cat((-x2, x1), dim=-1)
 
 
-@torch.amp.autocast("cuda", enabled=False)
 def apply_rotary_pos_emb(t, freqs):
+  with torch.amp.autocast(device_type=t.device.type, enabled=False):
+    return _apply_rotary_pos_emb(t, freqs)
+
+
+def _apply_rotary_pos_emb(t, freqs):
   out_dtype = t.dtype
 
   # cast to float32 if necessary for numerical stability

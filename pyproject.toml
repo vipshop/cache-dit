@@ -102,7 +102,7 @@ core = [
 
 musa = [
     "cache-dit[core]",
-    "torchada>=0.1.122",
+    "torchada>=0.1.126",
 ]
 
 all = [
