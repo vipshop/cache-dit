@@ -159,7 +159,7 @@ def test_mixed_skips_emit_single_aggregated_warning(overlap_env) -> None:
   assert len(overlap_env.warnings) == 1
   message = overlap_env.warnings[0]
   assert "covers 2/7 collective TP layers" in message
-  assert "1 quantized overlapped" in message
+  assert "1 quantized overlapped, 1 non-quantized overlapped" in message
   assert "4 quantized skipped" in message
   assert "collective_unsupported=2" in message
   assert "missing_tp_overlap_spec=1" in message
@@ -379,3 +379,50 @@ def test_inner_is_quantized_detects_supported_backends() -> None:
   ]
   for layer in real_layers:
     assert tp_overlap_mod._inner_is_quantized(layer), type(layer).__name__
+
+
+def test_zero_match_group_is_included_in_coverage_warning(overlap_env) -> None:
+  group_a, group_b = object(), object()
+  model = _Toy(
+    a_ar=_ar_layer(_quantized_inner(_nvfp4_spec_fn), group=group_a),
+    b_missing_1=_ar_layer(_quantized_inner(), group=group_b),
+    b_missing_2=_ar_layer(_quantized_inner(), group=group_b),
+  )
+  sessions = tp_overlap_mod.enable_tp_overlap([model])
+  assert len(sessions) == 1
+  assert len(overlap_env.warnings) == 1
+  message = overlap_env.warnings[0]
+  assert "covers 1/3 collective TP layers" in message
+  assert "1 quantized overlapped, 0 non-quantized overlapped" in message
+  assert "2 quantized skipped" in message
+  assert "missing_tp_overlap_spec=2" in message
+  assert "0 non-quantized skipped" in message
+  assert "b_missing_1 (missing_tp_overlap_spec)" in message
+  assert "b_missing_2 (missing_tp_overlap_spec)" in message
+  assert "a_ar (" not in message
+  tp_overlap_mod.release_tp_overlap(model)
+
+
+def test_scan_warning_counts_skipped_only_groups(overlap_env) -> None:
+  group_a, group_b = object(), object()
+  model = _Toy(
+    a_rs=_rs_layer(_quantized_inner(_nvfp4_spec_fn), group=group_a),
+    b_missing_1=_ar_layer(_quantized_inner(), group=group_b),
+    b_missing_2=_ar_layer(_quantized_inner(), group=group_b),
+  )
+  scan = tp_overlap_mod._OverlapScan()
+  groups = tp_overlap_mod._collect_entries([model], scan=scan)
+  assert groups == {}
+  assert len(scan.all_coverages()) == 2
+  message = tp_overlap_mod._coverage_warning_message(scan.all_coverages())
+  assert message is not None
+  assert "covers 0/3 collective TP layers" in message
+  assert "0 quantized overlapped, 0 non-quantized overlapped" in message
+  assert "3 quantized skipped" in message
+  assert "collective_unsupported=1" in message
+  assert "missing_tp_overlap_spec=2" in message
+  # No eligible entry means enable_tp_overlap/tp_overlap_context keep their fail-closed raise
+  # before any coverage warning can be emitted.
+  with pytest.raises(ValueError, match="none were found"):
+    tp_overlap_mod.enable_tp_overlap([model])
+  assert overlap_env.warnings == []

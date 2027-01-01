@@ -703,3 +703,51 @@ def test_qk02_tp_overlap_reenable_restarts_counts(monkeypatch) -> None:
   assert second is not first
   assert len(warnings) == 2 and warnings[1] == warnings[0]
   mod.release_tp_overlap(model)
+
+
+def test_qk02_tp_overlap_zero_match_group_reported(monkeypatch) -> None:
+  mod, opened, warnings = _qk02_env(monkeypatch)
+  group_a, group_b = object(), object()
+  a_ar = _qk02_ar(_qk02_quantized_inner(_qk02_nvfp4_spec))
+  a_ar.runtime.tp_group = group_a
+  b_missing_1 = _qk02_ar(_qk02_quantized_inner())
+  b_missing_1.runtime.tp_group = group_b
+  b_missing_2 = _qk02_ar(_qk02_quantized_inner())
+  b_missing_2.runtime.tp_group = group_b
+  model = _Qk02Toy(a_ar=a_ar, b_missing_1=b_missing_1, b_missing_2=b_missing_2)
+  sessions = mod.enable_tp_overlap([model])
+  assert len(sessions) == 1 and len(opened) == 1
+  assert len(warnings) == 1
+  message = warnings[0]
+  assert "covers 1/3 collective TP layers" in message
+  assert "1 quantized overlapped, 0 non-quantized overlapped" in message
+  assert "2 quantized skipped" in message
+  assert "missing_tp_overlap_spec=2" in message
+  assert "b_missing_1 (missing_tp_overlap_spec)" in message
+  assert "b_missing_2 (missing_tp_overlap_spec)" in message
+  mod.release_tp_overlap(model)
+
+
+def test_qk02_tp_overlap_scan_counts_skipped_only_groups(monkeypatch) -> None:
+  mod, _, warnings = _qk02_env(monkeypatch)
+  group_a, group_b = object(), object()
+  a_rs = _qk02_rs(_qk02_quantized_inner(_qk02_nvfp4_spec))
+  a_rs.runtime.tp_group = group_a
+  b_missing_1 = _qk02_ar(_qk02_quantized_inner())
+  b_missing_1.runtime.tp_group = group_b
+  b_missing_2 = _qk02_ar(_qk02_quantized_inner())
+  b_missing_2.runtime.tp_group = group_b
+  model = _Qk02Toy(a_rs=a_rs, b_missing_1=b_missing_1, b_missing_2=b_missing_2)
+  scan = mod._OverlapScan()
+  assert mod._collect_entries([model], scan=scan) == {}
+  assert len(scan.all_coverages()) == 2
+  message = mod._coverage_warning_message(scan.all_coverages())
+  assert message is not None
+  assert "covers 0/3 collective TP layers" in message
+  assert "0 quantized overlapped, 0 non-quantized overlapped" in message
+  assert "3 quantized skipped" in message
+  assert "collective_unsupported=1" in message
+  assert "missing_tp_overlap_spec=2" in message
+  with pytest.raises(ValueError, match="none were found"):
+    mod.enable_tp_overlap([model])
+  assert warnings == []

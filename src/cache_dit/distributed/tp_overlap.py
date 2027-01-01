@@ -88,6 +88,15 @@ class _OverlapScan:
     """
     return self.groups.setdefault(id(group), _GroupOverlapCoverage())
 
+  def all_coverages(self) -> list[_GroupOverlapCoverage]:
+    """Return every group coverage bucket created during this scan.
+
+    :returns: Coverage buckets in deterministic first-seen scan order, including groups whose
+        collective-bearing layers all skipped overlap (for example a second TP group with no
+        eligible entry).
+    """
+    return list(self.groups.values())
+
 
 def _inner_is_quantized(inner: torch.nn.Module | None) -> bool:
   """Return whether a TP layer's local linear runs a quantized or packed backend.
@@ -152,6 +161,7 @@ def _coverage_warning_message(coverages: Sequence[_GroupOverlapCoverage]) -> str
   collective = sum(coverage.collective_layers for coverage in coverages)
   overlapped = sum(coverage.overlapped_layers for coverage in coverages)
   overlapped_quantized = sum(coverage.overlapped_quantized for coverage in coverages)
+  overlapped_non_quantized = overlapped - overlapped_quantized
   skipped_non_quantized = sum(coverage.skipped_non_quantized for coverage in coverages)
   reasons: dict[str, list[str]] = {}
   for coverage in coverages:
@@ -164,7 +174,8 @@ def _coverage_warning_message(coverages: Sequence[_GroupOverlapCoverage]) -> str
   reason_text = ", ".join(f"{reason}={len(names)}" for reason, names in ordered)
   examples = [f"{name} ({reason})" for reason, names in ordered for name in sorted(names)][:3]
   return (f"TP overlap covers {overlapped}/{collective} collective TP layers "
-          f"({overlapped_quantized} quantized overlapped, {skipped_quantized} quantized skipped: "
+          f"({overlapped_quantized} quantized overlapped, {overlapped_non_quantized} "
+          f"non-quantized overlapped; {skipped_quantized} quantized skipped: "
           f"{reason_text}; {skipped_non_quantized} non-quantized skipped). "
           f"Examples: {', '.join(examples)}. Skipped quantized layers keep the default "
           "collective path: results remain correct, but overlap acceleration does not cover "
@@ -540,7 +551,7 @@ def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[GcTpSessi
     ]
   for transformer in transformers:
     transformer._cache_dit_tp_overlap_sessions = list(sessions)
-  message = _coverage_warning_message([scan.coverage_for(group) for group in groups])
+  message = _coverage_warning_message(scan.all_coverages())
   if message is not None:
     logger.warning(message)
   return sessions
@@ -650,6 +661,8 @@ def tp_overlap_context(
         if entry.spec[2:] == ("svdq_w8a8", "all_reduce"):
           by_planned.update({m: by_planned[(m + 127) // 128 * 128] for m in rows})
         detaches.append(entry.bind(by_planned))
+      # Only the active group's static plans are bound here, so coverage diagnostics stay scoped
+      # to that group rather than aggregating skipped layers from unrelated TP groups.
       message = _coverage_warning_message([scan.coverage_for(active_group)])
       if message is not None:
         logger.warning(message)
