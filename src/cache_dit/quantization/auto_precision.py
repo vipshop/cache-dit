@@ -74,8 +74,7 @@ _QKV_TOKENS = frozenset({
   "to_qkv",
   "qkv_proj",
 })
-_BLOCK_RE = re.compile(r"(?:^|\.)(?:single_transformer_blocks|double_blocks|transformer_blocks|"
-                       r"blocks|layers)\.(\d+)(?:\.|$)")
+_BLOCK_RE = re.compile(r"(?:^|\.)([A-Za-z0-9_]*(?:blocks|layers))\.(\d+)(?:\.|$)")
 _ROLE_PRIORITY = {"proj_out": 0, "attn_out": 0, "mlp": 1, "qkv": 2, "norm": 3, "other": 4}
 
 
@@ -954,6 +953,19 @@ def build_role_groups(module: nn.Module, records: dict[str, LayerMeta],
     if gate_proj_names:
       _make_group(f"{path or '<root>'}:mlp", "mlp", gate_proj_names)
       continue
+    w123_names = []
+    for attr in ("w1", "w2", "w3"):
+      name = f"{path}.{attr}" if path else attr
+      if name in remains:
+        w123_names.append(name)
+    if len(w123_names) == 3:
+      w1_dim = _child_dim(submodule, "w1")
+      w2_dim = _child_dim(submodule, "w2")
+      w3_dim = _child_dim(submodule, "w3")
+      if (w1_dim is not None and w2_dim is not None and w3_dim is not None and w3_dim == w1_dim
+          and w2_dim == (w1_dim[1], w1_dim[0])):
+        _make_group(f"{path or '<root>'}:mlp", "mlp", w123_names)
+        continue
     swiglu_names = []
     for attr in ("proj", "gate_layer", "out"):
       name = f"{path}.{attr}" if path else attr
@@ -996,9 +1008,11 @@ def build_role_groups(module: nn.Module, records: dict[str, LayerMeta],
     if full_name in assigned:
       continue
     leaf = records[full_name].leaf_name
+    owner = records[full_name].parent_path.rsplit(".", 1)[-1]
     if "norm" in leaf:
       role = "norm"
-    elif leaf in ("to_out", "to_add_out") or leaf.startswith("to_out."):
+    elif (leaf in ("to_out", "to_add_out") or leaf.startswith("to_out.")
+          or owner in ("to_out", "to_add_out")):
       role = "attn_out"
     elif leaf == "proj_out":
       role = "proj_out"
@@ -1108,7 +1122,7 @@ def _block_index(group: RoleGroup) -> int:
   for name in group.layer_names:
     match = _BLOCK_RE.search(name)
     if match is not None:
-      indices.append(int(match.group(1)))
+      indices.append(int(match.group(2)))
   return max(indices) if indices else -1
 
 

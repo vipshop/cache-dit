@@ -752,8 +752,11 @@ cache_dit.quantize(transformer, config)
 
 - Role groups are atomic allocation units: QKV projections (`to_q/to_k/to_v`,
   `add_q/k/v_proj`, `q_proj/k_proj/v_proj`), MLP blocks (`FeedForward` / SwiGLU /
-  GEGLU pairs, including FLUX `proj_mlp`+`proj_out` and FLUX.2 `linear_in`+`linear_out`
-  and `to_qkv_mlp_proj`+`to_out`), and single layers are never split across precisions.
+  GEGLU pairs or triples, including FLUX `proj_mlp`+`proj_out`, FLUX.2
+  `linear_in`+`linear_out` and `to_qkv_mlp_proj`+`to_out`, and HiDream-style
+  SwiGLU `w1`/`w2`/`w3` children of the same module), attention output
+  projections (`to_out` or a `to_out.0`/`to_add_out.0` ModuleList entry keep
+  the `attn_out` role), and single layers are never split across precisions.
 - `policy="observer"` runs the low-precision quantization first with a private
   `QuantizeObserver` session, calls `calibration_fn` (signature `module`/`model` or no
   args), scores each group by `sqrt(sum(sse) / sum(sref))`, and with the default
@@ -766,7 +769,12 @@ cache_dit.quantize(transformer, config)
   so use it as an offline planning step, not for benchmarks. Selected groups are
   re-quantized from those BF16 references.
 - `policy="fixed_role"` needs no calibration callback or observer; it selects late-block
-  groups first in a deterministic role order under the same budget. CLI/YAML configs
+  groups first in a deterministic role order under the same budget. Any dotted
+  container segment ending in `blocks` or `layers` (for example
+  `transformer_blocks`, `single_transformer_blocks`, `double_blocks`,
+  `single_stream_blocks`, `double_stream_blocks`, `joint_transformer_blocks`,
+  `vace_blocks`, `refiner_blocks`, `blocks` or `layers`) followed by a numeric
+  block index places its groups in that block order. CLI/YAML configs
   support `fixed_role` and `replay`; observer and gradient callbacks remain Python-only.
 - `budget_scope="eligible"` (the default) computes the budget from groups that can
   actually use the requested high precision. `budget_scope="total"` instead uses all
