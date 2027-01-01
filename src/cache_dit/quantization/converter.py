@@ -139,6 +139,16 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     "native FP8/NVFP4 quantization into multiple sharded safetensors files.",
   )
   parser.add_argument(
+    "--allow-non-persistent-buffers",
+    type=str,
+    default=None,
+    metavar="NAMES",
+    help="Comma-separated exact names of non-persistent buffers or tensor attributes (for "
+    "example 'time_text_embed.time_proj.freqs,pos_embed.freqs') that are deterministic "
+    "constructor constants computed from the component config in __init__; only valid with "
+    "--streaming. Unlisted non-persistent state still fails closed.",
+  )
+  parser.add_argument(
     "--streaming-output-shard-size",
     type=parse_byte_size,
     default=None,
@@ -335,6 +345,8 @@ def _resolve_streaming_args(args: argparse.Namespace, parser: argparse.ArgumentP
   """Validate streaming flags and resolve the output shard budget."""
 
   if not args.streaming:
+    if args.allow_non_persistent_buffers is not None:
+      parser.error("--allow-non-persistent-buffers requires --streaming.")
     if args.resume:
       parser.error("--resume requires --streaming.")
     if args.streaming_output_shard_size is not None:
@@ -342,6 +354,13 @@ def _resolve_streaming_args(args: argparse.Namespace, parser: argparse.ArgumentP
     if args.auto_precision_plan is not None:
       parser.error("--auto-precision-plan requires --streaming.")
     return
+  from .streaming.support import parse_non_persistent_buffer_names
+
+  try:
+    args.allow_non_persistent_buffers = parse_non_persistent_buffer_names(
+      args.allow_non_persistent_buffers)
+  except ValueError as exc:
+    parser.error(str(exc))
   if args.streaming_output_shard_size is None:
     args.streaming_output_shard_size = parse_byte_size("4GiB")
   if args.workflow is not None:

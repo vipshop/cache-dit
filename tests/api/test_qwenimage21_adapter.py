@@ -316,3 +316,346 @@ def test_cached_warmup_is_bit_exact():
 
   stats = cache_dit.summary(cached)
   assert stats[0].accumulated_executed_steps == 4
+
+
+def _stream_nonpersist_toy():
+  import math
+
+  import torch
+  from torch import nn
+
+  class _Toy(nn.Module):
+
+    def __init__(self, dim: int = 16) -> None:
+      super().__init__()
+      self.proj = nn.Linear(dim, dim, bias=True)
+      freqs = torch.exp(-math.log(10000.0) * torch.arange(0, 8, dtype=torch.float32) / 8)
+      self.register_buffer("freqs", freqs, persistent=False)
+      self.register_buffer("extra_rope", torch.arange(1, 5, dtype=torch.float32), persistent=False)
+
+    @classmethod
+    def from_config(cls, config=None):
+      del config
+      return cls()
+
+    @classmethod
+    def load_config(cls, path):
+      del path
+      return {}
+
+    def save_config(self, path):
+      from pathlib import Path
+
+      Path(path).mkdir(parents=True, exist_ok=True)
+      (Path(path) / "config.json").write_text("{}", encoding="utf-8")
+
+  return _Toy
+
+
+def test_streaming_allow_nonpersistent_flag_parsing(tmp_path, monkeypatch, capsys):
+  from cache_dit.quantization import converter
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *a, **k: True))
+  root = tmp_path / "model"
+  root.mkdir()
+  base = [
+    str(root),
+    "--save-dir",
+    str(root),
+    "--quantize-config",
+    "float8_per_row,backend=cache_dit",
+  ]
+  assert converter._get_args(base).allow_non_persistent_buffers is None
+  args = converter._get_args(
+    base + ["--streaming", "--allow-non-persistent-buffers", "time_text_embed.time_proj.freqs"])
+  assert args.allow_non_persistent_buffers == ("time_text_embed.time_proj.freqs", )
+  args = converter._get_args(base + ["--streaming", "--allow-non-persistent-buffers", "a, b ,a"])
+  assert args.allow_non_persistent_buffers == ("a", "b")
+
+  with pytest.raises(SystemExit) as excinfo:
+    converter._get_args(base + ["--allow-non-persistent-buffers", "freqs"])
+  assert excinfo.value.code == 2
+  assert "--allow-non-persistent-buffers requires --streaming" in capsys.readouterr().err
+  with pytest.raises(SystemExit) as excinfo:
+    converter._get_args(base + ["--streaming", "--allow-non-persistent-buffers", "freqs,"])
+  assert excinfo.value.code == 2
+  assert "allow-non-persistent-buffers" in capsys.readouterr().err
+  with pytest.raises(SystemExit):
+    converter._get_args(["--help"])
+  assert "--allow-non-persistent-buffers" in capsys.readouterr().out
+
+
+def test_streaming_nonpersistent_allowlist_exact_and_default_fail_closed(
+  tmp_path,
+  monkeypatch,
+):
+  import torch
+  from safetensors.torch import save_file
+
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.streaming.binding import SourceWeightIndex, build_binding
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *a, **k: True))
+  toy_cls = _stream_nonpersist_toy()
+  component_dir = tmp_path / "component"
+  component_dir.mkdir()
+  save_file(
+    {
+      "proj.weight": torch.ones(16, 16, dtype=torch.bfloat16),
+      "proj.bias": torch.ones(16, dtype=torch.bfloat16),
+    },
+    str(component_dir / "model.safetensors"),
+  )
+  with torch.device("meta"):
+    shell = toy_cls()
+  shell = shell.to(torch.bfloat16)
+  index = SourceWeightIndex.load(component_dir)
+  config = QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False)
+
+  with pytest.raises(ValueError) as excinfo:
+    build_binding(component="transformer", shell=shell, config=config, source_index=index)
+  message = str(excinfo.value)
+  assert "non-persistent buffer" in message
+  assert "freqs" in message and "extra_rope" in message
+  assert "--allow-non-persistent-buffers" in message
+
+  with pytest.raises(ValueError) as excinfo:
+    build_binding(component="transformer",
+                  shell=shell,
+                  config=config,
+                  source_index=index,
+                  allow_non_persistent_buffers=("freqs", ))
+  assert "extra_rope" in str(excinfo.value)
+
+  binding = build_binding(component="transformer",
+                          shell=shell,
+                          config=config,
+                          source_index=index,
+                          allow_non_persistent_buffers=("freqs", "extra_rope"))
+  assert binding.allowed_non_persistent_buffers == ("freqs", "extra_rope")
+  assert not any("freqs" in key or "extra_rope" in key for key in binding.target_specs)
+
+  for bad_allow in (("time_text_embed.time_proj.freqs", ), ("freq", )):
+    with pytest.raises(ValueError) as excinfo:
+      build_binding(component="transformer",
+                    shell=shell,
+                    config=config,
+                    source_index=index,
+                    allow_non_persistent_buffers=bad_allow)
+    message = str(excinfo.value)
+    assert bad_allow[0] in message
+    assert "freqs" in message and "extra_rope" in message
+
+
+def test_streaming_constructor_buffer_manifest_roundtrip(tmp_path, monkeypatch):
+  from types import SimpleNamespace
+
+  import torch
+  from safetensors import safe_open
+  from safetensors.torch import save_file
+
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization import serialization
+  from cache_dit.quantization.streaming import runner as runner_module
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *a, **k: True))
+  toy_cls = _stream_nonpersist_toy()
+  component_dir = tmp_path / "component"
+  component_dir.mkdir()
+  save_file(
+    {
+      "proj.weight": torch.ones(16, 16, dtype=torch.bfloat16),
+      "proj.bias": torch.ones(16, dtype=torch.bfloat16),
+    },
+    str(component_dir / "model.safetensors"),
+  )
+  (component_dir / "config.json").write_text("{}", encoding="utf-8")
+  config = QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False)
+  info = runner_module._prepare_component(name="transformer",
+                                          cls=toy_cls,
+                                          component_dir=component_dir,
+                                          config=config,
+                                          allow_non_persistent_buffers=("freqs", "extra_rope"))
+  buffers = info["nonpersistent_buffers"]
+  assert set(buffers) == {"freqs", "extra_rope"}
+  reference = toy_cls()
+  for name in ("freqs", "extra_rope"):
+    assert buffers[name].device.type == "cpu"
+    assert torch.equal(buffers[name], getattr(reference, name))
+    assert bool(torch.isfinite(buffers[name]).all())
+
+  spec = runner_module._save_nonpersistent_buffers(component_dir, buffers)
+  assert spec == {
+    "weights": "buffers.safetensors",
+    "tensors": ["extra_rope", "freqs"],
+  }
+  with safe_open(str(component_dir / "buffers.safetensors"), framework="pt", device="cpu") as f:
+    assert set(f.keys()) == {"freqs", "extra_rope"}
+
+  binding = SimpleNamespace(jobs=(),
+                            native_layers={},
+                            storage_dtypes={},
+                            tp_plan=None,
+                            auto_precision=None)
+  journal = SimpleNamespace(files=[], output_bytes=0, digests={})
+  default_manifest = runner_module._component_manifest(component="transformer",
+                                                       class_ref="tests:Toy",
+                                                       config=config,
+                                                       binding=binding,
+                                                       journal=journal,
+                                                       shard_size_bytes=1024)
+  assert "nonpersistent_buffers" not in default_manifest
+  manifest = runner_module._component_manifest(component="transformer",
+                                               class_ref="tests:Toy",
+                                               config=config,
+                                               binding=binding,
+                                               journal=journal,
+                                               shard_size_bytes=1024,
+                                               nonpersistent_buffers=buffers)
+  assert manifest["nonpersistent_buffers"] == spec
+  assert set(manifest) - set(default_manifest) == {"nonpersistent_buffers"}
+
+  with torch.device("meta"):
+    meta_module = toy_cls()
+  assert meta_module.freqs.is_meta and meta_module.extra_rope.is_meta
+  serialization._load_nonpersistent_buffers(meta_module, component_dir, manifest)
+  for name in ("freqs", "extra_rope"):
+    restored = getattr(meta_module, name)
+    assert not restored.is_meta
+    assert restored.dtype == getattr(reference, name).dtype
+    assert torch.equal(restored, getattr(reference, name))
+
+
+def test_streaming_constructor_tensor_attribute_manifest_roundtrip(tmp_path, monkeypatch):
+  from types import SimpleNamespace
+
+  import torch
+  from torch import nn
+  from safetensors import safe_open
+  from safetensors.torch import save_file
+
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization import serialization
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.streaming import runner as runner_module
+  from cache_dit.quantization.streaming.binding import SourceWeightIndex, build_binding
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *a, **k: True))
+
+  class _AttrToy(nn.Module):
+
+    def __init__(self, dim: int = 16) -> None:
+      super().__init__()
+      self.proj = nn.Linear(dim, dim, bias=True)
+      angles = torch.arange(1, 9, dtype=torch.float32).reshape(2, 2, 2)
+      self.rope = [torch.polar(torch.ones_like(angles), angles * (index + 1)) for index in range(2)]
+
+    @classmethod
+    def from_config(cls, config=None):
+      del config
+      return cls()
+
+    @classmethod
+    def load_config(cls, path):
+      del path
+      return {}
+
+    def save_config(self, path):
+      from pathlib import Path
+
+      Path(path).mkdir(parents=True, exist_ok=True)
+      (Path(path) / "config.json").write_text("{}", encoding="utf-8")
+
+  component_dir = tmp_path / "component"
+  component_dir.mkdir()
+  save_file(
+    {
+      "proj.weight": torch.ones(16, 16, dtype=torch.bfloat16),
+      "proj.bias": torch.ones(16, dtype=torch.bfloat16),
+    },
+    str(component_dir / "model.safetensors"),
+  )
+  (component_dir / "config.json").write_text("{}", encoding="utf-8")
+  with torch.device("meta"):
+    shell = _AttrToy()
+  shell = shell.to(torch.bfloat16)
+  config = QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False)
+  index = SourceWeightIndex.load(component_dir)
+  with pytest.raises(ValueError) as excinfo:
+    build_binding(component="transformer", shell=shell, config=config, source_index=index)
+  message = str(excinfo.value)
+  assert "Streaming conversion cannot materialize tensor attribute(s)" in message
+  assert "(meta shells hold no values); convert with the existing pipeline converter or remove " \
+         "those attributes." in message
+  assert "rope" in message and "--allow-non-persistent-buffers" in message
+  with pytest.raises(ValueError) as excinfo:
+    build_binding(component="transformer",
+                  shell=shell,
+                  config=config,
+                  source_index=index,
+                  allow_non_persistent_buffers=("missing.attr", ))
+  message = str(excinfo.value)
+  assert "missing.attr" in message
+  assert "Non-persistent buffers" in message and "tensor attributes" in message
+  assert "rope" in message
+  binding = build_binding(component="transformer",
+                          shell=shell,
+                          config=config,
+                          source_index=index,
+                          allow_non_persistent_buffers=("rope", ))
+  assert binding.allowed_tensor_attributes == ("rope", )
+  assert binding.allowed_non_persistent_buffers == ()
+
+  info = runner_module._prepare_component(name="transformer",
+                                          cls=_AttrToy,
+                                          component_dir=component_dir,
+                                          config=config,
+                                          allow_non_persistent_buffers=("rope", ))
+  attributes = info["tensor_attributes"]
+  assert set(attributes) == {"rope"}
+  reference = _AttrToy()
+  spec = runner_module._save_tensor_attributes(component_dir, attributes)
+  assert spec["entries"] == [{"path": "rope", "kind": "list", "length": 2}]
+  assert set(spec["complex"]) == {"rope.0", "rope.1"}
+  with safe_open(str(component_dir / "attributes.safetensors"), framework="pt", device="cpu") as f:
+    assert set(f.keys()) == {"rope.0", "rope.1"}
+
+  binding_stub = SimpleNamespace(jobs=(),
+                                 native_layers={},
+                                 storage_dtypes={},
+                                 tp_plan=None,
+                                 auto_precision=None)
+  journal = SimpleNamespace(files=[], output_bytes=0, digests={})
+  default_manifest = runner_module._component_manifest(component="transformer",
+                                                       class_ref="tests:AttrToy",
+                                                       config=config,
+                                                       binding=binding_stub,
+                                                       journal=journal,
+                                                       shard_size_bytes=1024)
+  assert "tensor_attributes" not in default_manifest
+  manifest = runner_module._component_manifest(component="transformer",
+                                               class_ref="tests:AttrToy",
+                                               config=config,
+                                               binding=binding_stub,
+                                               journal=journal,
+                                               shard_size_bytes=1024,
+                                               tensor_attributes=spec)
+  assert manifest["tensor_attributes"] == spec
+  assert set(manifest) - set(default_manifest) == {"tensor_attributes"}
+
+  with torch.device("meta"):
+    meta_module = _AttrToy()
+  meta_module.proj.weight = nn.Parameter(torch.zeros(meta_module.proj.weight.shape,
+                                                     dtype=meta_module.proj.weight.dtype),
+                                         requires_grad=False)
+  meta_module.proj.bias = nn.Parameter(torch.zeros(meta_module.proj.bias.shape,
+                                                   dtype=meta_module.proj.bias.dtype),
+                                       requires_grad=False)
+  serialization._load_tensor_attributes(meta_module, component_dir, manifest, torch.device("cpu"))
+  serialization._assert_materialized(meta_module)
+  for restored, expected in zip(meta_module.rope, reference.rope):
+    assert restored.dtype == expected.dtype
+    assert torch.equal(restored, expected)

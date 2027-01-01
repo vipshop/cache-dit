@@ -2760,6 +2760,19 @@ Boundaries of this release:
 - `--save-dir` must equal `MODEL_DIR`; the source directory is never rewritten.
 - `--resume` reuses every recorded shard, re-hashes the existing tensors it recomputes, and fails
   closed on any digest, geometry or provenance mismatch.
+- `--allow-non-persistent-buffers` opts in to non-persistent buffers or tensor attributes that
+  are deterministic constructor constants computed from the component config in `__init__`
+  (comma-separated exact full names, for example
+  `time_text_embed.time_proj.freqs,pos_embed.freqs`); without it every non-persistent buffer and
+  tensor attribute still fails closed. Unknown names and any non-permitted state are rejected.
+  Allowed buffer values are written separately to `cache_dit_quant/<component>/buffers.safetensors`
+  and allowed tensor attributes to `cache_dit_quant/<component>/attributes.safetensors` (weight
+  shards never contain them); the existing `nonpersistent_buffers` and `tensor_attributes`
+  component-manifest blocks let the loader restore them before materialized-state validation.
+  This is intended for models such as Qwen-Image-2.1, whose `time_text_embed.time_proj.freqs`
+  buffer and `pos_embed.freqs` tensor attribute are fixed constructor constants. Only opt in for
+  constants that are pure functions of the component config, never values derived from loaded
+  checkpoint weights or random state.
 
 An SVDQ streaming component stores the quantized tensors of every layer in the streaming shards,
 so direct loading never densifies, re-quantizes or replays a planner. `component_manifest.json`

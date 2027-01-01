@@ -683,6 +683,7 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev \
 | `--launcher` | How TP workers start when the command is not under torchrun | `auto`, `local`; default `auto` |
 | `--svdq-config` | SVDQ algorithm options | `k=v,k=v`; for `--streaming` SVDQ PTQ pass `calibration_spans_path=<dir>`; default None |
 | `--streaming` | Bounded-memory streaming conversion with journals | Flag; default False; requires `--save-dir` equal to `MODEL_DIR` and `--torch-dtype bfloat16` |
+| `--allow-non-persistent-buffers` | Opt in to constructor-generated non-persistent buffer and tensor-attribute constants during `--streaming` | Comma-separated exact full names (e.g. `time_text_embed.time_proj.freqs,pos_embed.freqs`); requires `--streaming`; without it any non-persistent state fails closed; unknown or unlisted names are rejected |
 | `--resume` | Resume an interrupted streaming conversion after journal/digest checks | Flag; requires `--streaming`; default False |
 | `--verbose` | Print detailed quantization information | Flag; default False |
 
@@ -710,6 +711,18 @@ signatures are unchanged. In-place mode keeps the float weights, so total disk u
 though runtime memory uses the quantized components. Hub inputs are resolved to a complete local
 snapshot after a disk precheck. See [Quantized Pipeline Converter CLI](QUANTIZATION.md#quantized-pipeline-converter-cli)
 for examples and the complete layout.
+
+Streaming conversion rejects non-persistent buffers and tensor attributes by default because
+meta shells hold no values. When they are deterministic constructor constants computed from the
+component config in `__init__` (for example Qwen-Image-2.1's
+`time_text_embed.time_proj.freqs,pos_embed.freqs`), opt in with exact full names:
+`--streaming --allow-non-persistent-buffers time_text_embed.time_proj.freqs,pos_embed.freqs`.
+The flag requires `--streaming`, accepts only comma-separated exact names, rejects unknown or
+unlisted non-persistent state, and writes the allowed constants separately to
+`cache_dit_quant/<component>/buffers.safetensors` and/or `attributes.safetensors` (weight shards
+never contain them) so loading restores them before materialized-state validation. This opt-in
+is only safe for constants that are pure functions of the component config; values derived from
+loaded checkpoint weights or random state must not be listed.
 
 Generate from or serve the converted directory directly, without another `--quantize-config`:
 
