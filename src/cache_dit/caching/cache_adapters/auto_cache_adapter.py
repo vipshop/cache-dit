@@ -79,6 +79,9 @@ class AutoCacheAdapter(CachedAdapter):
     :returns: The adapter, completed on the first inference.
     """
 
+    transformers = getattr(pipe_or_adapter, "_deferred_transformers", None)
+    if not transformers:
+      transformers = [pipe_or_adapter._deferred_transformer]
     cache_config = context_kwargs.get("cache_config")
     cache_mode = None
     if cache_config is not None:
@@ -94,14 +97,11 @@ class AutoCacheAdapter(CachedAdapter):
       # The deferred probe runs on first inference while the mode is resolved here. Carry the
       # effective mode before probing so v1's loop-body rejection and v2's per-block dispatch are
       # selected from the actual installation mode.
-      pipe_or_adapter.cache_mode = cache_mode
+      pipe_or_adapter._set_cache_mode(cache_mode, transformers)
       # Parallelism and quantization normalize the adapter before the deferred probe. Keep their
       # `BlockAdapter.normalize(cache_mode=...)` input on the same v2/v1 path as the probe.
       cache_config.mode = cache_mode
 
-    transformers = getattr(pipe_or_adapter, "_deferred_transformers", None)
-    if not transformers:
-      transformers = [pipe_or_adapter._deferred_transformer]
     # Apply any registered v2 normalization before enable_cache reaches the parallelism planner,
     # and before the first deferred probe reads the block contract. Explicit v1 skips it.
     pipe_or_adapter._prepare_deferred_v2_normalization(transformers)

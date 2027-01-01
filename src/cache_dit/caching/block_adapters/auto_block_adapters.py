@@ -2592,7 +2592,7 @@ class AutoBlockAdapter(BlockAdapter):
 
     # Eager probes, and deferred probes with an explicit mode, default auto cache to v2: the
     # per-block dispatcher keeps stock loop control flow instead of collapsing the block stack.
-    self.cache_mode = normalize_cache_mode(self.cache_mode) or "v2"
+    self._set_cache_mode(normalize_cache_mode(self.cache_mode) or "v2", transformers)
 
     # The effective mode is known before probing; v2 observes stock block contracts. Apply the
     # registered v2 normalization recipe before any probe so the probe (and an eager transformer-
@@ -2795,6 +2795,19 @@ class AutoBlockAdapter(BlockAdapter):
       self.has_separate_cfg = BlockAdapterRegister.has_separate_cfg(self.pipe)
     if normalize_cache_mode(self.cache_mode) == "v2":
       self._inherit_registry_contract(transformers)
+
+  def _set_cache_mode(self, mode: str, transformers: List[torch.nn.Module]) -> None:
+    """Check v1 compatibility before probing or installing a deferred pipeline wrapper."""
+    if mode == "v1":
+      from .model_adapters.common import _flux2_uses_kv_cache
+
+      # Resolving an entire registered adapter here can install hooks on unrelated models.
+      required = normalize_cache_mode(self.required_cache_mode)
+      for transformer in transformers:
+        if required == "v2" or _flux2_uses_kv_cache(transformer):
+          raise ValueError(f"{type(transformer).__name__} requires cache mode 'v2', "
+                           "but the requested cache mode is 'v1'.")
+    self.cache_mode = mode
 
   def _prepare_deferred_v2_normalization(self, transformers: List[torch.nn.Module]) -> None:
     """Apply the registered v2 normalization recipe before probing or parallelism.

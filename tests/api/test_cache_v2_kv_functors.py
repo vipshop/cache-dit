@@ -1558,6 +1558,41 @@ def test_flux2_klein_kv_rejects_v1_and_defaults_to_v2():
     cache_dit.disable_cache(plain_adapter)
 
 
+@pytest.mark.parametrize("target", ["pipeline", "deferred", "transformer"])
+def test_flux2_klein_kv_auto_rejects_v1_before_probing(target, monkeypatch):
+  """Auto discovery must reject v1 before it wraps the pipeline or probes the transformer."""
+  transformer = _flux2_transformer(with_kv_processors=True)
+  pipe = Flux2KleinKVCachePipeline(transformer)
+  original_call = type(pipe).__call__
+
+  def unexpected_probe(*args, **kwargs):
+    pytest.fail("v1 attempted to probe a KV transformer")
+
+  monkeypatch.setattr(cache_dit.AutoBlockAdapter, "_auto_populate", unexpected_probe)
+  if target == "deferred":
+    model = cache_dit.AutoBlockAdapter(pipe=pipe)
+  else:
+    model = transformer if target == "transformer" else pipe
+
+  with pytest.raises(ValueError, match="requires cache mode 'v2'"):
+    cache_dit.enable_cache(model, cache_config=_config(mode="v1"), auto=target != "deferred")
+  assert type(pipe).__call__ is original_call
+  assert not hasattr(pipe, "_cache_dit_auto_release")
+  assert not getattr(transformer, "_is_cached", False)
+
+
+def test_plain_flux2_auto_v1_skips_adapter_factory(monkeypatch):
+  """Auto v1 must not run registered factories that may install model hooks."""
+  pipe = Flux2KleinKVCachePipeline(_flux2_transformer(with_kv_processors=False))
+
+  def unexpected_lookup(*args, **kwargs):
+    pytest.fail("auto v1 invoked a registered adapter factory")
+
+  monkeypatch.setattr(BlockAdapterRegister, "get_adapter", unexpected_lookup)
+  cache_dit.enable_cache(pipe, cache_config=_config(mode="v1"), auto=True)
+  cache_dit.disable_cache(pipe)
+
+
 def test_flux2_klein_kv_mc_0_matches_stock_bit_exact():
   """With mc=0 the KV loop matches the stock forward bit for bit, including the extract pass."""
   stock = _flux2_transformer(with_kv_processors=True)

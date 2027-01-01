@@ -233,6 +233,7 @@ import importlib.abc
 import json
 import logging
 import sys
+from types import SimpleNamespace
 
 TARGETS = {
   "cache_dit.caching.block_adapters.model_adapters.flux": ImportError("simulated flux dep missing"),
@@ -299,6 +300,11 @@ for attr in ("flux_adapter", "mochi_adapter"):
 
 FluxFakeModel = type("FluxFakeModel", (torch.nn.Module, ), {})
 assert isinstance(R.has_separate_cfg(FluxFakeModel()), bool)
+
+# Choosing auto v1 for an unrelated transformer must not re-import the missing FLUX adapter.
+pipe = SimpleNamespace(transformer=torch.nn.Identity())
+adapter = cache_dit.AutoBlockAdapter(pipe=pipe, cache_mode="v1")
+assert adapter.cache_mode == "v1"
 print("SUBPROCESS1_OK")
 '''
   proc = _run_registry_subprocess(tmp_path, script, expected_survivors)
