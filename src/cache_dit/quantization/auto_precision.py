@@ -2278,6 +2278,10 @@ def _build_fixed_role_payload(module: nn.Module, config: QuantizeConfig, metas: 
                    ineligible_reasons=ineligible_reasons,
                    statistics=statistics,
                    token_domain=token_domain),
+    "execution": {
+      "fp8_fused_mlp": bool(getattr(config, "fp8_fused_mlp", False)),
+      "fp4_fused_mlp": bool(getattr(config, "fp4_fused_mlp", False)),
+    },
   }
   return _plan_payload(module,
                        metas,
@@ -2390,6 +2394,10 @@ def _build_observer_payload(module: nn.Module, config: QuantizeConfig, metas: di
                    benefits=benefits,
                    statistics=statistics,
                    token_domain=token_domain),
+    "execution": {
+      "fp8_fused_mlp": bool(getattr(config, "fp8_fused_mlp", False)),
+      "fp4_fused_mlp": bool(getattr(config, "fp4_fused_mlp", False)),
+    },
   }
   return _plan_payload(module,
                        metas,

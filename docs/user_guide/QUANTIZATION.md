@@ -727,7 +727,11 @@ cache_dit.quantize(transformer, config)
   `policy="replay"` takes all generation settings from the plan and rejects
   `calibration_fn`, `high_quant_type`, `budget_ratio`, `budget_scope`,
   `score_aggregation`, `allocator` and every gradient-only key when supplied
-  alongside it. `high_quant_type` defaults to `"float8_per_row"` (allowed:
+  alongside it. `fixed_role` and `observer` plans also record the fused-MLP
+  switches in `report.execution` (`fp8_fused_mlp`, `fp4_fused_mlp`): replaying
+  with a different `fp8_fused_mlp`/`fp4_fused_mlp` value is rejected before any
+  layer is replaced, while legacy plans without `report.execution` keep their
+  previous replay behaviour. `high_quant_type` defaults to `"float8_per_row"` (allowed:
   `bf16`, `float8_per_row`, `float8_per_tensor`, `float8_per_block`,
   `float8_weight_only`, `nvfp4`, `nvfp4_weight_only`; must differ from the base
   `quant_type`). `budget_ratio` defaults to `0.2` in `(0, 1]`, `budget_scope`
