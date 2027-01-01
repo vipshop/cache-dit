@@ -735,8 +735,9 @@ cache_dit.quantize(transformer, config)
   previous replay behaviour. `high_quant_type` defaults to `"float8_per_row"` (allowed:
   `bf16`, `float8_per_row`, `float8_per_tensor`, `float8_per_block`,
   `float8_weight_only`, `nvfp4`, `nvfp4_weight_only`; must differ from the base
-  `quant_type`). `budget_ratio` defaults to `0.2` in `(0, 1]`, `budget_scope`
-  to `"eligible"` (`"eligible"` or `"total"`). For `policy="gradient"`,
+  `quant_type`). `budget_ratio` defaults to `0.2` in `[0, 1]` (`0` selects no high-precision
+  group, i.e. an explicit all-low plan: `high_layers={}` and `selected_params=0`), and
+  `budget_scope` defaults to `"eligible"` (`"eligible"` or `"total"`). For `policy="gradient"`,
   `gradient_steps` defaults to `1` (int >= 1), `gradient_consistency` to `"warn"`
   (`"warn"` or `"error"`), and `gradient_max_host_bytes` and
   `gradient_max_device_bytes` default to `None` (positive integer or `None`).
@@ -984,8 +985,8 @@ cache_dit.quantize(transformer, config)
   them through `F.linear`, so every `high_quant_type="bf16"` legacy run fails closed in S0
   before any mutation or forward, whatever the layer order and even when the budget would
   select no group. An all-low legacy plan therefore uses a native high type (for example
-  `float8_per_row`) together with a `budget_ratio` small enough that no group fits, and plans
-  whose high layers use a native FP8/NVFP4 type stay fully supported. Only candidate
+  `float8_per_row`) together with `budget_ratio=0`, and plans whose high layers use a native
+  FP8/NVFP4 type stay fully supported. Only candidate
   weights and biases may stay as `DTensor` parameters; other `DTensor` parameters
   or buffers raise `NotImplementedError`, and candidate weights must use one of the
   1-D `Shard(0)`, `Shard(1)` or `Replicate` layouts.

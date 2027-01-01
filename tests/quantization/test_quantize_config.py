@@ -474,7 +474,7 @@ def test_auto_precision_config_validation(monkeypatch: pytest.MonkeyPatch) -> No
     }, ValueError, "must differ"),
     ({
       "auto_precision": {
-        "budget_ratio": 0.0
+        "budget_ratio": -0.1
       }
     }, ValueError, "budget_ratio"),
     ({
