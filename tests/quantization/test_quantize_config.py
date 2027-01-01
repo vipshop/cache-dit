@@ -1059,7 +1059,7 @@ def test_auto_precision_internal_nvfp4_provenance_is_not_public_input() -> None:
   }
   with pytest.raises(ValueError, match="fp4_kwargs is only valid"):
     QuantizeConfig.from_kwargs(**common)
-  with pytest.raises(ValueError, match="fp4_kwargs is only valid"):
+  with pytest.raises(ValueError, match=r"Unknown quantize_config key.*_auto_precision_has_nvfp4"):
     load_quantize_config({"quantize_config": common})
   plain = QuantizeConfig.from_kwargs(backend="cache_dit",
                                      quant_type="float8_per_row",
