@@ -1,6 +1,8 @@
 """`--quantize-config` / `--svdq-config` resolution and quantization application."""
 
+import json
 import os
+import tempfile
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -8,6 +10,7 @@ from diffusers import DiffusionPipeline
 from diffusers.quantizers import PipelineQuantizationConfig
 
 from ..caching import BlockAdapter
+from ..launch_config import _normalize_exclude_layers, _replay_plan_exclude_layers
 from ..logger import init_logger
 from ..quantization import quantize, QuantizeConfig
 from ..quantization.backend import QuantizeBackend
@@ -145,6 +148,9 @@ def _resolve_cli_quantization(args) -> None:
                       and bool(getattr(args, "resume", False))
                       and isinstance(manifest.get("streaming"), dict))
   if manifest is not None and not streaming_resume:
+    if getattr(args, "explain_quant_plan", False):
+      raise ValueError("--explain-quant-plan requires --quantize-config on a float model; a "
+                       "pre-quantized pipeline checkpoint already contains quantized weights.")
     if args.quantize_params is not None:
       raise ValueError("A quantized pipeline checkpoint already contains quantized weights; "
                        "--quantize-config cannot be applied again.")
@@ -166,6 +172,7 @@ def _resolve_cli_quantization(args) -> None:
     args.quantize = False
     args.quantize_type = None
     args.quantize_exclude_layers = None
+    args._quantize_exclude_layers_inherited = None
     args.quantize_fields = {}
     args.svdq_kwargs = None
     return
@@ -183,6 +190,18 @@ def _resolve_cli_quantization(args) -> None:
   # its own is a no-op; with an explicit base type it deliberately requests all-low quantization.
   args.quantize = False if disabled_auto_only else bool(set(fields) - {"text_encoder"})
   args.quantize_type = (fields.get("quant_type") or "float8_per_row") if args.quantize else None
+  if getattr(args, "explain_quant_plan", False):
+    if not args.quantize:
+      raise ValueError("--explain-quant-plan requires --quantize-config with transformer "
+                       "quantization (e.g. 'nvfp4,cache_dit').")
+    if fields.get("auto_precision") is not None:
+      raise ValueError("--explain-quant-plan audits explicit precision_plan/quant_type "
+                       "configurations; it does not support auto_precision.")
+    if (args.quantize_type in ("bitsandbytes_4bit", "bnb_4bit", "w8a8_npu")
+        or fields.get("backend") in ("torchao", "mindiesd") or str(args.quantize_type).startswith(
+          ("svdq", "fp6_", "mxfp6_", "w6a6", "mxfp4"))):
+      raise ValueError("--explain-quant-plan supports only native cache_dit FP8/NVFP4 "
+                       "quantization.")
   if fields.get("text_encoder") is True:
     if args.quantize_type is None:
       raise ValueError("--quantize-config 'text_encoder=true' needs a transformer quant_type, "
@@ -194,6 +213,15 @@ def _resolve_cli_quantization(args) -> None:
     fields["text_encoder"] = args.quantize_type
 
   args.quantize_exclude_layers = fields.get("exclude_layers")
+  args._quantize_exclude_layers_inherited = None
+  if args.quantize_exclude_layers is None:
+    # Resolve replay inheritance before any model factory injects its own exclusions: the
+    # inherited exact list must reach `build_quantize_config` untouched by the additive merge,
+    # and a non-empty inherited list also keeps a model hook from overwriting it.
+    inherited = _replay_plan_exclude_layers(auto_precision)
+    if inherited is not None:
+      args.quantize_exclude_layers = list(inherited)
+      args._quantize_exclude_layers_inherited = list(inherited)
   args.quantize_fields = fields
 
   # The converter sets `_allow_svdq_ptq_quantize` and applies its own streaming sidecar gate.
@@ -251,22 +279,23 @@ def _register_deferred_few_shot_pipeline_move_callbacks(args, pipe) -> bool:
 
 
 def _resolve_cli_quantize_exclude_layers(args) -> Optional[List[str]]:
-  """Merge `--quantize-config exclude_layers` with the default exclusion table.
+  """Resolve `--quantize-config exclude_layers` for `QuantizeConfig`.
 
-  The flag adds patterns instead of replacing the table: the defaults guard embeddings and
-  modulation tables, which cost far more accuracy than the memory they save, and a model-specific
-  list (MiniMax-H3 keeps its float32 projections and per-token AdaLN tables out) must not silently
-  drop them.
+  A ``policy="replay"`` plan without an explicit user ``exclude_layers`` inherits the exact
+  patterns recorded in its report; those were written to ``args`` before model-specific exclusion
+  hooks ran and are returned verbatim (no additive default merge) unless a hook replaced them.
+  Explicit values keep the additive CLI semantics: unset (``None``) lets ``QuantizeConfig`` apply
+  its built-in default table, an explicit empty value requests no user-level exclusions, and a
+  non-empty list appends to the default table.
 
   :param args: CLI arguments.
-  :returns: The merged patterns, or None when the flag is absent.
+  :returns: The resolved patterns, or None when the flag is absent.
   """
   extra = getattr(args, "quantize_exclude_layers", None)
-  if not extra:
-    return None
-  merged = list(DEFAULT_EXCLUDE_LAYERS)
-  merged.extend(name for name in extra if name not in merged)
-  return merged
+  inherited = getattr(args, "_quantize_exclude_layers_inherited", None)
+  if inherited is not None and extra == inherited:
+    return list(inherited)
+  return _normalize_exclude_layers(extra)
 
 
 def _quantize_fields(args) -> Dict[str, Any]:
@@ -333,6 +362,84 @@ def _maybe_enable_opaque_torchao_fp8(args, backend: QuantizeBackend) -> None:
     enable_opaque_torchao_float8_scaled_mm()
 
 
+def _quant_plan_report_path(args) -> str:
+  """Return the report path next to ``--save-path`` or in the working directory.
+
+  :param args: Parsed CLI namespace.
+  :returns: Destination path for ``quant_plan_report.json``.
+  """
+
+  save_path = getattr(args, "save_path", None)
+  directory = os.path.dirname(os.path.abspath(save_path)) if save_path else os.getcwd()
+  return os.path.join(directory, "quant_plan_report.json")
+
+
+def _is_rank_zero() -> bool:
+  """Return whether the current process writes the shared rank-0 report."""
+
+  return int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", "0"))) == 0
+
+
+def _write_json_report(path: str, payload: Any) -> None:
+  """Atomically write a JSON document next to its destination directory.
+
+  :param path: Destination path.
+  :param payload: JSON-serializable report object.
+  """
+
+  directory = os.path.dirname(path)
+  os.makedirs(directory, exist_ok=True)
+  tmp_name = None
+  try:
+    with tempfile.NamedTemporaryFile(mode="w",
+                                     encoding="utf-8",
+                                     dir=directory,
+                                     prefix=".quant_plan_report_",
+                                     suffix=".tmp",
+                                     delete=False) as handle:
+      tmp_name = handle.name
+      json.dump(payload, handle, indent=2, sort_keys=True)
+      handle.write("\n")
+    os.replace(tmp_name, path)
+  finally:
+    if tmp_name is not None and os.path.exists(tmp_name):
+      os.remove(tmp_name)
+
+
+def _maybe_explain_quant_plan(args, pipe_or_adapter) -> None:
+  """Write the read-only quantization plan report before any quantization happens.
+
+  Every rank validates and computes the report so failures stay symmetric; only rank 0 writes
+  ``quant_plan_report.json`` (atomically) and logs the summary.
+
+  :param args: Parsed CLI namespace.
+  :param pipe_or_adapter: Pipeline or block adapter whose primary transformer is audited.
+  """
+
+  if not getattr(args, "explain_quant_plan", False):
+    return
+  if not getattr(args, "quantize", False):
+    raise ValueError("--explain-quant-plan requires --quantize-config with transformer "
+                     "quantization (e.g. 'nvfp4,cache_dit').")
+  pipe = pipe_or_adapter.pipe if isinstance(pipe_or_adapter, BlockAdapter) else pipe_or_adapter
+  _, transformer = resolve_transformer(pipe)
+  if not isinstance(transformer, torch.nn.Module):
+    raise ValueError("--explain-quant-plan could not find a transformer module in the pipeline.")
+  from ..quantization.plan_report import explain_quantize_plan
+
+  report = explain_quantize_plan(transformer, build_quantize_config(args))
+  if not _is_rank_zero():
+    return
+  path = _quant_plan_report_path(args)
+  _write_json_report(path, report)
+  counts = {qtype: entry["count"] for qtype, entry in report["quantized_by_type"].items()}
+  logger.info("Quantization plan report written to %s", path)
+  logger.info(
+    "[explain] scope=%s types=%s excluded=%d filtered=%d skipped=%d "
+    "zero-match patterns=%s", report["scope"], counts, report["excluded_layers_count"],
+    report["filter_rejected_count"], report["skipped_layers_count"], report["zero_match_patterns"])
+
+
 def prepare_cli_transformer_quantize_config(
   args,
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
@@ -359,6 +466,7 @@ def prepare_cli_transformer_quantize_config(
   for transformer in transformers:
     if isinstance(transformer, torch.nn.Module):
       declare_repeated_blocks(transformer)
+  _maybe_explain_quant_plan(args, pipe_or_adapter)
   return build_quantize_config(args)
 
 
@@ -395,6 +503,7 @@ def maybe_quantize_transformer(
     transformer_name, transformer = resolve_transformer(pipe)
     # Regional scoping needs `_repeated_blocks`, which a few diffusers models never declare.
     declare_repeated_blocks(transformer)
+    _maybe_explain_quant_plan(args, pipe_or_adapter)
     if transformer is None:
       logger.warning("quantize is set but no transformer found in the pipeline.")
     elif not isinstance(transformer, torch.nn.Module):

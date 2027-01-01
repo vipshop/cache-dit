@@ -74,8 +74,7 @@ _QKV_TOKENS = frozenset({
   "to_qkv",
   "qkv_proj",
 })
-_BLOCK_RE = re.compile(r"(?:^|\.)(?:single_transformer_blocks|double_blocks|transformer_blocks|"
-                       r"blocks|layers)\.(\d+)(?:\.|$)")
+_BLOCK_RE = re.compile(r"(?:^|\.)([A-Za-z0-9_]*(?:blocks|layers))\.(\d+)(?:\.|$)")
 _ROLE_PRIORITY = {"proj_out": 0, "attn_out": 0, "mlp": 1, "qkv": 2, "norm": 3, "other": 4}
 
 
@@ -954,6 +953,19 @@ def build_role_groups(module: nn.Module, records: dict[str, LayerMeta],
     if gate_proj_names:
       _make_group(f"{path or '<root>'}:mlp", "mlp", gate_proj_names)
       continue
+    w123_names = []
+    for attr in ("w1", "w2", "w3"):
+      name = f"{path}.{attr}" if path else attr
+      if name in remains:
+        w123_names.append(name)
+    if len(w123_names) == 3:
+      w1_dim = _child_dim(submodule, "w1")
+      w2_dim = _child_dim(submodule, "w2")
+      w3_dim = _child_dim(submodule, "w3")
+      if (w1_dim is not None and w2_dim is not None and w3_dim is not None and w3_dim == w1_dim
+          and w2_dim == (w1_dim[1], w1_dim[0])):
+        _make_group(f"{path or '<root>'}:mlp", "mlp", w123_names)
+        continue
     swiglu_names = []
     for attr in ("proj", "gate_layer", "out"):
       name = f"{path}.{attr}" if path else attr
@@ -996,9 +1008,11 @@ def build_role_groups(module: nn.Module, records: dict[str, LayerMeta],
     if full_name in assigned:
       continue
     leaf = records[full_name].leaf_name
+    owner = records[full_name].parent_path.rsplit(".", 1)[-1]
     if "norm" in leaf:
       role = "norm"
-    elif leaf in ("to_out", "to_add_out") or leaf.startswith("to_out."):
+    elif (leaf in ("to_out", "to_add_out") or leaf.startswith("to_out.")
+          or owner in ("to_out", "to_add_out")):
       role = "attn_out"
     elif leaf == "proj_out":
       role = "proj_out"
@@ -1108,7 +1122,7 @@ def _block_index(group: RoleGroup) -> int:
   for name in group.layer_names:
     match = _BLOCK_RE.search(name)
     if match is not None:
-      indices.append(int(match.group(1)))
+      indices.append(int(match.group(2)))
   return max(indices) if indices else -1
 
 
@@ -1555,20 +1569,34 @@ def _validate_gradient_report(report: Mapping[str, Any], candidates: set[str]) -
       _require_report_count(f"gradient.device_peaks.by_phase[{phase!r}].{key}", record[key])
 
 
-def _validate_report_scalars(report: Mapping[str, Any]) -> None:
-  """Type-check and finiteness-check the report scalars the planning stages rely on."""
+def _validate_report_scalars(report: Mapping[str, Any], *, partial: bool = False) -> None:
+  """Type-check and finiteness-check the report scalars the planning stages rely on.
 
-  _require_report_number("budget_ratio", report.get("budget_ratio"))
-  for key in ("total_params", "eligible_params", "budget_params", "selected_params"):
-    _require_report_count(key, report.get(key))
-  if "calibration_steps" in report:
-    _require_report_count("calibration_steps", report["calibration_steps"])
+  :param report: Planning report to validate.
+  :param partial: When true, only fields present in ``report`` are checked so a hand-written
+    provenance report stays valid; generated and broadcast reports require every scalar.
+  :raises ValueError: When a present field is mistyped or a required scalar is missing.
+  """
+
+  for key in ("budget_ratio", "total_params", "eligible_params", "budget_params",
+              "selected_params"):
+    if partial and key not in report:
+      continue
+    if key == "budget_ratio":
+      _require_report_number(key, report.get(key))
+    else:
+      _require_report_count(key, report.get(key))
+  for key in ("calibration_steps", "budget_base"):
+    if key in report:
+      _require_report_count(key, report[key])
   observed_layers = report.get("observed_layers")
   if observed_layers is not None and (not isinstance(observed_layers, list)
                                       or any(not isinstance(name, str) or not name
                                              for name in observed_layers)):
     raise ValueError("Auto-precision report observed_layers must be a list of layer names.")
   groups = report.get("groups")
+  if groups is None and partial:
+    return
   if not isinstance(groups, list):
     raise ValueError("Auto-precision report groups must be a list.")
   for index, row in enumerate(groups):
@@ -1579,13 +1607,181 @@ def _validate_report_scalars(report: Mapping[str, Any]) -> None:
         or any(not isinstance(name, str) or not name for name in names)):
       raise ValueError(f"Auto-precision report groups[{index}].layer_names must be non-empty "
                        "layer names.")
-    _require_report_count(f"groups[{index}].num_params", row.get("num_params"))
+    if not partial or "num_params" in row:
+      _require_report_count(f"groups[{index}].num_params", row.get("num_params"))
     if row.get("score") is not None:
       _require_report_number(f"groups[{index}].score", row["score"])
     if "benefit" in row:
       _require_report_number(f"groups[{index}].benefit", row["benefit"])
     if "selected" in row and not isinstance(row["selected"], bool):
       raise ValueError(f"Auto-precision report groups[{index}].selected must be a bool.")
+
+
+def _validate_report_groups(report: Mapping[str, Any], plan: Mapping[str, Any]) -> None:
+  """Check the recorded report role groups against the exact plan layer maps.
+
+  Planner reports group the plan layers into atomic role units: every group lists existing plan
+  layers once, stays on one side of the high/low boundary and records ``selected`` exactly when
+  its members were promoted. Only the invariants every generator satisfies are required, so a
+  partial provenance report that records groups keeps working.
+
+  :param report: Planning report holding an optional ``groups`` list.
+  :param plan: Schema-validated exact plan the report describes.
+  :raises ValueError: When a group is malformed or disagrees with the plan high layers.
+  """
+
+  groups = report.get("groups")
+  if groups is None:
+    return
+  high_layers = plan["high_layers"]
+  plan_layers = set(plan["supported_low_layers"])
+  seen: set[str] = set()
+  for index, row in enumerate(groups):
+    names = row["layer_names"]
+    if not names:
+      raise ValueError(f"Auto-precision report groups[{index}] must list at least one layer.")
+    repeated = sorted({name for name in names if name in seen or names.count(name) > 1})
+    if repeated:
+      raise ValueError(f"Auto-precision report groups[{index}] repeats layers {repeated[:5]}; "
+                       "role groups must not overlap.")
+    seen.update(names)
+    ghost = sorted(set(names) - plan_layers)
+    if ghost:
+      raise ValueError(f"Auto-precision report groups[{index}] names non-plan layers "
+                       f"{ghost[:5]}.")
+    promoted = {name in high_layers for name in names}
+    if len(promoted) != 1:
+      raise ValueError(f"Auto-precision report groups[{index}] mixes high and low layers; every "
+                       "role group must stay on one side of the exact plan.")
+    selected = row.get("selected")
+    if not isinstance(selected, bool):
+      raise ValueError(f"Auto-precision report groups[{index}].selected must be a bool.")
+    if selected is not promoted.pop():
+      raise ValueError(f"Auto-precision report groups[{index}].selected does not match the exact "
+                       "plan high_layers; the report was edited instead of regenerated.")
+
+
+def _validate_report_accounting(report: Mapping[str, Any], plan: Mapping[str, Any]) -> None:
+  """Recompute the recorded report accounting from the exact plan layers and budget rule.
+
+  Planner reports record parameter counts that follow from the plan: ``total_params`` sums the
+  supported low layers, ``selected_params`` sums the promoted layers, every group sums its own
+  members and ``budget_params`` truncates ``budget_ratio`` times the recorded budget base. A rule
+  runs only when every field it reads is present, so a partial provenance report stays valid
+  while an edited scalar disagrees with the plan.
+
+  :param report: Planning report holding optional accounting fields.
+  :param plan: Schema-validated exact plan the report describes.
+  :raises ValueError: When a recorded scalar contradicts the plan layers or the budget rule.
+  """
+
+  metadata = plan["layer_metadata"]
+  layer_params = {name: entry["num_params"] for name, entry in metadata.items()}
+
+  def _sum_params(names) -> int:
+    return sum(layer_params[name] for name in names)
+
+  if "total_params" in report and report["total_params"] != _sum_params(
+      plan["supported_low_layers"]):
+    raise ValueError("Auto-precision report total_params does not match the exact plan supported "
+                     "low layers.")
+  if "selected_params" in report and report["selected_params"] != _sum_params(plan["high_layers"]):
+    raise ValueError("Auto-precision report selected_params does not match the exact plan high "
+                     "layers.")
+  groups = report.get("groups")
+  if isinstance(groups, list) and all(
+      isinstance(row, Mapping) and "num_params" in row for row in groups):
+    for index, row in enumerate(groups):
+      if row["num_params"] != _sum_params(row["layer_names"]):
+        raise ValueError(f"Auto-precision report groups[{index}].num_params does not match its "
+                         "plan layers.")
+    if "eligible_params" in report and all(isinstance(row.get("eligible"), bool) for row in groups):
+      eligible = sum(row["num_params"] for row in groups if row["eligible"])
+      if report["eligible_params"] != eligible:
+        raise ValueError("Auto-precision report eligible_params does not match its eligible role "
+                         "groups.")
+  if "budget_scope" in report and report["budget_scope"] not in ("eligible", "total"):
+    raise ValueError("Auto-precision report budget_scope must be 'eligible' or 'total'.")
+  base = report.get("budget_base")
+  scope = report.get("budget_scope")
+  if base is not None and scope in ("eligible", "total"):
+    base_key = "total_params" if scope == "total" else "eligible_params"
+    if base_key in report and report[base_key] != base:
+      raise ValueError(f"Auto-precision report budget_base does not match {base_key} for "
+                       f"budget_scope {scope!r}.")
+  if base is None and scope in ("eligible", "total"):
+    base = report.get("total_params" if scope == "total" else "eligible_params")
+  if (isinstance(base, int) and not isinstance(base, bool) and "budget_ratio" in report
+      and "budget_params" in report):
+    if report["budget_params"] != int(report["budget_ratio"] * base):
+      raise ValueError("Auto-precision report budget_params does not match budget_ratio times the "
+                       "exact plan budget base.")
+  if "allocator" in report:
+    allocator = report["allocator"]
+    if allocator not in ("fixed_role", "score", "density"):
+      raise ValueError("Auto-precision report allocator must be one of 'fixed_role', 'score' or "
+                       f"'density', got {allocator!r}.")
+    if report.get("policy") == "fixed_role" and allocator != "fixed_role":
+      raise ValueError("Auto-precision report allocator for a fixed_role plan must be "
+                       "'fixed_role'.")
+    if report.get("policy") in ("observer", "gradient") and allocator == "fixed_role":
+      raise ValueError(f"Auto-precision report allocator for a {report['policy']} plan must be "
+                       "'score' or 'density'.")
+
+
+def _validate_report_against_plan(report: Mapping[str, Any], plan: Mapping[str, Any], *,
+                                  partial: bool) -> None:
+  """Check one auto-precision report against its exact plan with the generation rules.
+
+  :param report: Embedded report or broadcast payload report to check.
+  :param plan: Schema-validated exact plan the report must describe.
+  :param partial: When true, report fields the planner did not record are tolerated so hand-written
+    provenance stays valid; broadcast payloads require every planner field.
+  :raises ValueError: When a recorded field is malformed or disagrees with the plan.
+  """
+
+  if not partial:
+    missing = sorted({
+      "policy", "low_quant_type", "high_quant_type", "high_layers", "low_layers", "exclude_layers"
+    } - set(report))
+    if missing:
+      raise ValueError(f"Auto-precision planning report is missing planner fields {missing}.")
+  for key in ("high_layers", "low_layers"):
+    if key in report and report[key] != plan[key]:
+      raise ValueError("Auto-precision report high/low layer maps do not match the exact plan.")
+  if "low_quant_type" in report and report["low_quant_type"] != plan["low_quant_type"]:
+    raise ValueError(f"Auto-precision report low_quant_type {report['low_quant_type']!r} does not "
+                     f"match the exact plan low_quant_type {plan['low_quant_type']!r}.")
+  if "high_quant_type" in report:
+    expected_high = _plan_high_type(plan)
+    declared_high = report["high_quant_type"]
+    if plan["high_layers"] and declared_high != expected_high:
+      raise ValueError(f"Auto-precision report high_quant_type {declared_high!r} does not match "
+                       f"the high precision type {expected_high!r} derived from the exact plan "
+                       "high_layers.")
+    if not plan["high_layers"] and (not isinstance(declared_high, str) or
+                                    (declared_high != "bf16"
+                                     and native_family(declared_high) is None)):
+      raise ValueError(f"Auto-precision report high_quant_type {declared_high!r} is not a "
+                       "supported high precision type; an all-low plan reports either 'bf16' or "
+                       "the configured native high type.")
+  policy = report.get("policy")
+  if "policy" in report and policy not in _PLAN_POLICIES:
+    raise ValueError(f"Auto-precision report policy must be one of {list(_PLAN_POLICIES)}, got "
+                     f"{policy!r}.")
+  if "exclude_layers" in report:
+    exclude_layers = report["exclude_layers"]
+    if not isinstance(exclude_layers, list) or any(not isinstance(pattern, str)
+                                                   for pattern in exclude_layers):
+      raise ValueError("Auto-precision report exclude_layers must be a list of exclude patterns.")
+  _validate_report_scalars(report, partial=partial)
+  if policy == "gradient" or any(key in report
+                                 for key in ("gradient", "gradient_steps", "phase_forwards")):
+    _validate_gradient_report(report, set(plan["supported_low_layers"]))
+    if report.get("policy") != "gradient":
+      raise ValueError("Auto-precision gradient report policy must be 'gradient'.")
+  _validate_report_groups(report, plan)
+  _validate_report_accounting(report, plan)
 
 
 def _validate_plan_payload(payload: Any) -> None:
@@ -1597,33 +1793,7 @@ def _validate_plan_payload(payload: Any) -> None:
   report = payload["report"]
   if not isinstance(report, dict):
     raise ValueError("Auto-precision planning report must be a JSON object.")
-  if report.get("high_layers") != plan["high_layers"] or report.get(
-      "low_layers") != plan["low_layers"]:
-    raise ValueError("Auto-precision report high/low layer maps do not match the exact plan.")
-  if report.get("low_quant_type") != plan["low_quant_type"]:
-    raise ValueError(f"Auto-precision report low_quant_type {report.get('low_quant_type')!r} does "
-                     f"not match the exact plan low_quant_type {plan['low_quant_type']!r}.")
-  expected_high = _plan_high_type(plan)
-  declared_high = report.get("high_quant_type")
-  if plan["high_layers"] and declared_high != expected_high:
-    raise ValueError(f"Auto-precision report high_quant_type {declared_high!r} does not match the "
-                     f"high precision type {expected_high!r} derived from the exact plan "
-                     "high_layers.")
-  if not plan["high_layers"] and declared_high != "bf16" and native_family(declared_high) is None:
-    raise ValueError(f"Auto-precision report high_quant_type {declared_high!r} is not a supported "
-                     "high precision type; an all-low plan reports either 'bf16' or the configured "
-                     "native high type.")
-  policy = report.get("policy")
-  if policy not in _PLAN_POLICIES:
-    raise ValueError(f"Auto-precision report policy must be one of {list(_PLAN_POLICIES)}, got "
-                     f"{policy!r}.")
-  exclude_layers = report.get("exclude_layers")
-  if not isinstance(exclude_layers, list) or any(not isinstance(pattern, str)
-                                                 for pattern in exclude_layers):
-    raise ValueError("Auto-precision report exclude_layers must be a list of exclude patterns.")
-  _validate_report_scalars(report)
-  if policy == "gradient":
-    _validate_gradient_report(report, set(plan["supported_low_layers"]))
+  _validate_report_against_plan(report, plan, partial=False)
   embedded = plan.get("report")
   if isinstance(embedded, Mapping) and report != dict(embedded):
     drifted = sorted(key for key in set(report) | set(embedded)
@@ -1636,31 +1806,28 @@ def _validate_plan_report_for_replay(plan: Mapping[str, Any]) -> None:
   """Validate the report embedded in a loaded plan before any replay execution.
 
   Plan generation validates the whole ``plan``/``report`` payload, but a plan loaded from disk or
-  from a component manifest only passed the JSON plan schema: its embedded ``report`` is copied
-  verbatim into ``module._auto_precision_result`` by replay. A gradient report therefore has to
-  pass the same bounded gradient schema again on every replay path, and its high/low layer maps
-  must still match the exact plan. Observer and fixed_role reports keep their existing replay
-  compatibility and are not re-validated here.
+  from a component manifest only passed the JSON plan schema: replay copies its embedded report
+  into ``module._auto_precision_result``. Every embedded report is therefore re-validated against
+  the exact plan with the generation rules for all planning policies: its high/low layer maps,
+  quant types, policy, exclude patterns, scalar accounting and role groups must still describe
+  the plan, and a gradient report must also pass the bounded gradient schema. A plan without an
+  embedded report (omitted, ``null`` or the empty object written by
+  ``build_auto_precision_plan(report=None)``) keeps its replay compatibility, and a hand-written
+  provenance report only checks the fields it records.
 
   :param plan: Schema-validated exact plan whose embedded report is checked.
-  :raises ValueError: When the embedded gradient report is unbounded, mistyped, inconsistent or
-    does not match the plan.
+  :raises ValueError: When the embedded report is malformed or disagrees with the exact plan.
   """
 
   report = plan.get("report")
-  if not isinstance(report, Mapping) or report.get("policy") != "gradient":
+  if not isinstance(report, Mapping) or not report:
     return
   resolved = validate_auto_precision_plan_data(plan)
-  _validate_report_scalars(report)
-  if report.get("high_layers") != resolved["high_layers"] or report.get(
-      "low_layers") != resolved["low_layers"]:
-    raise ValueError("Auto-precision gradient plan report high/low layer maps do not match the "
-                     "exact plan.")
-  _validate_gradient_report(report, set(resolved["supported_low_layers"]))
+  _validate_report_against_plan(report, resolved, partial=True)
 
 
 def _validate_replay_plan_data(plan: Any) -> dict[str, Any]:
-  """Schema-validate one broadcast replay plan and its embedded gradient report."""
+  """Schema-validate one broadcast replay plan and its embedded report."""
 
   resolved = validate_auto_precision_plan_data(plan)
   _validate_plan_report_for_replay(resolved)
@@ -1831,8 +1998,8 @@ def _reject_legacy_bf16_high(module: nn.Module,
   can only consume DTensor activations through ``F.linear``. No layer order makes that executable:
   the BF16 layer may be the very first layer that receives a plain input. ``high_quant_type="bf16"``
   is therefore rejected for legacy DTensor layers even when the budget would select no group; an
-  all-low legacy plan needs a native high type (for example ``float8_per_row``) plus a
-  ``budget_ratio`` small enough that no group fits.
+  all-low legacy plan needs a native high type (for example ``float8_per_row``) together with
+  ``budget_ratio=0``.
   """
 
   legacy = _legacy_dtensor_candidates(module, metas, surface)
@@ -1849,7 +2016,7 @@ def _reject_legacy_bf16_high(module: nn.Module,
     "legacy DTensor shards return plain local tensors and a BF16 DTensor layer cannot consume "
     "them through F.linear. high_quant_type='bf16' is rejected for legacy DTensor layers even "
     "when the budget would select no group; for an all-low legacy plan use a native high type "
-    "(for example 'float8_per_row') together with a budget_ratio small enough that no group fits.")
+    "(for example 'float8_per_row') together with budget_ratio=0.")
 
 
 def _s0_policy_surface(module: nn.Module,
@@ -2111,6 +2278,10 @@ def _build_fixed_role_payload(module: nn.Module, config: QuantizeConfig, metas: 
                    ineligible_reasons=ineligible_reasons,
                    statistics=statistics,
                    token_domain=token_domain),
+    "execution": {
+      "fp8_fused_mlp": bool(getattr(config, "fp8_fused_mlp", False)),
+      "fp4_fused_mlp": bool(getattr(config, "fp4_fused_mlp", False)),
+    },
   }
   return _plan_payload(module,
                        metas,
@@ -2223,6 +2394,10 @@ def _build_observer_payload(module: nn.Module, config: QuantizeConfig, metas: di
                    benefits=benefits,
                    statistics=statistics,
                    token_domain=token_domain),
+    "execution": {
+      "fp8_fused_mlp": bool(getattr(config, "fp8_fused_mlp", False)),
+      "fp4_fused_mlp": bool(getattr(config, "fp4_fused_mlp", False)),
+    },
   }
   return _plan_payload(module,
                        metas,

@@ -110,6 +110,7 @@ def quantize_fp4(module: nn.Module,
     label="cache-dit NVFP4",
     log_tag="FP4",
     only_layers=only_layers,
+    resolve_conflicts=True,
     skip_unsupported_types=True,
     plan_error_label="cache-dit FP4",
   )
@@ -117,6 +118,9 @@ def quantize_fp4(module: nn.Module,
   excluded = list(quantize_config.exclude_layers or [])
   skipped_layers = dict(selection.skipped_layers)
   num_linear = selection.num_linear
+  type_counts: dict[str, int] = {}
+  for target in targets:
+    type_counts[target.quant_type] = type_counts.get(target.quant_type, 0) + 1
   if not targets:
     reasons = "; ".join(f"{name}: {reason}" for name, reason in list(skipped_layers.items())[:5])
     raise ValueError(
@@ -156,9 +160,15 @@ def quantize_fp4(module: nn.Module,
       replace_submodule(target.region, target.local_name, replacement)
     quantized_layers.append(target.full_name)
 
-  logger.info("[FP4] Quantized %d/%d linear layers with %s (cache_dit backend); "
-              "%d skipped.", len(quantized_layers), num_linear, quantize_config.quant_type,
-              len(skipped_layers))
+  excluded_count = max(num_linear - len(quantized_layers) - len(skipped_layers), 0)
+  plan_summary = ""
+  if quantize_config.precision_plan and type_counts:
+    breakdown = ", ".join(f"{qtype}: {count}" for qtype, count in sorted(type_counts.items()))
+    plan_summary = f" [plan: {breakdown}]"
+  logger.info(
+    "[FP4] Quantized %d/%d linear layers with %s (cache_dit backend)%s; "
+    "%d skipped, %d excluded.", len(quantized_layers), num_linear, quantize_config.quant_type,
+    plan_summary, len(skipped_layers), excluded_count)
 
   module._is_quantized = True
   module._quantize_config = quantize_config

@@ -473,10 +473,16 @@ def load_attn_backend_config(path_or_dict: str | dict, **kwargs) -> Optional[str
 def load_quantize_config(path_or_dict: str | dict, **kwargs) -> Optional[QuantizeConfig]:
   """Load only the `quantize_config` section from a config source.
 
+  Unknown keys in the `quantize_config` mapping raise a ``ValueError`` instead of being silently
+  dropped. String ``precision_plan`` / ``auto_precision`` values are parsed with the same casters
+  used by the generate/serve CLIs and launch YAML configs. Keys whose YAML value is ``null`` are
+  skipped so the ``QuantizeConfig`` default applies.
+
   :param path_or_dict: The file path to the YAML configuration file or a dictionary containing the
     configuration.
   :param kwargs: Additional keyword arguments forwarded to the underlying implementation.
-  :returns: An instance of QuantizeConfig containing the loaded quantize configuration.
+  :returns: An instance of QuantizeConfig containing the loaded quantize configuration, or None
+    when the config source does not define `quantize_config`.
   """
   if isinstance(path_or_dict, str):
     try:
@@ -493,13 +499,30 @@ def load_quantize_config(path_or_dict: str | dict, **kwargs) -> Optional[Quantiz
   if "quantize_config" not in quantize_kwargs:
     return None
   _qc = quantize_kwargs["quantize_config"]
-  quantize_config = QuantizeConfig(
-    **{
-      k: v
-      for k, v in _qc.items()
-      if k in QuantizeConfig.__dataclass_fields__ and not k.startswith("_") and v is not None
-    })
-  return quantize_config
+  if _qc is None:
+    return None
+  from collections.abc import Mapping
+
+  if not isinstance(_qc, Mapping):
+    raise ValueError("quantize_config must be a mapping of QuantizeConfig field names to values, "
+                     f"got {type(_qc).__name__}.")
+  valid_keys = frozenset(key for key in QuantizeConfig.__dataclass_fields__
+                         if not key.startswith("_"))
+  unknown_keys = sorted((key for key in _qc if not (isinstance(key, str) and key in valid_keys)),
+                        key=lambda key: (not isinstance(key, str), str(key)))
+  if unknown_keys:
+    raise ValueError(f"Unknown quantize_config key(s) {unknown_keys!r}. "
+                     f"Valid keys: {sorted(valid_keys)}")
+  qc_kwargs = {key: value for key, value in _qc.items() if value is not None}
+  if isinstance(qc_kwargs.get("precision_plan"), str) or isinstance(qc_kwargs.get("auto_precision"),
+                                                                    str):
+    from ..config_specs import _auto_precision, _precision_plan
+
+    if isinstance(qc_kwargs.get("precision_plan"), str):
+      qc_kwargs["precision_plan"] = _precision_plan(qc_kwargs["precision_plan"])
+    if isinstance(qc_kwargs.get("auto_precision"), str):
+      qc_kwargs["auto_precision"] = _auto_precision(qc_kwargs["auto_precision"])
+  return QuantizeConfig(**qc_kwargs)
 
 
 def load_configs(

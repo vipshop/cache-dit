@@ -1,7 +1,9 @@
+import copy
 import os
 import dataclasses
 import re
 import warnings
+from collections.abc import Mapping
 from typing import Optional, Dict, Any, List, Union, Callable
 from .backend import QuantizeBackend
 from .observers import QuantizationObserverConfig
@@ -648,8 +650,8 @@ def _resolve_auto_precision(auto_precision: Optional[Dict[str, Any]],
     value = auto_precision["budget_ratio"]
     if isinstance(value, bool) or not isinstance(value, (int, float)):
       raise TypeError(f"auto_precision['budget_ratio'] must be a float, got {type(value)}.")
-    if not 0.0 < float(value) <= 1.0:
-      raise ValueError(f"auto_precision['budget_ratio'] must be in (0, 1], got {value!r}.")
+    if not 0.0 <= float(value) <= 1.0:
+      raise ValueError(f"auto_precision['budget_ratio'] must be in [0, 1], got {value!r}.")
     resolved["budget_ratio"] = float(value)
   if "calibration_fn" in auto_precision:
     value = auto_precision["calibration_fn"]
@@ -786,6 +788,29 @@ _CACHE_DIT_NATIVE_TYPES = (_CACHE_DIT_FP8_TYPES | _CACHE_DIT_FP8_WEIGHT_ONLY_TYP
 _CACHE_DIT_ONLINE_TYPES = (_CACHE_DIT_FP8_TYPES | _CACHE_DIT_FP8_WEIGHT_ONLY_TYPES
                            | {"nvfp4", "mxfp4_weight_only", "fp6_weight_only", "fp6_w6a6"}
                            | _CACHE_DIT_FP4_WEIGHT_ONLY_TYPES)
+# Keys read from each `components_to_quantize[component]` override mapping by
+# `QuantizeConfig.expand_configs`; any other key is rejected instead of being silently dropped.
+_COMPONENT_OVERRIDE_KEYS = frozenset({
+  "auto_precision",
+  "backend",
+  "calibrate_fn",
+  "exclude_layers",
+  "filter_fn",
+  "fp4_fused_mlp",
+  "fp4_kwargs",
+  "fp8_fused_mlp",
+  "mxfp4_block_size",
+  "mxfp4_quantize_device",
+  "observer",
+  "per_tensor_fallback",
+  "precision_plan",
+  "quant_type",
+  "regional_quantize",
+  "repeated_blocks",
+  "serialize_to",
+  "svdq_kwargs",
+  "verbose",
+})
 
 
 @dataclasses.dataclass
@@ -1434,9 +1459,34 @@ class QuantizeConfig:
   def expand_configs(cls, config: "QuantizeConfig") -> List["QuantizeConfig"]:
     """Expand a multi-component config into one config per target component.
 
+    Mutable fields (``exclude_layers``, ``repeated_blocks``, ``precision_plan``, ``svdq_kwargs``,
+    ``fp4_kwargs``, ``auto_precision``, ``observer``) are copied per expanded config, so sibling
+    components, the source config and caller-provided override containers never share mutable
+    state. Callables (``filter_fn``, ``calibrate_fn``, ``auto_precision["calibration_fn"]``) keep
+    their original reference.
+
+    Per-component override mappings accept only the keys read by this method
+    (``_COMPONENT_OVERRIDE_KEYS``): unknown keys raise ``ValueError`` and non-mapping overrides
+    raise ``TypeError``, validated for every component before any expanded config is built.
+
     :param config: Source config that may target multiple components.
     :returns: One derived config per component-specific quantization target.
     """
+
+    def clone(value: Any) -> Any:
+      if callable(value):
+        return value
+      if isinstance(value, dict):
+        return {key: clone(item) for key, item in value.items()}
+      if isinstance(value, list):
+        return [clone(item) for item in value]
+      return copy.deepcopy(value)
+
+    def clone_fields() -> Dict[str, Any]:
+      return {
+        field.name: clone(getattr(config, field.name))
+        for field in dataclasses.fields(config)
+      }
 
     # Transfer components_to_quantize to mutiple simple configs, each
     # with only 1 component to quantize, and the same quantization type.
@@ -1444,12 +1494,23 @@ class QuantizeConfig:
       return [config]
 
     if isinstance(config.components_to_quantize, list):
-      return [
-        dataclasses.replace(config, components_to_quantize=[component])
-        for component in config.components_to_quantize
-      ]
+      expanded = []
+      for component in config.components_to_quantize:
+        fields = clone_fields()
+        fields["components_to_quantize"] = [component]
+        expanded.append(dataclasses.replace(config, **fields))
+      return expanded
 
     if isinstance(config.components_to_quantize, dict):
+      for component, cfg in config.components_to_quantize.items():
+        if not isinstance(cfg, Mapping):
+          raise TypeError(f"components_to_quantize[{component!r}] must be a mapping of "
+                          f"per-component overrides, got {type(cfg).__name__}.")
+        unknown = sorted((key for key in cfg if key not in _COMPONENT_OVERRIDE_KEYS), key=repr)
+        if unknown:
+          raise ValueError(f"Unknown override key(s) {unknown} in "
+                           f"components_to_quantize[{component!r}]; allowed keys are "
+                           f"{sorted(_COMPONENT_OVERRIDE_KEYS)}.")
       expanded = []
       for component, cfg in config.components_to_quantize.items():
         component_quant_type = cfg.get("quant_type", config.quant_type)
@@ -1461,30 +1522,31 @@ class QuantizeConfig:
           config.fp4_kwargs if component_quant_type in ("nvfp4", "nvfp4_weight_only")
           and str(normalized_backend).upper() == "CACHE_DIT" else None,
         )
-        expanded.append(
-          dataclasses.replace(
-            config,
-            backend=cfg.get("backend", config.backend),
-            components_to_quantize=[component],
-            quant_type=component_quant_type,
-            exclude_layers=cfg.get("exclude_layers", config.exclude_layers),
-            regional_quantize=cfg.get("regional_quantize", config.regional_quantize),
-            repeated_blocks=cfg.get("repeated_blocks", config.repeated_blocks),
-            filter_fn=cfg.get("filter_fn", config.filter_fn),
-            per_tensor_fallback=cfg.get("per_tensor_fallback", config.per_tensor_fallback),
-            precision_plan=cfg.get("precision_plan", config.precision_plan),
-            calibrate_fn=cfg.get("calibrate_fn", config.calibrate_fn),
-            serialize_to=cfg.get("serialize_to", config.serialize_to),
-            svdq_kwargs=cfg.get("svdq_kwargs", config.svdq_kwargs),
-            fp8_fused_mlp=cfg.get("fp8_fused_mlp", config.fp8_fused_mlp),
-            fp4_fused_mlp=cfg.get("fp4_fused_mlp", config.fp4_fused_mlp),
-            mxfp4_block_size=cfg.get("mxfp4_block_size", config.mxfp4_block_size),
-            mxfp4_quantize_device=cfg.get("mxfp4_quantize_device", config.mxfp4_quantize_device),
-            verbose=cfg.get("verbose", config.verbose),
-            observer=cfg.get("observer", config.observer),
-            fp4_kwargs=component_fp4_kwargs,
-            auto_precision=cfg.get("auto_precision", config.auto_precision),
-          ))
+        overrides = {
+          "backend": component_backend,
+          "components_to_quantize": [component],
+          "quant_type": component_quant_type,
+          "exclude_layers": cfg.get("exclude_layers", config.exclude_layers),
+          "regional_quantize": cfg.get("regional_quantize", config.regional_quantize),
+          "repeated_blocks": cfg.get("repeated_blocks", config.repeated_blocks),
+          "filter_fn": cfg.get("filter_fn", config.filter_fn),
+          "per_tensor_fallback": cfg.get("per_tensor_fallback", config.per_tensor_fallback),
+          "precision_plan": cfg.get("precision_plan", config.precision_plan),
+          "calibrate_fn": cfg.get("calibrate_fn", config.calibrate_fn),
+          "serialize_to": cfg.get("serialize_to", config.serialize_to),
+          "svdq_kwargs": cfg.get("svdq_kwargs", config.svdq_kwargs),
+          "fp8_fused_mlp": cfg.get("fp8_fused_mlp", config.fp8_fused_mlp),
+          "fp4_fused_mlp": cfg.get("fp4_fused_mlp", config.fp4_fused_mlp),
+          "mxfp4_block_size": cfg.get("mxfp4_block_size", config.mxfp4_block_size),
+          "mxfp4_quantize_device": cfg.get("mxfp4_quantize_device", config.mxfp4_quantize_device),
+          "verbose": cfg.get("verbose", config.verbose),
+          "observer": cfg.get("observer", config.observer),
+          "fp4_kwargs": component_fp4_kwargs,
+          "auto_precision": cfg.get("auto_precision", config.auto_precision),
+        }
+        fields = clone_fields()
+        fields.update({key: clone(value) for key, value in overrides.items()})
+        expanded.append(dataclasses.replace(config, **fields))
       return expanded
 
     raise ValueError("components_to_quantize should be either a list or a dict.")

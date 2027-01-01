@@ -310,3 +310,217 @@ def test_qwen_image_cp_plan_gate_follows_pep440_versions(
     assert set(plan) == {"transformer_blocks.0", "transformer_blocks.*", "pos_embed", "proj_out"}
     assert set(plan["transformer_blocks.0"]) == {"hidden_states", "encoder_hidden_states"}
     assert set(plan["transformer_blocks.*"]) == {"encoder_hidden_states_mask"}
+
+
+def test_precision_plan_equal_length_conflicts_fail_closed(monkeypatch):
+  """Equal-length conflicting patterns raise on every native path before mutation."""
+  from torch import nn
+
+  from cache_dit.quantization import QuantizeConfig, precision_plan, quantize
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.native_select import select_native_targets
+  from cache_dit.quantization.precision_plan import collect_explicit_meta, resolve_quant_type
+  from cache_dit.quantization.shard import resolve_layer_quant_type
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr(precision_plan, "_check_cuda_gate", lambda _types: None)
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a: (12, 0))
+  monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+  fp8_types = frozenset(
+    {"float8_per_row", "float8_per_tensor", "float8_per_block", "float8_weight_only"})
+
+  class Toy(nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.attn = nn.Module()
+      self.attn.to_k = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+      self.attn.x_to_q = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+      self.proj_out = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+
+  plans = ({
+    "x_to": "float8_weight_only",
+    "to_q": "float8_per_row"
+  }, {
+    "to_q": "float8_per_row",
+    "x_to": "float8_weight_only"
+  })
+  assert resolve_layer_quant_type(("to_q", ), "float8_per_row",
+                                  {"to_q": "float8_weight_only"}) == "float8_weight_only"
+  assert resolve_layer_quant_type(("abcde", ), "float8_per_row", {
+    "abc": "float8_weight_only",
+    "cde": "float8_weight_only"
+  }) == "float8_weight_only"
+  assert resolve_layer_quant_type(("none", ), "float8_per_row",
+                                  {"abc": "float8_weight_only"}) == "float8_per_row"
+  for plan in plans:
+    with pytest.raises(ValueError, match="Conflicting precision_plan patterns"):
+      resolve_layer_quant_type(("x_to_q", ), "float8_per_row", plan)
+    qtype, matched, conflicts = resolve_quant_type(("x_to_q", ), "float8_per_row", plan)
+    assert qtype == "float8_per_row" and sorted(matched) == ["to_q", "x_to"]
+    assert {pattern for pattern, _ in conflicts} == {"x_to", "to_q"}
+    fp8_config = QuantizeConfig(backend="cache_dit",
+                                quant_type="float8_per_row",
+                                regional_quantize=False,
+                                exclude_layers=[],
+                                precision_plan=plan)
+    for resolve_conflicts in (True, False):
+      for only_layers in (None, {"attn.to_k"}):
+        with pytest.raises(ValueError, match="Conflicting precision_plan patterns"):
+          select_native_targets(Toy(),
+                                fp8_config,
+                                allowed_types=fp8_types,
+                                label="cache-dit FP8",
+                                log_tag="FP8",
+                                only_layers=only_layers,
+                                resolve_conflicts=resolve_conflicts)
+    for exclude_layers in ([], ["x_to_q"]):
+      model = Toy()
+      with pytest.raises(ValueError, match="Conflicting precision_plan patterns"):
+        quantize(
+          model,
+          QuantizeConfig(backend="cache_dit",
+                         quant_type="float8_per_row",
+                         regional_quantize=False,
+                         exclude_layers=exclude_layers,
+                         precision_plan=plan))
+      assert type(model.attn.to_k) is nn.Linear
+      assert type(model.attn.x_to_q) is nn.Linear
+      assert not hasattr(model, "_is_quantized")
+    nvfp4_config = QuantizeConfig(backend="cache_dit",
+                                  quant_type="nvfp4",
+                                  regional_quantize=False,
+                                  exclude_layers=[],
+                                  precision_plan={
+                                    "x_to": "nvfp4_weight_only",
+                                    "to_q": "nvfp4"
+                                  })
+    with pytest.raises(ValueError, match="Conflicting precision_plan patterns"):
+      quantize(Toy(), nvfp4_config)
+    mixed_config = QuantizeConfig(backend="cache_dit",
+                                  quant_type="nvfp4",
+                                  regional_quantize=False,
+                                  exclude_layers=[],
+                                  precision_plan={
+                                    "x_to": "float8_per_row",
+                                    "to_q": "nvfp4_weight_only"
+                                  })
+    mixed = Toy()
+    with pytest.raises(ValueError, match="Conflicting precision_plan patterns"):
+      quantize(mixed, mixed_config)
+    assert type(mixed.attn.x_to_q) is nn.Linear and not hasattr(mixed, "_is_quantized")
+    with pytest.raises(ValueError, match="Conflicting precision_plan patterns"):
+      collect_explicit_meta(Toy(), mixed_config, {}, {})
+
+
+def test_precision_plan_exclude_visibility_and_log_counts(monkeypatch):
+  """Excluded plan patterns warn, excluded counts balance, and plan types are logged."""
+  from torch import nn
+
+  from cache_dit.quantization import QuantizeConfig, native_select, precision_plan, quantize
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.native_select import NativeSelection, select_native_targets
+  from cache_dit.quantization.precision_plan import collect_explicit_meta
+
+  import importlib
+
+  from cache_dit.quantization.fp8.linear import QW8A8Linear, QW8A16Linear
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr(precision_plan, "_check_cuda_gate", lambda _types: None)
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a: (12, 0))
+  monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+  @classmethod
+  def _fp8(cls, linear, mode):
+    tag = f"{cls.__name__}:{mode}"
+    fake = nn.Module()
+    fake.tag = tag
+    fake.weight = torch.nn.Parameter(linear.weight.detach().clone(), requires_grad=False)
+    fake.bias = linear.bias
+    return fake
+
+  monkeypatch.setattr(QW8A8Linear, "from_linear", _fp8)
+  monkeypatch.setattr(QW8A16Linear, "from_linear", _fp8)
+  fp8_mod = importlib.import_module("cache_dit.quantization.fp8.quantize")
+  warnings: list[str] = []
+  infos: list[str] = []
+
+  def _capture(bucket):
+
+    def _spy(msg, *args, **kwargs):
+      del kwargs
+      bucket.append(msg % args if args else str(msg))
+
+    return _spy
+
+  monkeypatch.setattr(native_select.logger, "warning", _capture(warnings))
+  monkeypatch.setattr(precision_plan.logger, "warning", _capture(warnings))
+  monkeypatch.setattr(fp8_mod.logger, "info", _capture(infos))
+
+  class Toy(nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.first = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+      self.keep = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+      self.drop_mod = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+      self.bad = nn.Linear(8, 8, bias=False, dtype=torch.float32)
+
+  fp8_types = frozenset(
+    {"float8_per_row", "float8_per_tensor", "float8_per_block", "float8_weight_only"})
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="float8_per_row",
+                          regional_quantize=False,
+                          precision_plan={"drop_mod": "float8_weight_only"})
+  selection = select_native_targets(Toy(),
+                                    config,
+                                    allowed_types=fp8_types,
+                                    label="cache-dit FP8",
+                                    log_tag="FP8")
+  assert NativeSelection._fields == ("targets", "skipped_layers", "num_linear", "regions")
+  assert len(selection) == 4
+  targets, skipped, num_linear, _regions = selection
+  assert {target.full_name for target in targets} == {"first", "keep"}
+  assert set(skipped) == {"bad"}
+  excluded_count = max(num_linear - len(targets) - len(skipped), 0)
+  assert len(targets) + len(skipped) + excluded_count == num_linear == 4
+  assert excluded_count == 1
+  assert any("'drop_mod' (1 excluded, 0 filtered)" in msg and "exclude_layers" in msg
+             for msg in warnings), warnings
+
+  warnings.clear()
+  explicit = collect_explicit_meta(
+    Toy(),
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   regional_quantize=False,
+                   precision_plan={
+                     "drop_mod": "nvfp4",
+                     "does_not_exist": "nvfp4",
+                     "keep": "nvfp4_weight_only"
+                   }), {}, {})
+  assert "drop_mod" not in explicit and "keep" in explicit
+  assert any("'drop_mod'" in msg and "excluded by exclude_layers" in msg for msg in warnings)
+  assert any("'does_not_exist'" in msg and "did not match any quantizable layer." in msg
+             for msg in warnings)
+  assert not any("'keep'" in msg for msg in warnings)
+
+  warnings.clear()
+  infos.clear()
+  model = Toy()
+  quantize(
+    model,
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="float8_per_row",
+                   regional_quantize=False,
+                   precision_plan={"first": "float8_weight_only"}))
+  assert model.first.tag == "QW8A16Linear:per_row"
+  assert model.keep.tag == "QW8A8Linear:per_row"
+  assert type(model.drop_mod) is nn.Linear and type(model.bad) is nn.Linear
+  assert any(
+    "Quantized 2/4 linear layers" in msg
+    and "[plan: float8_per_row: 1, float8_weight_only: 1]" in msg and "1 skipped, 1 excluded" in msg
+    for msg in infos), infos

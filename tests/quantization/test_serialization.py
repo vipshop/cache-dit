@@ -1431,7 +1431,8 @@ def test_auto_precision_component_and_standalone_plan_roundtrip(work_dir: Path) 
   first_high = next(iter(tampered["auto_precision"]["high_layers"]))
   tampered["auto_precision"]["high_layers"][first_high] = "bf16"
   manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
-  with pytest.raises(ValueError, match="does not match native checkpoint layers"):
+  with pytest.raises(ValueError,
+                     match="(?:do|does) not match (the exact plan|native checkpoint layers)"):
     load_quantized_component(ToyTransformer().cuda(), component_dir)
 
 

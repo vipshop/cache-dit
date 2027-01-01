@@ -662,3 +662,268 @@ def test_ring_lse_gate_keeps_supports_context_parallel_contract():
   }.issubset(_AttnBackendRegistry._no_return_lse)
   for backend in _RING_LSE_UNSUPPORTED_BACKENDS:
     assert _AttnBackend(backend).value == backend
+
+
+def _q19_allow_quantize_backend(monkeypatch):
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+
+
+def test_q19_quantize_config_rejects_unknown_keys(monkeypatch):
+  """Unknown quantize_config keys fail closed instead of being silently ignored."""
+  from cache_dit.caching.load_configs import load_quantize_config
+
+  _q19_allow_quantize_backend(monkeypatch)
+  cases = [
+    ({
+      "quant_typo_unknown_key": 123
+    }, "quant_typo_unknown_key"),
+    ({
+      "precision_plans": {
+        "attn.to_q": "float8_per_row"
+      }
+    }, "precision_plans"),
+    ({
+      "exclude_layer": ["embed"]
+    }, "exclude_layer"),
+    ({
+      "_auto_precision_has_nvfp4": True
+    }, "_auto_precision_has_nvfp4"),
+    ({
+      1: "value"
+    }, "[1]"),
+  ]
+  for extra, needle in cases:
+    with pytest.raises(ValueError) as exc_info:
+      load_quantize_config({"quantize_config": {"quant_type": "float8_per_row", **extra}})
+    message = str(exc_info.value)
+    assert "Unknown quantize_config key(s)" in message
+    assert needle in message
+    assert "Valid keys:" in message and "quant_type" in message
+  with pytest.raises(ValueError) as exc_info:
+    load_quantize_config(
+      {"quantize_config": {
+        "precision_plan": "not-a-pair",
+        "unky_unknown_key": 1
+      }})
+  assert "unky_unknown_key" in str(exc_info.value)
+  assert "pattern:quant_type" not in str(exc_info.value)
+
+
+def test_q19_quantize_config_null_missing_and_non_mapping(monkeypatch):
+  """Missing/null sections return None, non-mappings raise ValueError, null keys keep defaults."""
+  from cache_dit.caching.load_configs import load_quantize_config
+  from cache_dit.quantization import QuantizeConfig
+
+  _q19_allow_quantize_backend(monkeypatch)
+  assert load_quantize_config({"cache_config": {"max_warmup_steps": 8}}) is None
+  assert load_quantize_config({"quantize_config": None}) is None
+  for value, type_name in ((["float8_per_row"], "list"), ("float8_per_row", "str"), (123, "int")):
+    with pytest.raises(ValueError) as exc_info:
+      load_quantize_config({"quantize_config": value})
+    assert "quantize_config must be a mapping" in str(exc_info.value)
+    assert type_name in str(exc_info.value)
+  config = load_quantize_config({
+    "quantize_config": {
+      "quant_type": "float8_per_row",
+      "exclude_layers": None,
+      "verbose": None,
+      "precision_plan": None,
+      "auto_precision": None,
+    }
+  })
+  default = QuantizeConfig(quant_type="float8_per_row")
+  assert config.exclude_layers == default.exclude_layers
+  assert config.verbose is False
+  assert config.precision_plan is None and config.auto_precision is None
+  public_fields = sorted(k for k in QuantizeConfig.__dataclass_fields__ if not k.startswith("_"))
+  for field in public_fields:
+    cfg = load_quantize_config({"quantize_config": {"quant_type": "float8_per_row", field: None}})
+    assert isinstance(cfg, QuantizeConfig)
+
+
+def test_q19_quantize_config_parses_string_precision_plan(monkeypatch, tmp_path):
+  """String precision_plan uses the CLI/YAML caster and matches the mapping form."""
+  from cache_dit.caching.load_configs import load_quantize_config
+
+  _q19_allow_quantize_backend(monkeypatch)
+  plan = {"attn.to_q": "float8_per_block", "attn.to_v": "float8_per_row"}
+  mapping_cfg = load_quantize_config({
+    "quantize_config": {
+      "quant_type": "float8_per_row",
+      "backend": "cache_dit",
+      "precision_plan": plan
+    }
+  })
+  string_cfg = load_quantize_config({
+    "quantize_config": {
+      "quant_type": "float8_per_row",
+      "backend": "cache_dit",
+      "precision_plan": "attn.to_q:float8_per_block+attn.to_v:float8_per_row"
+    }
+  })
+  assert mapping_cfg.precision_plan == plan
+  assert string_cfg.precision_plan == mapping_cfg.precision_plan
+  yaml_path = tmp_path / "q19_plan.yaml"
+  yaml_path.write_text(
+    yaml.safe_dump({
+      "quantize_config": {
+        "quant_type": "float8_per_row",
+        "backend": "cache_dit",
+        "precision_plan": "attn.to_q:float8_per_block+attn.to_v:float8_per_row",
+      }
+    }))
+  assert load_quantize_config(str(yaml_path)).precision_plan == plan
+  for value in ("attn.to_q:bf16", "no_colon", ""):
+    with pytest.raises(ValueError):
+      load_quantize_config({"quantize_config": {"precision_plan": value}})
+
+
+def test_q19_quantize_config_parses_string_auto_precision(monkeypatch):
+  """String auto_precision uses the CLI/YAML caster and matches the mapping form."""
+  from cache_dit.caching.load_configs import load_quantize_config
+
+  _q19_allow_quantize_backend(monkeypatch)
+  mapping = {"policy": "fixed_role", "high_quant_type": "float8_per_row", "budget_ratio": 0.2}
+  mapping_cfg = load_quantize_config({
+    "quantize_config": {
+      "quant_type": "nvfp4",
+      "backend": "cache_dit",
+      "auto_precision": mapping,
+    }
+  })
+  text = "policy=fixed_role+high_quant_type=float8_per_row+budget_ratio=0.2"
+  string_cfg = load_quantize_config(
+    {"quantize_config": {
+      "quant_type": "nvfp4",
+      "backend": "cache_dit",
+      "auto_precision": text,
+    }})
+  assert string_cfg.auto_precision == mapping_cfg.auto_precision
+  assert string_cfg.auto_precision == {
+    "enabled": True,
+    "high_quant_type": "float8_per_row",
+    "budget_ratio": 0.2,
+    "policy": "fixed_role",
+    "calibration_fn": None,
+  }
+  replay = load_quantize_config({
+    "quantize_config": {
+      "quant_type": "nvfp4",
+      "backend": "cache_dit",
+      "auto_precision": "policy=replay+plan_path=./plan.json",
+    }
+  })
+  assert replay.auto_precision["policy"] == "replay"
+  assert replay.auto_precision["plan_path"] == "./plan.json"
+  for value in ("policy=observer+budget_ratio=0.2", "policy=fixed_role+bogus=1", "not_a_pair"):
+    with pytest.raises(ValueError):
+      load_quantize_config({
+        "quantize_config": {
+          "quant_type": "nvfp4",
+          "backend": "cache_dit",
+          "auto_precision": value,
+        }
+      })
+
+
+def test_q19_load_configs_return_contract_unchanged(monkeypatch, tmp_path):
+  """load_configs keeps its fixed five keys for cache-only and mixed YAML files."""
+  from cache_dit.caching.load_configs import load_quantize_config
+  from cache_dit.quantization import QuantizeConfig
+
+  _q19_allow_quantize_backend(monkeypatch)
+  expected_keys = {
+    "cache_config",
+    "calibrator_config",
+    "parallelism_config",
+    "attention_backend",
+    "quantize_config",
+  }
+  cache_yaml = tmp_path / "q19_cache.yaml"
+  cache_yaml.write_text(
+    yaml.safe_dump({
+      "cache_config": {
+        "cache_type": "DBCache",
+        "max_warmup_steps": 8,
+        "residual_diff_threshold": 0.12,
+      }
+    }))
+  assert load_quantize_config(str(cache_yaml)) is None
+  configs = cache_dit.load_configs(str(cache_yaml))
+  assert set(configs.keys()) == expected_keys
+  assert type(configs["cache_config"]).__name__ == "DBCacheConfig"
+  assert configs["quantize_config"] is None
+  mixed_yaml = tmp_path / "q19_mixed.yaml"
+  mixed_yaml.write_text(
+    yaml.safe_dump({
+      "cache_config": {
+        "cache_type": "DBCache",
+        "max_warmup_steps": 4
+      },
+      "quantize_config": {
+        "quant_type": "float8_per_row",
+        "backend": "cache_dit",
+        "precision_plan": "attn.to_q:float8_per_block+attn.to_v:float8_per_row",
+      },
+    }))
+  mixed = cache_dit.load_configs(str(mixed_yaml))
+  assert set(mixed.keys()) == expected_keys
+  assert isinstance(mixed["quantize_config"], QuantizeConfig)
+  assert mixed["quantize_config"].precision_plan == {
+    "attn.to_q": "float8_per_block",
+    "attn.to_v": "float8_per_row",
+  }
+  as_tuple = cache_dit.load_configs(str(mixed_yaml), return_dict=False)
+  assert isinstance(as_tuple, tuple) and len(as_tuple) == 5
+  assert isinstance(as_tuple[4], QuantizeConfig)
+
+
+def test_q19_yaml_to_enable_cache_passes_parsed_quantize_config(monkeypatch, tmp_path):
+  """YAML -> load_configs -> enable_cache(**configs) (sglang's entry) reaches quantization."""
+  import cache_dit.caching.cache_interface as cache_interface
+  from cache_dit.quantization import QuantizeConfig
+
+  _q19_allow_quantize_backend(monkeypatch)
+  yaml_path = tmp_path / "q19_sglang.yaml"
+  yaml_path.write_text(
+    "cache_config:\n"
+    "  cache_type: DBCache\n"
+    "  Fn_compute_blocks: 1\n"
+    "  Bn_compute_blocks: 0\n"
+    "  max_warmup_steps: 1\n"
+    "  residual_diff_threshold: 0.05\n"
+    "quantize_config:\n"
+    "  quant_type: float8_per_row\n"
+    "  backend: cache_dit\n"
+    "  precision_plan: \"attn.to_q:float8_per_block+attn.to_v:float8_per_row\"\n")
+  configs = cache_dit.load_configs(str(yaml_path))
+  calls = []
+
+  def _quantize_spy(module, quantize_config=None):
+    calls.append((module, quantize_config))
+    return module
+
+  monkeypatch.setattr(cache_interface, "quantize", _quantize_spy)
+  cached_steps, tag = _enable_from(configs)
+  assert len(calls) == 1
+  _, quantize_config = calls[0]
+  assert isinstance(quantize_config, QuantizeConfig)
+  assert quantize_config.precision_plan == {
+    "attn.to_q": "float8_per_block",
+    "attn.to_v": "float8_per_row",
+  }
+  assert cached_steps == [1, 2, 3, 4, 5, 6, 7]
+  assert tag.startswith("DBCache_")
+
+  bad_path = tmp_path / "q19_bad_quantize.yaml"
+  bad_path.write_text("cache_config:\n"
+                      "  cache_type: DBCache\n"
+                      "quantize_config:\n"
+                      "  quant_type: float8_per_row\n"
+                      "  precision_plans:\n"
+                      "    attn.to_q: float8_per_row\n")
+  with pytest.raises(ValueError) as exc_info:
+    cache_dit.load_configs(str(bad_path))
+  assert "precision_plans" in str(exc_info.value)

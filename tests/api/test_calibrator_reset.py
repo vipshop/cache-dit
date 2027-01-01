@@ -375,3 +375,172 @@ def test_partially_reset_config_stays_an_increment(name, entry):
     cache_dit.disable_cache(adapter)
     del pipe, adapter
     gc.collect()
+
+
+def test_metrics_psnr_range_and_data_range_contract(monkeypatch):
+  """`calculate_psnr` honours dtype peaks and an explicit `data_range` without optional extras."""
+  import math
+
+  import numpy as np
+
+  from cache_dit.metrics import metrics as metrics_module
+  from cache_dit.metrics.metrics import calculate_psnr, compute_psnr_file
+
+  def oracle(image_true, image_test, peak):
+    diff = image_true.astype(np.float64) - image_test.astype(np.float64)
+    mse = float(np.mean(diff ** 2))
+    return float("inf") if mse == 0.0 else 20.0 * math.log10(peak / math.sqrt(mse))
+
+  zeros = np.zeros((8, 8, 3), dtype=np.uint8)
+  full = np.full((8, 8, 3), 255, dtype=np.uint8)
+  assert calculate_psnr(zeros, full) == pytest.approx(0.0, abs=1e-9)
+  assert calculate_psnr(full, zeros) == pytest.approx(0.0, abs=1e-9)
+  assert calculate_psnr(zeros, zeros.copy()) == float("inf")
+  ones = np.ones((8, 8, 3), dtype=np.uint8)
+  assert calculate_psnr(zeros, ones) == pytest.approx(48.1308036, abs=1e-4)
+
+  u16_zeros = np.zeros((8, 8, 3), dtype=np.uint16)
+  u16_shifted = np.full((8, 8, 3), 256, dtype=np.uint16)
+  assert calculate_psnr(u16_zeros,
+                        u16_shifted) == pytest.approx(oracle(u16_zeros, u16_shifted, 65535.0),
+                                                      rel=1e-9)
+  assert calculate_psnr(u16_zeros, u16_shifted,
+                        data_range=65535.0) == pytest.approx(oracle(u16_zeros, u16_shifted,
+                                                                    65535.0),
+                                                             rel=1e-9)
+
+  float_true = np.linspace(0.0, 0.5, 64, dtype=np.float32).reshape(8, 8)
+  float_test = float_true + 0.1
+  assert calculate_psnr(float_true, float_test,
+                        data_range=1.0) == pytest.approx(oracle(float_true, float_test, 1.0),
+                                                         rel=1e-9)
+  warnings = []
+  monkeypatch.setattr(metrics_module, "_WARNED_FLOAT_PSNR_RANGE", False)
+  monkeypatch.setattr(
+    metrics_module.logger,
+    "warning",
+    lambda message, *args, **kwargs: warnings.append(message % args if args else message),
+  )
+  legacy = calculate_psnr(float_true, float_test)
+  assert legacy == pytest.approx(oracle(float_true, float_test, 255.0), rel=1e-9)
+  assert len(warnings) == 1
+  assert "data_range=1.0" in warnings[0]
+
+  for bad in (0, -1.0, float("nan"), float("inf"), True, False, "1"):
+    with pytest.raises(ValueError, match="data_range"):
+      calculate_psnr(zeros, ones, data_range=bad)
+    with pytest.raises(ValueError, match="data_range"):
+      compute_psnr_file(zeros, ones, data_range=bad)
+
+  assert compute_psnr_file(float_true, float_test,
+                           data_range=1.0) == pytest.approx(oracle(float_true, float_test, 1.0),
+                                                            rel=1e-9)
+
+
+def test_metrics_psnr_type_validation_keeps_previous_value():
+  from cache_dit.metrics.metrics import get_psnr_type, set_psnr_type
+
+  original = get_psnr_type()
+  try:
+    set_psnr_type("skimage")
+    try:
+      set_psnr_type("bogus")
+    except ValueError as error:
+      assert "psnr_type" in str(error)
+    else:
+      raise AssertionError("set_psnr_type accepted an unsupported backend")
+    assert get_psnr_type() == "skimage"
+  finally:
+    set_psnr_type(original)
+
+
+def test_metrics_natural_sort_key_and_basename_pairing_contract():
+  import cache_dit.metrics.metrics as metrics_module
+
+  natural_sort_key = metrics_module._natural_sort_key
+  assert natural_sort_key("/tmp/run12/alpha.png") == (1, 0, "alpha.png")
+  assert natural_sort_key("/tmp/run12/beta.png") == (1, 0, "beta.png")
+  assert natural_sort_key("/tmp/run12/img_2.png") == (0, 2, "img_2.png")
+  assert natural_sort_key("/tmp/run12/img_10.png") == (0, 10, "img_10.png")
+  paths = ["/x/alpha.png", "/x/img_10.png", "/x/img_2.png", "/x/beta.png"]
+  assert sorted(paths, key=natural_sort_key) == [
+    "/x/img_2.png", "/x/img_10.png", "/x/alpha.png", "/x/beta.png"
+  ]
+
+  pairs = metrics_module._pair_files_by_basename(
+    ["/true/0_extra.png", "/true/x.png", "/true/y.png"],
+    ["/test/y.png", "/test/x.png"],
+  )
+  assert pairs == [("/true/x.png", "/test/x.png"), ("/true/y.png", "/test/y.png")]
+
+
+def test_metrics_compute_dir_metric_pairing_and_skip_inf_with_stub(tmp_path, monkeypatch):
+  import cache_dit.metrics.metrics as metrics_module
+  from cache_dit.metrics.metrics import compute_dir_metric
+
+  true_dir = tmp_path / "true"
+  test_dir = tmp_path / "test"
+  true_dir.mkdir()
+  test_dir.mkdir()
+  for name in ("0.png", "1.png", "2.png"):
+    (true_dir / name).write_bytes(b"")
+  for name in ("1.png", "2.png"):
+    (test_dir / name).write_bytes(b"")
+
+  def stub(true_file, test_file):
+    return 48.0 if true_file.rsplit("/", 1)[-1] == test_file.rsplit("/", 1)[-1] else -1.0
+
+  value, count = compute_dir_metric(str(true_dir), str(test_dir), compute_file_func=stub)
+  assert (value, count) == (48.0, 2)
+
+  infos = []
+  errors = []
+  monkeypatch.setattr(
+    metrics_module.logger,
+    "info",
+    lambda message, *args, **kwargs: infos.append(message % args if args else message),
+  )
+  monkeypatch.setattr(
+    metrics_module.logger,
+    "error",
+    lambda message, *args, **kwargs: errors.append(message % args if args else message),
+  )
+  value, count = compute_dir_metric(str(true_dir),
+                                    str(test_dir),
+                                    compute_file_func=lambda true_file, test_file: float("inf"))
+  assert (value, count) == (None, 2)
+  assert len(infos) == 1
+  assert "identical" in infos[0] and "skip_inf=False" in infos[0]
+  value, count = compute_dir_metric(
+    str(true_dir),
+    str(test_dir),
+    compute_file_func=lambda true_file, test_file: float("inf"),
+    skip_inf=False,
+  )
+  assert value == float("inf")
+  assert count == 2
+
+  def mixed(true_file, test_file):
+    name = true_file.rsplit("/", 1)[-1]
+    if name == "0.png":
+      return float("inf")
+    return 40.0 if name == "1.png" else 50.0
+
+  full_test = tmp_path / "full_test"
+  full_test.mkdir()
+  for name in ("0.png", "1.png", "2.png"):
+    (full_test / name).write_bytes(b"")
+  value, count = compute_dir_metric(str(true_dir), str(full_test), compute_file_func=mixed)
+  assert count == 3
+  assert value == pytest.approx(45.0)
+  value, count = compute_dir_metric(str(true_dir),
+                                    str(full_test),
+                                    compute_file_func=mixed,
+                                    skip_inf=False)
+  assert (value, count) == (float("inf"), 3)
+
+  unmatched = tmp_path / "unmatched"
+  unmatched.mkdir()
+  (unmatched / "other.png").write_bytes(b"")
+  assert compute_dir_metric(str(true_dir), str(unmatched), compute_file_func=mixed) == (None, None)
+  assert errors and "No valid Image pairs" in errors[0]

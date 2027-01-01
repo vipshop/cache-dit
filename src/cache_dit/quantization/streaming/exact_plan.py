@@ -347,7 +347,8 @@ def _recorded_checkpoint_plan(
   verified against the planned shell before replay. The recorded manifest plan describes the
   checkpoint that is written, so the public loader can bind it to the loaded shell: its topology
   is the conversion topology, its layer metadata comes from the planned shell and its fingerprint
-  is the canonical one over that metadata.
+  is the canonical one over that metadata. Recorded ``execution`` reflects this checkpoint's
+  streaming fused flags, not the source plan's.
 
   :param resolved: Schema-validated source replay plan.
   :param metas: Planned-shell metadata of the candidate set.
@@ -366,6 +367,14 @@ def _recorded_checkpoint_plan(
   if declared_high not in (None, "bf16") and native_family(declared_high) is not None:
     # AP-4 records the high-support reason relative to the high type the plan declares.
     recorded_metas = collect_auto_meta(shell, config, low_type, declared_high)
+  report = resolved.get("report")
+  if isinstance(report, Mapping):
+    report = dict(report)
+    if "execution" in report:
+      report["execution"] = {
+        "fp8_fused_mlp": bool(getattr(config, "fp8_fused_mlp", False)),
+        "fp4_fused_mlp": bool(getattr(config, "fp4_fused_mlp", False)),
+      }
   return build_auto_precision_plan(
     shell,
     dict(recorded_metas),
@@ -374,7 +383,7 @@ def _recorded_checkpoint_plan(
     resolved["low_layers"],
     fp4_kwargs=config.get_fp4_kwargs(),
     topology={"world_size": int(tp_size)},
-    report=resolved.get("report"),
+    report=report,
   )
 
 

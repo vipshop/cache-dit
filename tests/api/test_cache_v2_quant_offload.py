@@ -1236,3 +1236,323 @@ def test_parallelize_transformer_marks_hybrid_tp_on_cp_config(monkeypatch):
   assert isinstance(pure_module._parallel_config, _ContextParallelConfig)
   assert pure_module._parallel_config.tensor_parallel_config is None
   assert _is_tensor_parallel(pure_module) is False
+
+
+class _ApReportBlock(torch.nn.Module):
+
+  def __init__(self, dim=8):
+    super().__init__()
+    self.attn = torch.nn.Module()
+    for name in ("to_q", "to_k", "to_v", "to_out"):
+      setattr(self.attn, name, torch.nn.Linear(dim, dim, bias=(name == "to_q")))
+    self.ff = torch.nn.Module()
+    self.ff.net = torch.nn.ModuleList([
+      torch.nn.GELU(approximate="tanh"),
+      torch.nn.Identity(),
+      torch.nn.Linear(dim * 2, dim),
+    ])
+    self.ff.net[0].proj = torch.nn.Linear(dim, dim * 2)
+
+  def forward(self, hidden):
+    attn = self.attn.to_q(hidden) + self.attn.to_k(hidden) + self.attn.to_v(hidden)
+    attn = self.attn.to_out(attn)
+    ff = self.ff.net[2](self.ff.net[0](self.ff.net[0].proj(hidden)))
+    return hidden + attn + ff
+
+
+class _ApReportModel(torch.nn.Module):
+
+  def __init__(self, dim=8):
+    super().__init__()
+    self.blocks = torch.nn.ModuleList([_ApReportBlock(dim), _ApReportBlock(dim)])
+    self.proj_out = torch.nn.Linear(dim, dim, bias=False)
+
+  def forward(self, hidden):
+    for block in self.blocks:
+      hidden = block(hidden)
+    return self.proj_out(hidden)
+
+
+class _ApReportFakeLinear(torch.nn.Module):
+
+  def __init__(self, linear, tag):
+    super().__init__()
+    self.tag = tag
+    self.weight = torch.nn.Parameter(linear.weight.detach().clone() * 0.97, requires_grad=False)
+    self.bias = (None if linear.bias is None else torch.nn.Parameter(linear.bias.detach().clone(),
+                                                                     requires_grad=False))
+
+  def forward(self, hidden, activation=None):
+    del activation
+    return torch.nn.functional.linear(hidden, self.weight, self.bias)
+
+
+def _ap_report_toy(seed=31):
+  torch.manual_seed(seed)
+  model = _ApReportModel().to(torch.bfloat16).eval()
+  return model, torch.randn(4, 8, dtype=torch.bfloat16)
+
+
+def _ap_report_install(monkeypatch):
+  import cache_dit.quantization.precision_plan as precision_plan
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp8 import linear as fp8_linear
+
+  monkeypatch.setattr(precision_plan, "_check_cuda_gate", lambda _types: None)
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a: (12, 0))
+  monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+  @classmethod
+  def _fp4(cls, linear, *, quantize_device=None, weight_scale_search="rtn"):
+    del cls, quantize_device, weight_scale_search
+    return _ApReportFakeLinear(linear, "fp4")
+
+  @classmethod
+  def _fp8(cls, linear, mode, *, quantize_device=None):
+    del cls, quantize_device
+    return _ApReportFakeLinear(linear, "fp8:" + mode)
+
+  monkeypatch.setattr(NVFP4Linear, "from_linear", _fp4)
+  monkeypatch.setattr(fp8_linear.QW8A8Linear, "from_linear", _fp8)
+
+
+def _ap_report_generate(monkeypatch):
+  import json
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization.dispatch import quantize
+
+  _ap_report_install(monkeypatch)
+  model, inputs = _ap_report_toy()
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          regional_quantize=False,
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.5,
+                          })
+  quantize(model, config)
+  with torch.no_grad():
+    output = model(inputs).clone()
+  plan = json.loads(json.dumps(model._auto_precision_plan))
+  return plan, output
+
+
+def _ap_report_replay_config(path):
+  from cache_dit.quantization import QuantizeConfig
+
+  return QuantizeConfig(backend="cache_dit",
+                        quant_type="nvfp4",
+                        regional_quantize=False,
+                        auto_precision={
+                          "policy": "replay",
+                          "plan_path": "unused.json" if path is None else str(path),
+                        })
+
+
+def _ap_report_validation_config(plan):
+  from cache_dit.quantization import QuantizeConfig
+
+  report = plan.get("report")
+  excludes = None
+  if isinstance(report, dict) and isinstance(report.get("exclude_layers"), list):
+    excludes = list(report["exclude_layers"])
+  return QuantizeConfig(backend="cache_dit",
+                        quant_type=plan["low_quant_type"],
+                        regional_quantize=False,
+                        exclude_layers=excludes)
+
+
+def _ap_report_snapshot(model):
+  return {
+    "state": {
+      name: value.detach().clone()
+      for name, value in model.state_dict().items()
+    },
+    "types": {
+      name: type(module).__name__
+      for name, module in model.named_modules()
+    },
+    "flags": (hasattr(model, "_auto_precision_plan"), hasattr(model, "_auto_precision_result"),
+              hasattr(model, "_is_quantized")),
+  }
+
+
+def _ap_report_assert_unchanged(model, snapshot):
+  assert {
+    name: type(module).__name__
+    for name, module in model.named_modules()
+  } == snapshot["types"]
+  assert (hasattr(model, "_auto_precision_plan"), hasattr(model, "_auto_precision_result"),
+          hasattr(model, "_is_quantized")) == snapshot["flags"]
+  assert all(
+    torch.equal(value, snapshot["state"][name]) for name, value in model.state_dict().items())
+
+
+def test_auto_precision_plan_report_roundtrip_and_minimal_reports(monkeypatch, tmp_path):
+  """A generated fixed_role plan replays with its report, and minimal reports stay valid."""
+
+  import copy
+  import cache_dit
+  from cache_dit.quantization.auto_precision_plan import (
+    dump_auto_precision_plan,
+    load_auto_precision_plan,
+    validate_auto_precision_plan,
+    validate_auto_precision_plan_snapshot,
+  )
+  from cache_dit.quantization.auto_precision_replay import prepare_auto_precision_replay
+
+  plan, expected = _ap_report_generate(monkeypatch)
+  assert plan["report"]["high_layers"] == plan["high_layers"]
+  assert plan["report"]["groups"]
+
+  for form, variant in (
+    ("embedded", plan),
+    ("empty", {
+      **copy.deepcopy(plan), "report": {}
+    }),
+    ("absent", {
+      k: v
+      for k, v in copy.deepcopy(plan).items() if k != "report"
+    }),
+    ("partial-policy", {
+      **copy.deepcopy(plan), "report": {
+        "policy": "observer"
+      }
+    }),
+    ("partial-ratio", {
+      **copy.deepcopy(plan), "report": {
+        "budget_ratio": 0.2
+      }
+    }),
+  ):
+    target, inputs = _ap_report_toy()
+    config = _ap_report_validation_config(variant)
+    assert validate_auto_precision_plan(target, config, variant) == variant
+    validate_auto_precision_plan_snapshot(target, config, variant)
+    assert prepare_auto_precision_replay(target, _ap_report_replay_config(None),
+                                         plan=variant) == variant
+    path = tmp_path / ("plan_%s.json" % form)
+    dump_auto_precision_plan(path, variant)
+    assert load_auto_precision_plan(path) == variant
+    replay, _ = _ap_report_toy()
+    cache_dit.quantize(replay, _ap_report_replay_config(path))
+    assert set(replay._auto_precision_result["high_layers"]) == set(plan["high_layers"])
+    assert set(replay._auto_precision_result["low_layers"]) == set(plan["low_layers"])
+    with torch.no_grad():
+      assert torch.equal(replay(inputs), expected)
+
+
+@pytest.mark.parametrize(
+  "case",
+  [
+    pytest.param(
+      ("high_quant_type", lambda r: r.__setitem__("high_quant_type", "nvfp4_weight_only"),
+       "does not match the high precision type"),
+      id="high_quant_type"),
+    pytest.param(("low_quant_type", lambda r: r.__setitem__("low_quant_type", "float8_per_block"),
+                  "report low_quant_type"),
+                 id="low_quant_type"),
+    pytest.param(("high_layers", lambda r: r["high_layers"].__setitem__("ghost", "float8_per_row"),
+                  "high/low layer maps"),
+                 id="high_layers"),
+    pytest.param(("low_layers", lambda r: r["low_layers"].__setitem__("ghost", "nvfp4"),
+                  "high/low layer maps"),
+                 id="low_layers"),
+    pytest.param(("budget_params", lambda r: r.__setitem__("budget_params", r["budget_params"] + 1),
+                  "budget_params does not match"),
+                 id="budget_params"),
+    pytest.param(
+      ("selected_params", lambda r: r.__setitem__("selected_params", r["selected_params"] + 1),
+       "selected_params does not match"),
+      id="selected_params"),
+    pytest.param(("total_params", lambda r: r.__setitem__("total_params", r["total_params"] + 1),
+                  "total_params does not match"),
+                 id="total_params"),
+    pytest.param(
+      ("eligible_params", lambda r: r.__setitem__("eligible_params", r["eligible_params"] + 1),
+       "eligible_params does not match"),
+      id="eligible_params"),
+    pytest.param(("selected_flip",
+                  lambda r: r["groups"][0].__setitem__("selected", not r["groups"][0]["selected"]),
+                  "selected does not match the exact plan"),
+                 id="selected_flip"),
+    pytest.param(("ghost_group", lambda r: r["groups"][0]["layer_names"].append("ghost.layer"),
+                  "non-plan layers"),
+                 id="ghost_group"),
+    pytest.param(("duplicate_group",
+                  lambda r: r["groups"][1]["layer_names"].append(r["groups"][0]["layer_names"][0]),
+                  "repeats layers"),
+                 id="duplicate_group"),
+    pytest.param(("exclude_text", lambda r: r.__setitem__("exclude_layers", "bogus"),
+                  "exclude_layers must be a list of"),
+                 id="exclude_text"),
+    pytest.param(("policy_unknown", lambda r: r.__setitem__("policy", "bogus"),
+                  "report policy must be one of"),
+                 id="policy_unknown"),
+    pytest.param(
+      ("group_num_params",
+       lambda r: r["groups"][0].__setitem__("num_params", r["groups"][0]["num_params"] + 1),
+       "does not match its plan layers"),
+      id="group_num_params"),
+    pytest.param(
+      ("allocator", lambda r: r.__setitem__("allocator", "density"), "report allocator for a"),
+      id="allocator"),
+    pytest.param(
+      ("gradient_policy", lambda r: r.__setitem__("policy", "gradient"), "bounded gradient schema"),
+      id="gradient_policy"),
+    pytest.param(
+      ("gradient_key", lambda r: r.__setitem__("gradient", {}), "bounded gradient schema"),
+      id="gradient_key"),
+  ],
+)
+def test_auto_precision_tampered_report_rejected_on_every_replay_path(monkeypatch, tmp_path, case):
+  """A tampered embedded report never reaches replay, binding, snapshot or module mutation."""
+
+  import copy
+  import cache_dit
+  from cache_dit.quantization.auto_precision import _validate_plan_report_for_replay
+  from cache_dit.quantization.auto_precision_plan import (
+    dump_auto_precision_plan,
+    validate_auto_precision_plan,
+    validate_auto_precision_plan_snapshot,
+  )
+  from cache_dit.quantization.auto_precision_replay import (
+    execute_auto_precision_plan,
+    prepare_auto_precision_replay,
+    replay_auto_precision,
+  )
+
+  name, mutate, match = case
+  plan, _ = _ap_report_generate(monkeypatch)
+  tampered = copy.deepcopy(plan)
+  mutate(tampered["report"])
+  assert tampered != plan
+
+  with pytest.raises(ValueError, match=match):
+    _validate_plan_report_for_replay(tampered)
+  target, _ = _ap_report_toy()
+  snapshot = _ap_report_snapshot(target)
+  config = _ap_report_validation_config(tampered)
+  with pytest.raises(ValueError, match=match):
+    validate_auto_precision_plan(target, config, tampered)
+  with pytest.raises(ValueError, match=match):
+    validate_auto_precision_plan_snapshot(target, config, tampered)
+  with pytest.raises(ValueError, match=match):
+    prepare_auto_precision_replay(target, _ap_report_replay_config(None), plan=tampered)
+  with pytest.raises(ValueError, match=match):
+    execute_auto_precision_plan(target, _ap_report_replay_config(None), tampered)
+  _ap_report_assert_unchanged(target, snapshot)
+
+  path = tmp_path / ("tampered_%s.json" % name)
+  dump_auto_precision_plan(path, tampered)
+  target, _ = _ap_report_toy()
+  snapshot = _ap_report_snapshot(target)
+  with pytest.raises(ValueError, match=match):
+    replay_auto_precision(target, _ap_report_replay_config(path))
+  with pytest.raises(ValueError, match=match):
+    cache_dit.quantize(target, _ap_report_replay_config(path))
+  _ap_report_assert_unchanged(target, snapshot)

@@ -4187,3 +4187,228 @@ def test_ray_parallel_engine_shutdown_cleanup_survives_runtime_shutdown_error(
     second.shutdown()
   assert second_source.moves == [torch.device("cuda", 1)]
   assert second._source_device is None
+
+
+def _quant_route_module():
+
+  class _QuantRouteModule(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.linear = torch.nn.Linear(2, 2)
+
+    def forward(self, x):
+      return self.linear(x)
+
+  return _QuantRouteModule()
+
+
+def _quant_route_pipe(components):
+  from diffusers import DiffusionPipeline
+
+  class _QuantRoutePipe(DiffusionPipeline):
+
+    def __init__(self):
+      super().__init__()
+      self.register_modules(**components)
+
+  return _QuantRoutePipe()
+
+
+def _patch_quant_route(monkeypatch):
+  import cache_dit.caching.cache_interface as ci_module
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *a, **k: True))
+  calls = []
+
+  def fake_quantize(module, quantize_config=None):
+    calls.append((module, quantize_config))
+    return module
+
+  monkeypatch.setattr(ci_module, "quantize", fake_quantize)
+  return calls
+
+
+def test_quantize_components_missing_rejected_before_any_quantize(monkeypatch):
+  from cache_dit import QuantizeConfig
+
+  calls = _patch_quant_route(monkeypatch)
+  transformer = _quant_route_module()
+  text_encoder = _quant_route_module()
+  pipe = _quant_route_pipe({"transformer": transformer, "text_encoder": text_encoder})
+  config = QuantizeConfig(quant_type="float8_per_row",
+                          components_to_quantize=["transformer", "nonexistent_component_xyz"])
+  with pytest.raises(ValueError) as excinfo:
+    cache_dit.enable_cache(pipe, quantize_config=config)
+  message = str(excinfo.value)
+  assert "nonexistent_component_xyz" in message
+  assert "transformer" in message
+  assert "Available components" in message
+  assert "are not found in the pipeline" in message
+  assert calls == []
+  assert pipe.transformer is transformer
+
+  dict_config = QuantizeConfig(
+    quant_type="float8_per_row",
+    components_to_quantize={
+      "transformer": {},
+      "missing_dict_component": {},
+    },
+  )
+  with pytest.raises(ValueError, match="missing_dict_component"):
+    cache_dit.enable_cache(pipe, quantize_config=dict_config)
+  assert calls == []
+
+
+def test_quantize_components_list_dict_mapping_unchanged(monkeypatch):
+  from cache_dit import QuantizeConfig
+
+  calls = _patch_quant_route(monkeypatch)
+  transformer = _quant_route_module()
+  text_encoder = _quant_route_module()
+  text_encoder_2 = _quant_route_module()
+  pipe = _quant_route_pipe({
+    "transformer": transformer,
+    "text_encoder": text_encoder,
+    "text_encoder_2": text_encoder_2,
+  })
+  list_config = QuantizeConfig(quant_type="float8_per_row",
+                               components_to_quantize=["transformer", "text_encoder"])
+  cache_dit.enable_cache(pipe, quantize_config=list_config)
+  assert len(calls) == 2
+  assert calls[0][0] is transformer
+  assert calls[0][1].components_to_quantize == ["transformer"]
+  assert calls[1][0] is text_encoder_2
+  assert calls[1][1].components_to_quantize == ["text_encoder"]
+  assert getattr(text_encoder_2, "_actual_module_name", None) == "text_encoder_2"
+
+  calls.clear()
+  pipe2 = _quant_route_pipe({
+    "transformer": _quant_route_module(),
+    "text_encoder": _quant_route_module(),
+  })
+  transformer2 = pipe2.transformer
+  text_encoder2 = pipe2.text_encoder
+  dict_config = QuantizeConfig(
+    quant_type="float8_per_row",
+    components_to_quantize={
+      "text_encoder": {
+        "quant_type": "float8_weight_only"
+      },
+      "transformer": {
+        "quant_type": "float8_per_block"
+      },
+    },
+  )
+  cache_dit.enable_cache(pipe2, quantize_config=dict_config)
+  by_module = {id(module): cfg for module, cfg in calls}
+  assert len(calls) == 2
+  assert by_module[id(transformer2)].components_to_quantize == ["transformer"]
+  assert by_module[id(transformer2)].quant_type == "float8_per_block"
+  assert by_module[id(text_encoder2)].components_to_quantize == ["text_encoder"]
+  assert by_module[id(text_encoder2)].quant_type == "float8_weight_only"
+
+  calls.clear()
+  default_pipe = _quant_route_pipe({
+    "transformer": _quant_route_module(),
+    "text_encoder": _quant_route_module(),
+  })
+  default_transformer = default_pipe.transformer
+  cache_dit.enable_cache(default_pipe, quantize_config=QuantizeConfig(quant_type="float8_per_row"))
+  assert len(calls) == 1
+  assert calls[0][0] is default_transformer
+  assert calls[0][1].components_to_quantize is None
+
+
+def test_quantize_config_type_guard_and_optimized_subprocess(monkeypatch, tmp_path):
+  calls = _patch_quant_route(monkeypatch)
+  pipe = _quant_route_pipe({"transformer": _quant_route_module()})
+  with pytest.raises(TypeError, match="quantize_config should be of type QuantizeConfig"):
+    cache_dit.enable_cache(pipe, quantize_config="not-a-config")
+  assert calls == []
+
+  script = """\
+import sys
+
+import torch
+from diffusers import DiffusionPipeline
+
+import cache_dit
+import cache_dit.caching.cache_interface as ci_module
+from cache_dit import QuantizeConfig
+from cache_dit.quantization.backend import QuantizeBackend
+
+expected_optimize = __EXPECTED_OPTIMIZE__
+if sys.flags.optimize != expected_optimize:
+  raise SystemExit(f"optimize flag mismatch: {sys.flags.optimize} != {expected_optimize}")
+QuantizeBackend.is_supported = classmethod(lambda cls, *args, **kwargs: True)
+
+calls = []
+ci_module.quantize = (
+  lambda module, quantize_config=None: calls.append((module, quantize_config)) or module)
+
+
+class ToyModule(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.linear = torch.nn.Linear(2, 2)
+
+  def forward(self, x):
+    return self.linear(x)
+
+
+class ToyPipe(DiffusionPipeline):
+
+  def __init__(self):
+    super().__init__()
+    self.register_modules(transformer=ToyModule(), text_encoder=ToyModule())
+
+
+pipe = ToyPipe()
+config = QuantizeConfig(quant_type="float8_per_row",
+                        components_to_quantize=["transformer", "nonexistent_component_xyz"])
+try:
+  cache_dit.enable_cache(pipe, quantize_config=config)
+except ValueError as error:
+  message = str(error)
+  if ("nonexistent_component_xyz" not in message or "Available components" not in message
+      or calls):
+    raise SystemExit(f"unexpected ValueError state: {message!r} / {calls!r}")
+else:
+  raise SystemExit("missing component was silently accepted")
+
+try:
+  cache_dit.enable_cache(ToyPipe(), quantize_config="not-a-config")
+except TypeError as error:
+  if "should be of type QuantizeConfig" not in str(error):
+    raise SystemExit(f"unexpected TypeError: {error!r}")
+else:
+  raise SystemExit("non-QuantizeConfig was silently accepted")
+
+print("OPTIMIZE_OK", sys.flags.optimize, len(calls))
+"""
+  src_root = Path(cache_dit.__file__).resolve().parents[1]
+  repo_root = src_root.parent
+  env = os.environ.copy()
+  entries = [str(src_root), str(repo_root)]
+  existing = env.get("PYTHONPATH")
+  if existing:
+    entries.append(existing)
+  env["PYTHONPATH"] = os.pathsep.join(entries)
+  env["PYTHONDONTWRITEBYTECODE"] = "1"
+  env["CUDA_VISIBLE_DEVICES"] = ""
+  for optimized in (False, True):
+    args = [sys.executable]
+    if optimized:
+      args.append("-O")
+    args += ["-B", "-c", script.replace("__EXPECTED_OPTIMIZE__", str(int(optimized)))]
+    result = subprocess.run(args,
+                            cwd=str(tmp_path),
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=180)
+    assert result.returncode == 0, (optimized, result.stdout, result.stderr)
+    assert f"OPTIMIZE_OK {int(optimized)} 0" in result.stdout

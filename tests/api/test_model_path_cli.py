@@ -443,3 +443,134 @@ def test_model_path_flag_now_reaches_models_that_did_not_thread_args(monkeypatch
   monkeypatch.setattr(owner, "ModelAdapter", _Capture)
   init_config = ModelRegistry.get_model(args, "flux").kwargs["init_config"]
   assert init_config.model_name_or_path == sentinel
+
+
+# Launch YAML `auto_precision.plan_path` relative resolution. These run in the CPU-only
+# serve lane with only stdlib + yaml (no einops, accelerate, CUDA, torchao).
+
+
+def _ap_plan_marker(path, marker):
+  import json
+
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(json.dumps({"marker": marker}), encoding="utf-8")
+  return path
+
+
+def _ap_yaml_text(form, plan_path_text):
+  if form == "mapping":
+    return ("quantize:\n  quant_type: nvfp4\n  backend: cache_dit\n"
+            f"  auto_precision:\n    policy: replay\n    plan_path: {plan_path_text}\n")
+  return ("quantize:\n  quant_type: nvfp4\n  backend: cache_dit\n"
+          f"  auto_precision: 'policy=replay+plan_path={plan_path_text}'\n")
+
+
+@pytest.mark.parametrize("form", ["mapping", "string"])
+def test_launch_yaml_relative_plan_path_resolves_from_other_cwd(tmp_path, monkeypatch, form):
+  import json
+
+  from cache_dit.launch_config import load_launch_config
+
+  cfg_dir = tmp_path / "cfg"
+  other = tmp_path / "other"
+  cfg_dir.mkdir()
+  other.mkdir()
+  plan = _ap_plan_marker(cfg_dir / "plan.json", "yaml_dir")
+  yaml_path = cfg_dir / "launch.yaml"
+  yaml_path.write_text(_ap_yaml_text(form, "./plan.json"), encoding="utf-8")
+  monkeypatch.chdir(other)
+
+  launch = load_launch_config(str(yaml_path))
+  resolved = launch.quantize["auto_precision"]["plan_path"]
+  assert resolved == str(plan.resolve())
+  assert json.loads(Path(resolved).read_text(encoding="utf-8"))["marker"] == "yaml_dir"
+
+
+def test_launch_yaml_plan_path_keeps_cwd_absolute_and_dict_priority(tmp_path, monkeypatch):
+  import json
+  import os
+
+  from cache_dit.launch_config import load_launch_config
+
+  class _PathLike(os.PathLike):
+
+    def __init__(self, path):
+      self._path = str(path)
+
+    def __fspath__(self):
+      return self._path
+
+  cfg_dir = tmp_path / "cfg"
+  other = tmp_path / "other"
+  cfg_dir.mkdir()
+  other.mkdir()
+  _ap_plan_marker(cfg_dir / "plan.json", "yaml_dir")
+  _ap_plan_marker(other / "plan.json", "cwd")
+  yaml_path = cfg_dir / "launch.yaml"
+  yaml_path.write_text(_ap_yaml_text("mapping", "./plan.json"), encoding="utf-8")
+  monkeypatch.chdir(other)
+
+  launch = load_launch_config(_PathLike(yaml_path))
+  assert launch.quantize["auto_precision"]["plan_path"] == "./plan.json"
+  assert json.loads(Path("./plan.json").read_text(encoding="utf-8"))["marker"] == "cwd"
+
+  absolute = _ap_plan_marker(tmp_path / "abs" / "plan.json", "absolute")
+  yaml_abs = cfg_dir / "abs.yaml"
+  yaml_abs.write_text(_ap_yaml_text("mapping", str(absolute.resolve())), encoding="utf-8")
+  assert load_launch_config(str(yaml_abs)).quantize["auto_precision"]["plan_path"] == str(
+    absolute.resolve())
+
+  mapping = {
+    "quantize": {
+      "quant_type": "nvfp4",
+      "backend": "cache_dit",
+      "auto_precision": {
+        "policy": "replay",
+        "plan_path": "./plan.json"
+      },
+    }
+  }
+  assert load_launch_config(mapping).quantize["auto_precision"]["plan_path"] == "./plan.json"
+  missing_mapping = {
+    "quantize": {
+      "quant_type": "nvfp4",
+      "backend": "cache_dit",
+      "auto_precision": {
+        "policy": "replay",
+        "plan_path": "../cfg/plan.json"
+      },
+    }
+  }
+  assert load_launch_config(
+    missing_mapping).quantize["auto_precision"]["plan_path"] == "../cfg/plan.json"
+
+
+def test_cli_plan_path_comma_or_plus_reports_launch_yaml_hint():
+  import argparse
+
+  from cache_dit.config_specs import (
+    QUANTIZE_PARAM_SPECS,
+    parse_param_pairs,
+    parse_quantize_params,
+    resolve_param_pairs,
+  )
+
+  with pytest.raises(argparse.ArgumentTypeError) as comma:
+    parse_quantize_params("nvfp4,cache_dit,auto_precision=policy=replay+"
+                          "plan_path=/tmp/a,b/plan.json")
+  comma_message = str(comma.value)
+  assert "Expected 'key=value' pairs" in comma_message
+  assert "launch YAML mapping" in comma_message and "plan_path" in comma_message
+
+  raw = parse_quantize_params("nvfp4,cache_dit,auto_precision=policy=replay+"
+                              "plan_path=/tmp/a+b/plan.json")
+  with pytest.raises(ValueError) as plus:
+    resolve_param_pairs(raw, QUANTIZE_PARAM_SPECS, "--quantize-config")
+  plus_message = str(plus.value)
+  assert "expected 'key=value' in auto_precision" in plus_message
+  assert "launch YAML mapping" in plus_message and "plan_path" in plus_message
+
+  with pytest.raises(argparse.ArgumentTypeError) as generic:
+    parse_param_pairs("DBCache,oops", "--cache-config", "e.g.")
+  assert "Expected 'key=value' pairs" in str(generic.value)
+  assert "launch YAML mapping" not in str(generic.value)

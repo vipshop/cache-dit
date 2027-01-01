@@ -286,7 +286,7 @@ You can also specify the quantization config in the yaml file. For example, defi
 
 ```yaml
 quantize_config: # quantization configuration for transformer modules
-  # float8_per_row, float8_per_tensor, float8_weight_only, float8_blockwise, int8_per_row, int8_per_tensor, int8_weight_only, int4_weight_only, etc.
+  # float8_per_row, float8_per_tensor, float8_per_block, float8_weight_only, int8_per_row, int8_per_tensor, int8_weight_only, int4_weight_only, etc.
   quant_type: "float8_per_row" 
   # layers to exclude from quantization (transformer). layers that contains any of the 
   # keywords in the exclude_layers list will be excluded from quantization. This is useful 
@@ -300,6 +300,35 @@ Then, apply the quantization config from yaml.
 ```python
 >>> import cache_dit
 >>> cache_dit.enable_cache(pipe, **cache_dit.load_configs("quantize.yaml"))
+```
+
+`quantize_config` keys must be `QuantizeConfig` field names. Unknown keys (including typos such as
+`precision_plans` or `exclude_layer`) raise a `ValueError` during `load_configs` instead of being
+silently ignored. A single field whose YAML value is `null` falls back to the `QuantizeConfig`
+default for that field; when the whole `quantize_config` section is `null` or missing,
+`load_quantize_config` / `load_configs` return `quantize_config=None` (quantization stays
+disabled).
+
+`precision_plan` accepts either a mapping or a string written as `pattern1:type1+pattern2:type2`
+(use `+` between pairs, not `,`), and `auto_precision` accepts either a mapping or a string written
+as `key=value` options joined with `+` (YAML accepts the `fixed_role` and `replay` policies; other
+policies require the Python API). Both string forms are parsed with the same casters as
+`--quantize-config`. If `auto_precision` (as a string or a mapping) uses a relative `plan_path`
+such as `./plan.json`, `load_configs` stores it unchanged and replay reads it relative to the
+current working directory of the process, not the YAML file's directory; prefer an absolute path or
+ensure the process cwd is the intended base directory.
+
+```yaml
+quantize_config:
+  quant_type: "float8_per_row"
+  precision_plan: "attn.to_q:float8_per_block+attn.to_v:float8_per_row"
+```
+
+```yaml
+quantize_config:
+  quant_type: "nvfp4"
+  backend: "cache_dit"
+  auto_precision: "policy=fixed_role+high_quant_type=float8_per_row+budget_ratio=0.2"
 ```
 
 Please also enable torch.compile for better performance if you are using quantization.

@@ -189,19 +189,25 @@ transformer type means `float8_per_row`. A `vae:` component is rejected.
 | `backend` | `auto` (default), `torchao`, `cache_dit` |
 | `regional_quantize` | Per-region quantization switch |
 | `per_tensor_fallback` | Fallback unsupported layers to FP8 per-tensor |
-| `exclude_layers` | `+`-separated substrings to skip |
+| `exclude_layers` | `+`-separated substrings to skip; omit = defaults (`embedder,embed,modulation,mod`), empty (`exclude_layers=`) = no user exclusions, non-empty = defaults + extras; replay without it inherits the plan report's exact list; model-specific hooks still apply |
 | `text`, `text_encoder` | `true` (reuse the transformer type) or a separate text-encoder quant type |
 | `verbose` | Per-layer logging |
 | `fp8_fused_mlp`, `fp4_fused_mlp` | Fused MLP epilogues |
 | `mxfp4_quantize_device` | `auto` (default), `cpu`, `cuda` |
 | `precision_plan` | `pattern1:type1+pattern2:type2` (or a YAML mapping); `+`-separated because `,` separates top-level entries; applies even with `regional_quantize=false`; `bf16` rejected (use `exclude_layers`) |
 | `observer` | `true`/`false` or `key=value` pairs joined by `+` over `enabled`, `json_path`, `max_steps`, `keep_refs_on_gpu` (e.g. `observer=enabled=true+json_path=./obs.json+max_steps=4`) |
+| `auto_precision` | Auto mixed-precision planner: `policy=fixed_role` or `policy=replay` (implied by `plan_path`), plus `high_quant_type`, `budget_ratio`, `budget_scope`, `plan_path`; requires explicit `quant_type`, `backend=cache_dit` and a native FP8/NVFP4 type; exclusive with `precision_plan`/`observer`; `policy=observer`/`policy=gradient`, `calibration_fn`, `allocator`, `score_aggregation` and gradient-only keys are Python-only; `enabled=false` may stand alone; paths containing `,`/`+` go in a launch YAML mapping |
 
 Convenience aliases: `float8`/`fp8` = `float8_per_row`; append `torchao` or `cache_dit` to pick the
 backend (`float8,cache_dit`, `nvfp4,cache_dit`); `SVDQ,rank=32` = `svdq_nvfp4_r32_dq` on sm120,
 else `svdq_int4_r32_dq`; `text:float8_wo` = `float8_weight_only`.
 
 `--svdq-config` — only with an `svdq_*` `quant_type`.
+
+`--explain-quant-plan` (see Diagnostics) writes a read-only audit report of the native
+`precision_plan` selection (per-type layer counts, per-pattern effective/excluded/filtered/
+overridden/unsupported matches, zero-match patterns, small-GEMM advisory, hardware notes) to
+`quant_plan_report.json` next to `--save-path` before quantizing, then continues the normal run.
 
 | Key | Meaning |
 |---|---|
@@ -355,6 +361,7 @@ the AdaLN tables are actually streamed (no transformer quantization and no `tp`)
 | `--profile-activities` | `CPU GPU` | Any of `CPU`, `GPU`, `MEM` |
 | `--profile-with-stack` | True | Record stacks |
 | `--profile-record-shapes` | True | Record tensor shapes |
+| `--explain-quant-plan` | False | Write a read-only audit report of the native `precision_plan` selection to `quant_plan_report.json` next to `--save-path` (or cwd) before quantizing, then continue the run; requires `--quantize-config` with native `cache_dit` FP8/NVFP4 quantization (rejects `auto_precision`/TorchAO/SVDQ/MXFP4/FP6) |
 | `--disable-fuse-lora` | False | Skip `fuse_lora` even when LoRA weights are given |
 
 ## `cache_dit.serve`

@@ -1015,3 +1015,220 @@ def test_sana_wm_refiner_each_layer_owns_its_kv_slot(request):
   captured = [float(layer.captured_k_pre.flatten()[0]) for layer in kv_cache.layer_caches]
   assert len(set(captured)) == len(captured)
   cache_dit.disable_cache(adapter)
+
+
+def _observer_dump_block():
+  import torch
+
+  class _ObserverDumpBlock(torch.nn.Module):
+
+    def __init__(self, dim: int = 8):
+      super().__init__()
+      self.proj_in = torch.nn.Linear(dim, dim, bias=True)
+      self.proj_out = torch.nn.Linear(dim, dim, bias=True)
+
+    def forward(self, x):
+      return self.proj_out(torch.relu(self.proj_in(x)))
+
+  return _ObserverDumpBlock().to(torch.bfloat16)
+
+
+def _observer_dump_isolate(monkeypatch):
+  import torch
+
+  import cache_dit.quantization.observers as observers
+  from cache_dit.quantization.observers import (
+    QuantizationObserverConfig,
+    QuantizeObserver,
+  )
+
+  monkeypatch.setattr(observers, "_is_quantized_linear",
+                      lambda module: isinstance(module, torch.nn.Linear))
+  monkeypatch.setattr(observers, "_INSTANCES", [])
+
+  def make(max_steps: int, json_path):
+    model = _observer_dump_block()
+    torch.manual_seed(0)
+    x = torch.randn(3, 8, dtype=torch.bfloat16)
+    observer = QuantizeObserver(
+      QuantizationObserverConfig(enabled=True, max_steps=max_steps, json_path=str(json_path)))
+    refs = observer.capture_references(model)
+    assert observer.attach(model, refs) == 2
+    return model, x, observer
+
+  return observers, make
+
+
+def test_observer_dump_throttles_and_flushes_tail_at_exit(tmp_path, monkeypatch):
+  import json
+
+  observers, make = _observer_dump_isolate(monkeypatch)
+  model, x, observer = make(4, tmp_path / "obs.json")
+  steps = []
+  original_dump = observer.dump
+
+  def spy(path=None):
+    steps.append(observer._steps)
+    return original_dump(path)
+
+  observer.dump = spy
+  try:
+    for _ in range(10):
+      model(x)
+    assert steps == [4, 8]
+    with open(tmp_path / "obs.json", encoding="utf-8") as handle:
+      rows = json.load(handle)
+    assert all(row["n"] == 3 * 8 * 8 for row in rows)
+    observers._atexit_dump()
+    assert steps == [4, 8, 10]
+    with open(tmp_path / "obs.json", encoding="utf-8") as handle:
+      rows = json.load(handle)
+    assert all(row["n"] == 3 * 8 * 10 for row in rows)
+    observers._atexit_dump()
+    assert steps == [4, 8, 10]
+  finally:
+    observer.detach()
+
+  exact_dir = tmp_path / "exact"
+  exact_dir.mkdir()
+  exact_model, exact_x, exact = make(4, exact_dir / "obs.json")
+  exact_steps = []
+  exact_dump = exact.dump
+
+  def spy_exact(path=None):
+    exact_steps.append(exact._steps)
+    return exact_dump(path)
+
+  exact.dump = spy_exact
+  try:
+    for _ in range(8):
+      exact_model(exact_x)
+    assert exact_steps == [4, 8]
+    observers._atexit_dump()
+    assert exact_steps == [4, 8]
+  finally:
+    exact.detach()
+
+
+def test_observer_dump_handles_missing_parent_dirs_and_exit_errors(tmp_path, monkeypatch):
+  import json
+
+  observers, make = _observer_dump_isolate(monkeypatch)
+  model, x, observer = make(0, tmp_path / "nested" / "deep" / "obs.json")
+  try:
+    for _ in range(4):
+      model(x)
+    written = observer.dump()
+    target = tmp_path / "nested" / "deep" / "obs.json"
+    assert written == str(target.resolve())
+    with open(target, encoding="utf-8") as handle:
+      rows = json.load(handle)
+    assert all(row["n"] == 3 * 8 * 4 for row in rows)
+    assert [p.name for p in target.parent.iterdir()] == ["obs.json"]
+  finally:
+    observer.detach()
+
+  bad_model, bad_x, bad = make(0, tmp_path / "bad.json")
+  good_model, good_x, good = make(0, tmp_path / "good.json")
+  errors = []
+  monkeypatch.setattr(
+    observers.logger,
+    "error",
+    lambda message, *args, **kwargs: errors.append(message % args if args else message),
+  )
+  try:
+    bad_model(bad_x)
+    good_model(good_x)
+
+    def failing_dump(path=None):
+      raise RuntimeError("disk full")
+
+    bad.dump = failing_dump
+    observers._atexit_dump()
+    assert len(errors) == 1 and "disk full" in errors[0]
+    assert not (tmp_path / "bad.json").exists()
+    with open(tmp_path / "good.json", encoding="utf-8") as handle:
+      rows = json.load(handle)
+    assert all(row["n"] == 3 * 8 for row in rows)
+  finally:
+    bad.detach()
+    good.detach()
+
+
+def test_observer_dump_schedule_in_fresh_interpreter(tmp_path):
+  import os
+  import subprocess
+  import sys
+  from pathlib import Path
+
+  json_path = tmp_path / "sub_obs.json"
+  script = """\
+import torch
+
+import cache_dit.quantization.observers as observers
+from cache_dit.quantization.observers import QuantizationObserverConfig, QuantizeObserver
+
+observers._is_quantized_linear = lambda module: isinstance(module, torch.nn.Linear)
+observers._INSTANCES = []
+
+
+class Block(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.proj_in = torch.nn.Linear(8, 8, bias=True)
+    self.proj_out = torch.nn.Linear(8, 8, bias=True)
+
+  def forward(self, x):
+    return self.proj_out(torch.relu(self.proj_in(x)))
+
+
+torch.manual_seed(0)
+model = Block().to(torch.bfloat16)
+x = torch.randn(3, 8, dtype=torch.bfloat16)
+observer = QuantizeObserver(
+  QuantizationObserverConfig(enabled=True, max_steps=4, json_path=__JSON_PATH__))
+refs = observer.capture_references(model)
+assert observer.attach(model, refs) == 2
+
+steps = []
+original_dump = observer.dump
+
+
+def spy(path=None):
+  steps.append(observer._steps)
+  return original_dump(path)
+
+
+observer.dump = spy
+for _ in range(10):
+  model(x)
+assert steps == [4, 8], steps
+print("SUB_OK", steps)
+"""
+  src_root = Path(cache_dit.__file__).resolve().parents[1]
+  repo_root = src_root.parent
+  env = os.environ.copy()
+  entries = [str(src_root), str(repo_root)]
+  existing = env.get("PYTHONPATH")
+  if existing:
+    entries.append(existing)
+  env["PYTHONPATH"] = os.pathsep.join(entries)
+  env["PYTHONDONTWRITEBYTECODE"] = "1"
+  env["CUDA_VISIBLE_DEVICES"] = ""
+  result = subprocess.run(
+    [sys.executable, "-B", "-c",
+     script.replace("__JSON_PATH__", repr(str(json_path)))],
+    cwd=str(tmp_path),
+    env=env,
+    capture_output=True,
+    text=True,
+    timeout=180,
+  )
+  assert result.returncode == 0, (result.stdout, result.stderr)
+  assert "SUB_OK [4, 8]" in result.stdout
+  import json
+  with open(json_path, encoding="utf-8") as handle:
+    rows = json.load(handle)
+  assert {row["name"] for row in rows} == {"proj_in", "proj_out"}
+  assert all(row["n"] == 3 * 8 * 10 for row in rows)

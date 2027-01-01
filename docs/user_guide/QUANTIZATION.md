@@ -40,7 +40,7 @@ VAE quantization is not available:
 
 | Option | Meaning |
 |:---|:---|
-| `--quantize-config "float8_per_row,text:float8_wo"` | Generic options: a bare or `quant_type=` transformer type (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`\|`mindiesd`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback` (legacy PyTorch DTensor TP fallback; native zero-DTensor TP ignores it), `exclude_layers` (`+`-separated), `precision_plan` (`pattern1:type1+pattern2:type2`, see [Precision Plan](#hybrid-precision-plan)), `observer` (`true`/`false` or `enabled=true+json_path=./obs.json+max_steps=1+keep_refs_on_gpu=false`), `fp4_kwargs` (`weight_scale_search=rtn\|4o6`, native NVFP4 offline weight packing), `text:`/`text_encoder:` (a text encoder type, or `true` to reuse the transformer type), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. Because `,` separates top-level entries, inner plan/observer separators are `+` and `:`/`=`, never `,`. |
+| `--quantize-config "float8_per_row,text:float8_wo"` | Generic options: a bare or `quant_type=` transformer type (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`\|`mindiesd`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback` (legacy PyTorch DTensor TP fallback; native zero-DTensor TP ignores it), `exclude_layers` (`+`-separated), `precision_plan` (`pattern1:type1+pattern2:type2`, see [Precision Plan](#hybrid-precision-plan)), `observer` (`true`/`false` or `enabled=true+json_path=./obs.json+max_steps=1+keep_refs_on_gpu=false`), `fp4_kwargs` (`weight_scale_search=rtn\|4o6`, native NVFP4 offline weight packing), `auto_precision` (`policy=fixed_role` or `policy=replay`, see [Automatic Mixed-Precision Plan](#automatic-mixed-precision-plan-auto_precision-v1)), `text:`/`text_encoder:` (a text encoder type, or `true` to reuse the transformer type), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. Because `,` separates top-level entries, inner plan/observer separators are `+` and `:`/`=`, never `,`. |
 | `--svdq-config "k=v,k=v"` | SVDQuant options for an `svdq_*` type; the keys are the `svdq_kwargs` fields (`smooth_strategy`, `calibrate_precision`, `runtime_kernel`, `lora_layout`, `few_shot_*`, `packed_a4_*`, ...). Layerwise enable, placement and transfer options belong to `--offload-config 'svdq,...'`. |
 
 Convenience aliases: `float8` / `fp8` expand to `float8_per_row`; append `torchao` or `cache_dit`
@@ -210,6 +210,8 @@ cache_dit.enable_cache(
 )
 ```
 
+Each per-component mapping is expanded into an independent config whose mutable fields (`exclude_layers`, `repeated_blocks`, `precision_plan`, `svdq_kwargs`, `fp4_kwargs`, `auto_precision`, `observer`) never share state with sibling components or with the source config, and unknown override keys raise `ValueError` instead of being silently ignored.
+
 Or, directly call the <span style="color:#c77dff;">quantize</span> API for more fine-grained control.
 
 ```python
@@ -252,6 +254,16 @@ cache_dit.enable_cache(
 )
 ```
 By default, <span style="color:green;">quant_type="float8_per_row"</span> for better precision. Users can set it to "float8_per_tensor" to use per-tensor quantization for better performance on some hardware.
+
+`QuantizeConfig.exclude_layers` replaces the list (an empty list excludes nothing). The CLI/YAML
+`exclude_layers` option is additive instead: a non-empty value keeps the default table
+(`embedder`, `embed`, `modulation`, `mod`) and appends the entered patterns in order without
+duplicates. Omit the key to keep the defaults, or pass an explicit empty value
+(`--quantize-config ... exclude_layers=`, YAML `exclude_layers: []`) for the empty set. The CLI
+arguments and `LaunchConfig.cache_kwargs()` share this normalization. Model-specific CLI exclusion
+hooks (MiniMax-H3, MiniMax-H3-Image, P-Image-OSS, FastH3, Pika-H3-Flex, and the MiniMax-H3 convert
+path) still apply after option parsing and keep their protection patterns, so an explicit empty
+`exclude_layers=` does not remove those model defaults.
 
 ## NVFP4 Quantization
 
@@ -627,7 +639,9 @@ The <span style="color:green;">precision_plan</span> option in <span style="colo
 
 - Layers not matched by <span style="color:green;">precision_plan</span> continue to use the base <span style="color:#c77dff;">quant_type</span>.
 - <span style="color:green;">precision_plan</span> is independent of <span style="color:#c77dff;">regional_quantize</span> on the TorchAO backend. With `regional_quantize=False` (or when a model has no `_repeated_blocks` and no explicit `repeated_blocks` while `regional_quantize=True`), the plan applies across the whole module — setting `regional_quantize=False` never drops the plan (when the fallback from `regional_quantize=True` happens, a warning notes that `precision_plan` still applies). With `regional_quantize=True` and resolved repeated blocks, the plan is applied per repeated block as before.
-- <span style="color:green;">precision_plan</span> does not accept `bf16` values (rejected both by the CLI parser and by `QuantizeConfig.__post_init__`); use `exclude_layers` to keep specific layers in BF16. TorchAO plans select from the TorchAO quant types (`float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`, `nvfp4`, `nvfp4_weight_only`, `int8_*`, `int4_weight_only`); single-family native FP8 plans use native FP8 types (`float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`) and single-family native NVFP4 plans use native NVFP4 types (`nvfp4`, `nvfp4_weight_only`). For `backend="cache_dit"`, a plan may also mix native FP8 and native NVFP4 types (for example base `nvfp4` with `attn.to_q: float8_per_row`): the unified native router partitions eligible linears by exact full layer name and invokes each native family independently, recording per-family `_fp8_quantized_layers` / `_fp4_quantized_layers` metadata. Patterns use longest-match priority; equal-length patterns with different types for one layer raise `ValueError` before any layer is mutated, and unmatched patterns log a warning. Validation layering: `QuantizeConfig.__post_init__` checks non-empty string patterns/types and rejects `bf16`, the CLI caster additionally enforces the cross-backend whitelist above, and each quantization backend validates its own supported plan values when `quantize` runs.
+- <span style="color:green;">precision_plan</span> does not accept `bf16` values (rejected both by the CLI parser and by `QuantizeConfig.__post_init__`); use `exclude_layers` to keep specific layers in BF16. TorchAO plans select from the TorchAO quant types (`float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`, `nvfp4`, `nvfp4_weight_only`, `int8_*`, `int4_weight_only`); single-family native FP8 plans use native FP8 types (`float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`) and single-family native NVFP4 plans use native NVFP4 types (`nvfp4`, `nvfp4_weight_only`). For `backend="cache_dit"`, a plan may also mix native FP8 and native NVFP4 types (for example base `nvfp4` with `attn.to_q: float8_per_row`): the unified native router partitions eligible linears by exact full layer name and invokes each native family independently, recording per-family `_fp8_quantized_layers` / `_fp4_quantized_layers` metadata. Patterns use longest-match priority; equal-length patterns with different types for one layer raise `ValueError` before any layer is mutated on every native path (single-family FP8/NVFP4, the unified mixed router and streaming conversion), and this conflict check runs before `exclude_layers`/`filter_fn` can hide the layer; equal-length patterns that resolve to the same type are not conflicts. Unmatched patterns log a warning. Validation layering: `QuantizeConfig.__post_init__` checks non-empty string patterns/types and rejects `bf16`, the CLI caster additionally enforces the cross-backend whitelist above, and each quantization backend validates its own supported plan values when `quantize` runs.
+- Native (`backend="cache_dit"`) `precision_plan` patterns also accept two opt-in forms: `@pattern` uses case-sensitive `fnmatch.fnmatchcase` glob matching (supported in both `--quantize-config` strings and mapping/Python dicts; in string form the glob body must not contain `,`, `+` or `:`), and `=pattern` uses `re.fullmatch` regular-expression matching (recommended only via mapping/YAML/Python dict; regexes containing `,`, `+` or `:` must use the mapping form because `--quantize-config` strings split on those separators, though a simple delimiter-free `=to_q` string also works). Empty `@`/`=` bodies and invalid regexes raise `ValueError` before any layer is mutated, patterns without an `@`/`=` prefix keep the original substring matching (no implicit globbing from `*`/`?`/`[`), and longest-match priority plus equal-length conflict detection compare the raw key string length including the prefix character. TorchAO plans still use plain substring matching only: an `@`/`=` key on `backend="torchao"` is treated literally and usually matches no layers (falling back to the base `quant_type`) instead of raising.
+- `exclude_layers` keeps priority over `precision_plan` (the plan never re-enables an excluded layer), and both the default exclude substrings (`embedder`, `embed`, `modulation`, `mod`) and custom exclusions apply first. When an explicit `precision_plan` pattern matches only layers removed by `exclude_layers` or `filter_fn`, quantization logs an aggregated warning naming those patterns and the exclusion source instead of silently dropping the plan; single-family native FP8/NVFP4 summary logs report `skipped` and `excluded` counts separately and include per-type counts when a plan changes types.
 - When `precision_plan` mixes quantization formats inside an MLP block (for example `float8_per_row` on gate/up and `float8_weight_only` on `linear_2`/`proj`) together with `fp8_fused_mlp=True` or `fp4_fused_mlp=True`, mixed-format MLP pairs cannot share a fused producer and are skipped by the fused pass rather than mispaired. Skip counts are recorded per pass (including `mixed_quant_format`) on `module._fp8_fused_mlp_skipped` / `module._fp4_fused_mlp_skipped` (and cleaned by `remove_quantization_stats`); `per_row` + `per_block` both quantize activations and still fuse together. If zero targets remain fusible, both `fp8_fused_mlp` and `fp4_fused_mlp` raise `ValueError` listing the skipped candidate reasons; if only some MLP candidates are skipped for `mixed_quant_format`, quantization still completes and logs a warning reporting the mixed-format skip count so the partial fusion is not silent.
 - <span style="color:green;">precision_plan</span> is compatible with <span style="color:#c77dff;">per_tensor_fallback</span> on the default DTensor TP path. If a selected plan type is not supported by a specific layer/hardware path (case: rowwise tensor parallel is used and the basic quantize type is float8_per_row), fallback logic still works automatically when enabled. Native zero-DTensor TP quantizes local layers directly. Under TorchAO TP, shape-based skips (`% 16` divisibility / minimum size for NVFP4 and `float8_per_block`) are evaluated rank-uniformly across all TP ranks' local shard shapes so ranks never disagree on which layers are quantized.
 
@@ -714,11 +728,16 @@ cache_dit.quantize(transformer, config)
   `policy="replay"` takes all generation settings from the plan and rejects
   `calibration_fn`, `high_quant_type`, `budget_ratio`, `budget_scope`,
   `score_aggregation`, `allocator` and every gradient-only key when supplied
-  alongside it. `high_quant_type` defaults to `"float8_per_row"` (allowed:
+  alongside it. `fixed_role` and `observer` plans also record the fused-MLP
+  switches in `report.execution` (`fp8_fused_mlp`, `fp4_fused_mlp`): replaying
+  with a different `fp8_fused_mlp`/`fp4_fused_mlp` value is rejected before any
+  layer is replaced, while legacy plans without `report.execution` keep their
+  previous replay behaviour. `high_quant_type` defaults to `"float8_per_row"` (allowed:
   `bf16`, `float8_per_row`, `float8_per_tensor`, `float8_per_block`,
   `float8_weight_only`, `nvfp4`, `nvfp4_weight_only`; must differ from the base
-  `quant_type`). `budget_ratio` defaults to `0.2` in `(0, 1]`, `budget_scope`
-  to `"eligible"` (`"eligible"` or `"total"`). For `policy="gradient"`,
+  `quant_type`). `budget_ratio` defaults to `0.2` in `[0, 1]` (`0` selects no high-precision
+  group, i.e. an explicit all-low plan: `high_layers={}` and `selected_params=0`), and
+  `budget_scope` defaults to `"eligible"` (`"eligible"` or `"total"`). For `policy="gradient"`,
   `gradient_steps` defaults to `1` (int >= 1), `gradient_consistency` to `"warn"`
   (`"warn"` or `"error"`), and `gradient_max_host_bytes` and
   `gradient_max_device_bytes` default to `None` (positive integer or `None`).
@@ -736,12 +755,25 @@ cache_dit.quantize(transformer, config)
   without `plan_path` such as shorthand `auto_precision=true`), `policy=gradient`
   and every gradient-only key, as well as unknown keys, duplicated options, null/empty
   values and boolean or unparsable `budget_ratio` values with `ValueError`
-  during option parsing.
+  during option parsing. `allocator` and `score_aggregation` require an observer or
+  gradient policy, so they are effectively Python-only as well (`policy=observer` and
+  `policy=gradient` are rejected at CLI/YAML parse time); `auto_precision` also needs an
+  explicit `quant_type` in the same option group, `backend="cache_dit"` with a native
+  FP8/NVFP4 type, and is mutually exclusive with `precision_plan` and `observer`.
+  For a launch YAML file, a relative `quantize.auto_precision.plan_path` is tried from
+  the current working directory first and rewritten to the sibling file next to the YAML
+  when only that one exists; absolute paths and in-memory mappings are kept as written.
+  Pass any path containing `,` or `+` through the YAML mapping
+  (`quantize.auto_precision.plan_path`): the `--quantize-config` string splits entries on
+  `,` and `+`, and the parse error now points to that mapping form.
 
 - Role groups are atomic allocation units: QKV projections (`to_q/to_k/to_v`,
   `add_q/k/v_proj`, `q_proj/k_proj/v_proj`), MLP blocks (`FeedForward` / SwiGLU /
-  GEGLU pairs, including FLUX `proj_mlp`+`proj_out` and FLUX.2 `linear_in`+`linear_out`
-  and `to_qkv_mlp_proj`+`to_out`), and single layers are never split across precisions.
+  GEGLU pairs or triples, including FLUX `proj_mlp`+`proj_out`, FLUX.2
+  `linear_in`+`linear_out` and `to_qkv_mlp_proj`+`to_out`, and HiDream-style
+  SwiGLU `w1`/`w2`/`w3` children of the same module), attention output
+  projections (`to_out` or a `to_out.0`/`to_add_out.0` ModuleList entry keep
+  the `attn_out` role), and single layers are never split across precisions.
 - `policy="observer"` runs the low-precision quantization first with a private
   `QuantizeObserver` session, calls `calibration_fn` (signature `module`/`model` or no
   args), scores each group by `sqrt(sum(sse) / sum(sref))`, and with the default
@@ -754,7 +786,12 @@ cache_dit.quantize(transformer, config)
   so use it as an offline planning step, not for benchmarks. Selected groups are
   re-quantized from those BF16 references.
 - `policy="fixed_role"` needs no calibration callback or observer; it selects late-block
-  groups first in a deterministic role order under the same budget. CLI/YAML configs
+  groups first in a deterministic role order under the same budget. Any dotted
+  container segment ending in `blocks` or `layers` (for example
+  `transformer_blocks`, `single_transformer_blocks`, `double_blocks`,
+  `single_stream_blocks`, `double_stream_blocks`, `joint_transformer_blocks`,
+  `vace_blocks`, `refiner_blocks`, `blocks` or `layers`) followed by a numeric
+  block index places its groups in that block order. CLI/YAML configs
   support `fixed_role` and `replay`; observer and gradient callbacks remain Python-only.
 - `budget_scope="eligible"` (the default) computes the budget from groups that can
   actually use the requested high precision. `budget_scope="total"` instead uses all
@@ -813,9 +850,11 @@ cache_dit.quantize(transformer, config)
   patterns are retained. This also handles FLUX names such as `transformer_blocks...`
   and `single_transformer_blocks...` without cross-matching them.
 - Every successful run also stores a versioned exact plan on
-  `module._auto_precision_plan`, including model identity, per-layer geometry/support
-  metadata, TP mode/size, bias presence, topology and the NVFP4 packing recipe
-  (`fp4_kwargs.weight_scale_search`, default `rtn`). One rule decides that recipe for
+  `module._auto_precision_plan`, including model identity (the structural `model.class` plus
+  the candidate fingerprint over layer geometry/support: a sibling denoiser with the same
+  class and geometry can reuse the plan, while a different class or geometry is rejected),
+  per-layer geometry/support metadata, TP mode/size, bias presence, topology and the NVFP4
+  packing recipe (`fp4_kwargs.weight_scale_search`, default `rtn`). One rule decides that recipe for
   plan generation, replay and checkpoint restore alike: the base `quant_type` declares it
   even with zero low layers, a high layer declares it only when `plan.high_layers`
   actually names NVFP4, and a configured recipe without any NVFP4 layer in the plan fails
@@ -823,7 +862,9 @@ cache_dit.quantize(transformer, config)
   resulting `_quantize_config`, so replay with the generating config works for every
   budget. `exclude_layers` is recorded in the plan report and replay must pass the same
   patterns (order does not matter), so `4o6` and `rtn` or two exclude sets cannot be
-  silently interchanged. Native component manifests retain
+  silently interchanged. On the CLI/YAML, omitting `exclude_layers` while replaying
+  inherits the exact recorded patterns; an explicit value (including an explicit empty
+  value) is still compared against the plan and fails before any layer is replaced. Native component manifests retain
   this optional `auto_precision` block at manifest version 1 and validate the recorded
   layers against the float shell and actual native layer types without requiring the
   original `filter_fn`. The block is provenance metadata: removing it does not change
@@ -856,9 +897,10 @@ cache_dit.quantize(transformer, config)
   (`high_reason` is stored in `layer_metadata` but not hashed). Online
   `validate_auto_precision_plan` checks candidate/support sets, topology,
   fingerprint and recorded `layer_metadata` fields against the target module;
-  component checkpoint restore (`validate_auto_precision_plan_snapshot`) binds
-  geometry and high-layer support to the float shell without recomputing the
-  fingerprint, and the checkpoint loader separately checks the native layer map.
+  component checkpoint restore (`validate_auto_precision_plan_snapshot`) binds geometry,
+  `candidate_names` and `high_reason` support agreement (boolean, not wording) to the
+  float shell without recomputing the fingerprint, warns on extra shell candidates, and
+  the checkpoint loader separately checks the native layer map.
 - `fp4_kwargs` normalizes to `{"weight_scale_search": "rtn"}` (or `"4o6"`) when the
   plan contains NVFP4 layers and to `{}` when it contains none (a non-empty recipe
   with no NVFP4 layer in the plan is rejected). Public helpers exported from both
@@ -868,17 +910,25 @@ cache_dit.quantize(transformer, config)
   validates schema without running planning) and `validate_auto_precision_plan`;
   `candidate_fingerprint` and `validate_auto_precision_plan_data` are also exported
   from `cache_dit.quantization.auto_precision_plan`.
-- Embedded report re-validation on replay is specific to gradient plans:
-  `_validate_plan_report_for_replay` returns immediately unless the embedded
-  `report` has `policy == "gradient"`, and for gradient plans requires the bounded
-  gradient report schema, valid report scalars and `high_layers`/`low_layers`
-  matching the plan. It runs on the S0 broadcast load
-  (`_validate_replay_plan_data`), in `prepare_auto_precision_replay` (before the
-  transactional weight snapshot), in `execute_auto_precision_plan` and in
-  `_validate_plan_binding` (reached by component-manifest plan binding). Observer
-  and fixed-role embedded reports are not re-validated by that helper; on the S3
-  plan/report broadcast (`broadcast_plan(..., stage="S3", validate=_validate_plan_payload)`)
-  the broadcast report must equal the plan's embedded `report` object.
+- Embedded report re-validation on replay covers every planning policy:
+  `_validate_plan_report_for_replay` accepts an omitted, `null` or empty
+  `report` (a v1 plan may carry no embedded report), and otherwise re-checks
+  every planner field the report records against the exact plan:
+  `high_layers`/`low_layers`/`low_quant_type`, `high_quant_type` (an all-low
+  plan accepts `bf16` or a known native type), `policy`, `exclude_layers`,
+  report scalars, role-group consistency (plan layers only, no overlap, one
+  side of the high/low boundary, `selected` matching `high_layers`) and the
+  recorded accounting (`total_params`, `selected_params`, `eligible_params`
+  and `budget_params` recomputed from the plan layer metadata and
+  `budget_ratio`). A gradient report — or any report carrying gradient fields
+  — must also pass the bounded gradient schema with `policy == "gradient"`.
+  It runs on the S0 broadcast load (`_validate_replay_plan_data`), in
+  `prepare_auto_precision_replay` (before the transactional weight snapshot),
+  in `execute_auto_precision_plan` and in `_validate_plan_binding` (reached by
+  component-manifest plan binding); on the S3 plan/report broadcast
+  (`broadcast_plan(..., stage="S3", validate=_validate_plan_payload)`) the
+  broadcast report must carry every planner field and equal the plan's
+  embedded `report` object.
 
 - Distributed planning is symmetric across the resolved group and keeps every
   single-process guarantee. Group resolution itself runs inside an `S0-bootstrap`
@@ -935,8 +985,8 @@ cache_dit.quantize(transformer, config)
   them through `F.linear`, so every `high_quant_type="bf16"` legacy run fails closed in S0
   before any mutation or forward, whatever the layer order and even when the budget would
   select no group. An all-low legacy plan therefore uses a native high type (for example
-  `float8_per_row`) together with a `budget_ratio` small enough that no group fits, and plans
-  whose high layers use a native FP8/NVFP4 type stay fully supported. Only candidate
+  `float8_per_row`) together with `budget_ratio=0`, and plans whose high layers use a native
+  FP8/NVFP4 type stay fully supported. Only candidate
   weights and biases may stay as `DTensor` parameters; other `DTensor` parameters
   or buffers raise `NotImplementedError`, and candidate weights must use one of the
   1-D `Shard(0)`, `Shard(1)` or `Replicate` layouts.
@@ -1337,11 +1387,26 @@ cache-dit-convert MODEL_DIR --save-dir OUTPUT_DIR \
 ```
 
 Streaming conversion (`cache-dit-convert ... --streaming`) is a separate code path
-from in-memory `quantize`. Passing a configured `auto_precision` block (including
-`auto_precision={"plan_path": ...}` replay) to streaming is rejected for every
-policy (`Streaming conversion does not run live auto_precision calibration`).
-Exact-plan replay on streaming uses the dedicated `--auto-precision-plan JSON`
-flag (which requires `--streaming`) instead:
+from in-memory `quantize`. It still requires `--quantize-config` (or the deprecated
+`--quant-type`) to declare the base configuration, for example
+`--quantize-config 'nvfp4,cache_dit'`. A configured `auto_precision` block inside that
+option is rejected for every policy, including `policy=replay`: a replay block is not
+a streaming replay, and the error points to `--auto-precision-plan` instead. Exact-plan
+replay on streaming uses that dedicated `--auto-precision-plan JSON` flag (which requires
+`--streaming`) together with `--quantize-config` for the base `quant_type`:
+
+```bash
+cache-dit-convert MODEL_DIR --save-dir MODEL_DIR --streaming \
+  --quantize-config 'nvfp4,cache_dit' --auto-precision-plan auto_precision.json
+```
+
+Non-streaming conversion (`cache-dit-convert` without `--streaming`) accepts
+`auto_precision` inside `--quantize-config` (for example
+`'nvfp4,cache_dit,auto_precision=policy=fixed_role+high_quant_type=bf16+budget_ratio=0.25'`),
+runs the standard `quantize()` plus `save_quantized_pipeline()` path, and records the exact
+plan in the component manifest of native FP8/NVFP4 components for loader validation. The
+argument and config handling of that path is covered by unit tests; this section makes no
+measured quality or latency claim for it.
 
 - `--auto-precision-plan` cannot be combined with SVDQ streaming (`config.is_svdq()`)
   or with an `exact_targets` mapping. Like all streaming conversions, it requires
@@ -1389,6 +1454,151 @@ memory, image quality or latency, and is distinct both from metadata-only checks
 and from full-scale (482B-class TP8) payload conversion and pipeline inference
 acceptance.
 
+## Comparing AutoPrecision Plans by Velocity Error
+
+`evaluate_auto_precision_plans` is a read-only offline diagnostic that compares candidate
+AutoPrecision plans on fixed inputs by their velocity relative L2 error against the unquantized
+float model. **Honesty boundary:** fixed-input velocity rel-L2 is only a proxy screening metric
+for candidate plans. It measures velocity tensor deviation on the supplied inputs and **cannot
+replace RGB image three-layer visual acceptance (PSNR/SSIM plus local no-ROI heatmap review)**,
+nor can it guarantee the absence of visual or semantic structural artifacts; the AP-9 and C05
+evaluations showed plans with higher global PSNR/SSIM that still drifted local object structure.
+Always validate the chosen plan with the full visual acceptance gates. The function does not
+enter any default quantization path, does not change the exact plan schema and makes no quality
+superiority recommendation.
+
+```python
+from cache_dit.quantization import evaluate_auto_precision_plans
+
+report = evaluate_auto_precision_plans(
+  transformer,  # unquantized nn.Module, or a zero-argument builder returning fresh ones
+  candidates=[
+    {
+      "name": "fixed_role_0.1",
+      "kind": "fixed_role",
+      "budget_ratio": 0.1,
+      "high_quant_type": "float8_per_row",
+    },
+    {"name": "observer_plan", "kind": "exact_plan", "plan": saved_exact_plan},
+  ],
+  inputs=[
+    {
+      "hidden_states": hidden_states,
+      "timestep": timestep,
+      "encoder_hidden_states": encoder_hidden_states,
+      "pooled_projections": pooled_projections,
+      "txt_ids": txt_ids,
+      "img_ids": img_ids,
+      "guidance": guidance,
+    },
+  ],
+  quant_type="nvfp4",
+)
+```
+
+- **Candidate kinds.** `exact_plan` takes a schema-validated exact plan (`"plan"`) and executes it
+  in memory with the production replay path (no plan file is written or read). `fixed_role`
+  builds a deterministic `policy="fixed_role"` plan/execution from `budget_ratio` and
+  `high_quant_type` (item values, top-level `budget_ratio`, or `fixed_role_config`). `all_low`
+  runs the plain production quantization for the base low type (no `auto_precision`; defaults
+  match the CLI `nvfp4,cache_dit` configuration).
+- **Inputs and outputs.** Each input is a keyword-argument mapping passed as `model(**kwargs)`;
+  tensors are cloned to the temporary model's device and floating dtype without mutating the
+  caller's tensors. The velocity output may be a `torch.Tensor`, an object with a `.sample`
+  tensor (for example a diffusers model output), or a tuple/list whose first element is a Tensor;
+  shapes must match the float reference. Each row reports
+  `rel_l2 = ||v_cand - v_ref||_2 / ||v_ref||_2` (float64 `torch.linalg.vector_norm`) as
+  `rel_l2.mean`/`min`/`max`/`per_sample. Non-finite values are emitted as `None` with
+  `is_finite=False` so `json.dumps(report, allow_nan=False)` always succeeds.
+- **Automatic baselines.** With `include_baselines=True` (default) the report always appends an
+  `all_low` baseline row and same-budget `fixed_role` baseline row(s) for exact-plan candidates.
+  The budget is derived from the plan report (`budget_ratio`, then `fixed_role_config`, then
+  `budget_params / eligible_params` or layer parameter ratios), deduplicated by budget and high
+  type, and named `fixed_role_baseline` or `fixed_role_baseline_for:<first candidate>` when
+  multiple budgets exist. Pass `include_baselines=False` to evaluate only the caller's
+  candidates.
+- **Accounting.** Rows include `selected_params`, `budget_params`, `selected_layer_count` and an
+  approximate `estimated_weight_bytes` (weight storage only: `bf16` 16 bit, `float8_*` 8 bit,
+  `nvfp4*`/`mxfp4*` 4 bit; scales, metadata and activations are excluded), plus plan provenance
+  (`plan_policy`, `plan_hash`, `budget_ratio`, quant types and a config summary).
+- **Isolation.** The evaluator never mutates the caller's module (`nn.Module` inputs are
+  deep-copied per temporary run; a zero-argument `builder` is called for every temporary model),
+  clones every input tensor, restores the global CPU and CUDA RNG state in a `finally` block
+  (the evaluator consumes no RNG; `seed` is recorded in report metadata only) and fails closed
+  with explicit `TypeError`/`ValueError` for invalid arguments, quantized inputs, invalid plans
+  or mismatched velocity shapes. It is exported from `cache_dit.quantization`
+  (`evaluate_auto_precision_plans`), not from the `cache_dit` top-level namespace.
+
+## Explain a Quantization Plan (read-only)
+
+`explain_quantize_plan(module, config, *, include_layers=True)` returns a JSON-safe audit report
+for a static native `backend="cache_dit"` FP8/NVFP4 plan (explicit `precision_plan` and/or base
+`quant_type`) without modifying the module:
+
+```python
+from cache_dit.quantization.plan_report import explain_quantize_plan
+from cache_dit import QuantizeConfig
+
+config = QuantizeConfig(
+  quant_type="nvfp4",
+  backend="cache_dit",
+  regional_quantize=False,
+  precision_plan={
+    "attn.to_q": "float8_per_row",
+    "nonexistent": "float8_per_block",
+  },
+)
+report = explain_quantize_plan(pipe.transformer, config)
+```
+
+The prediction reuses the same selection helpers and pattern resolver as quantization, so the
+layers, resolved types and skip reasons match the subsequent `cache_dit.quantize` call for both
+single-family plans and mixed FP8/NVFP4 plans. Report fields:
+
+- `scope` (`"native"` or `"mixed"`), `total_linears`, `quantized_layers_count`,
+  `excluded_layers_count`, `filter_rejected_count`, `skipped_layers_count`.
+- `quantized_by_type`: per-type layer count, layer names (when `include_layers=True`),
+  `weight_param_count` (global weight elements) and `estimated_weight_bytes` (approximate packed
+  weight bytes only: FP8 1 byte/weight, NVFP4 0.5 byte/weight; excludes scales, biases and
+  non-linear parameters).
+- `patterns`: per `precision_plan` pattern `quant_type`, `matched_total`, `matched_effective`,
+  `matched_but_excluded`, `matched_but_filtered`, `matched_but_overridden` (a longer pattern won)
+  and `matched_but_unsupported`; the five outcome counters sum to `matched_total`. Top-level
+  `zero_match_patterns` lists patterns that matched no candidate linear, and
+  `patterns_with_no_effect` lists matched patterns that never assigned a layer.
+- `skipped_layers`: skip reasons grouped with counts and example layer names.
+- `small_gemm_advisory`: layers whose smallest weight dimension is below 1024 with an advisory
+  note; it never changes the selection.
+- `hardware_notes`: current CUDA availability / capability vs the SM120 requirement for native
+  FP8/NVFP4; informational only, so the report also works offline on CPU.
+- `quantize_errors`: messages quantization would raise when no layer is selected (or a plan type
+  has zero supported layers); the report itself still returns.
+
+`auto_precision` configs (their plan exists only after planning — inspect
+`module._auto_precision_plan`), TorchAO, SVDQ, MXFP4 and FP6 raise `NotImplementedError`. Invalid
+or conflicting `precision_plan` configs raise the same `ValueError` as quantization.
+
+From the CLI, `--explain-quant-plan` writes the report to `quant_plan_report.json` next to
+`--save-path` (or `./quant_plan_report.json`), logs a summary, and then runs the normal
+quantization and inference. It requires `--quantize-config` with native `cache_dit` FP8/NVFP4
+transformer quantization:
+
+```bash
+cache-dit-generate flux \
+  --quantize-config 'nvfp4,cache_dit,precision_plan=attn.to_q:float8_per_row+nonexistent:float8_per_block' \
+  --explain-quant-plan --save-path out.png
+```
+
+Limitations:
+
+- The report audits linear layer selection and type assignment only; it does not model
+  `fp8_fused_mlp` / `fp4_fused_mlp` post-passes or the module changes an `observer` attaches after
+  quantization.
+- It is computed on the local primary transformer before `enable_cache` / TP wrapping, so
+  TP-wrapper `candidate_names` aliases are not expanded, and it assumes `filter_fn` is pure (the
+  production path may call `filter_fn` more than once per layer).
+- In multi-rank runs only rank 0 atomically writes `quant_plan_report.json`.
+
 ## Per-Layer Accuracy Observers (diagnostics, OFF by default)
 
 When a quantized model loses precision and you need to know *which* layers are
@@ -1404,7 +1614,7 @@ quantize_config = QuantizeConfig(
   observer=QuantizationObserverConfig(
     enabled=True,                 # the only switch; default False
     json_path="./fp8_observers.json",
-    max_steps=1,                  # dump after N transformer forwards
+    max_steps=1,                  # refresh JSON every N root forwards (tail flushed at exit)
     keep_refs_on_gpu=False,       # True keeps the bf16 refs on device
     # Only observe the layers you care about; Python regex, `re.search`
     # semantics on the fully qualified name, so a fragment is enough.
@@ -1419,6 +1629,12 @@ layers cost no memory and add no GEMM: matching `feed_forward` on a
 double/single-stream DiT observes 144 of 336 linears and roughly halves the
 observer overhead. Invalid regexes raise `ValueError` at config construction
 time.
+
+With `max_steps > 0` the JSON is refreshed every `max_steps` observed root
+forward passes; `max_steps <= 0` only writes at interpreter exit, where a final
+refresh is also written whenever samples arrived after the last refresh.
+Missing parent directories of `json_path` are created on write, and an
+exit-time dump failure is logged instead of aborting the remaining observers.
 
 With `observer=None` (the default) the quantization path skips the feature
 completely — no module walk, no bf16 weight snapshot, no forward hooks — so
@@ -2545,6 +2761,22 @@ Boundaries of this release:
 - `--save-dir` must equal `MODEL_DIR`; the source directory is never rewritten.
 - `--resume` reuses every recorded shard, re-hashes the existing tensors it recomputes, and fails
   closed on any digest, geometry or provenance mismatch.
+- `--allow-non-persistent-buffers` opts in to meta (unmaterialized) non-persistent buffers or
+  tensor attributes that are deterministic constructor constants computed from the component
+  config in `__init__` (comma-separated exact full names, for example
+  `time_text_embed.time_proj.freqs,pos_embed.freqs`); without it every meta non-persistent
+  buffer and tensor attribute still fails closed. Non-persistent state whose constructor already
+  produced a concrete value is materialized on the shell and needs no opt-in, and listing such a
+  concrete name is rejected as unknown. Unknown names and any non-permitted meta state are
+  rejected; the single allowlist must match on every streamed component or conversion fails
+  closed. Allowed buffer values are written separately to
+  `cache_dit_quant/<component>/buffers.safetensors` and allowed tensor attributes to
+  `cache_dit_quant/<component>/attributes.safetensors` (weight shards never contain them); the
+  existing `nonpersistent_buffers` and `tensor_attributes` component-manifest blocks let the
+  loader restore them before materialized-state validation. This is intended for models such as
+  Qwen-Image-2.1, whose `time_text_embed.time_proj.freqs` buffer and `pos_embed.freqs` tensor
+  attribute are fixed constructor constants. Only opt in for constants that are pure functions
+  of the component config, never values derived from loaded checkpoint weights or random state.
 
 An SVDQ streaming component stores the quantized tensors of every layer in the streaming shards,
 so direct loading never densifies, re-quantizes or replays a planner. `component_manifest.json`

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import os
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -107,12 +108,93 @@ def _raw_sampling(values: Mapping[str, Any], extras: Mapping[str, Any]) -> dict[
   return raw
 
 
+def _normalize_exclude_layers(extra: Optional[list[str]]) -> Optional[list[str]]:
+  """Normalize a CLI/YAML ``exclude_layers`` value for ``QuantizeConfig``.
+
+  ``None`` (unset) stays ``None`` so ``QuantizeConfig`` applies its built-in default table. An
+  explicit empty list stays empty, which removes every user-level exclusion. A non-empty list keeps
+  the additive CLI/YAML semantics: the default table followed by the extra patterns in their
+  original order, without duplicates.
+
+  :param extra: Raw ``exclude_layers`` value: ``None``, an empty list, or a list of patterns.
+  :returns: The normalized patterns, or ``None`` when the value is unset.
+  """
+  if extra is None:
+    return None
+  if not extra:
+    return []
+  merged = list(DEFAULT_EXCLUDE_LAYERS)
+  merged.extend(name for name in extra if name not in merged)
+  return merged
+
+
+def _replay_plan_exclude_layers(auto_precision: Any) -> Optional[list[str]]:
+  """Read the exact exclude patterns recorded by a replay plan, when available.
+
+  Only an enabled ``policy="replay"`` planner contributes (an omitted policy resolves to
+  ``replay`` when ``plan_path`` is present). A plan without a report, or a report without an
+  ``exclude_layers`` key, records nothing and leaves the value unset. A plan file that cannot be
+  read at config-build time (``OSError``) also leaves the value unset so replay execution reports
+  the load error where it always did; malformed JSON or an invalid plan schema still fails here.
+
+  :param auto_precision: Resolved ``auto_precision`` mapping, or ``None``.
+  :returns: The exact recorded exclude list, or ``None`` when nothing is inherited.
+  """
+  if not isinstance(auto_precision, Mapping) or auto_precision.get("enabled") is False:
+    return None
+  policy = auto_precision.get("policy")
+  if policy is None:
+    policy = "replay" if auto_precision.get("plan_path") else None
+  if not isinstance(policy, str) or policy.strip().lower() != "replay":
+    return None
+  plan_path = auto_precision.get("plan_path")
+  if not isinstance(plan_path, str) or not plan_path.strip():
+    return None
+  from .quantization.auto_precision_plan import load_auto_precision_plan
+
+  try:
+    plan = load_auto_precision_plan(plan_path)
+  except OSError:
+    return None
+  report = plan.get("report")
+  if not isinstance(report, Mapping) or "exclude_layers" not in report:
+    return None
+  recorded = report.get("exclude_layers")
+  if recorded is None:
+    return []
+  if not isinstance(recorded, list) or any(not isinstance(item, str) for item in recorded):
+    return None
+  return list(recorded)
+
+
 def _yaml_mapping(value: Any, section: str) -> dict[str, Any]:
   if value is None:
     return {}
   if not isinstance(value, Mapping):
     raise TypeError(f"Launch section '{section}' must be a mapping, got {type(value).__name__}.")
   return dict(value)
+
+
+def _resolve_plan_path_against_dir(value: Any, base_dir: Optional[Path]) -> Any:
+  """Resolve a relative ``plan_path`` against the launch YAML directory.
+
+  A path that already resolves from the current working directory keeps its original text, as do
+  absolute paths and in-memory mappings. Only a relative path that is missing from the working
+  directory but exists next to the launch file is rewritten to the absolute path beside that file.
+
+  :param value: Parsed ``plan_path`` value from the launch config.
+  :param base_dir: Directory holding the launch file, or ``None`` for an in-memory mapping.
+  :returns: The path to use, unchanged unless the sibling-directory fallback applies.
+  """
+  if base_dir is None or not isinstance(value, str) or not value.strip():
+    return value
+  candidate = Path(value).expanduser()
+  if candidate.is_absolute() or candidate.is_file():
+    return value
+  sibling = base_dir / candidate
+  if sibling.is_file():
+    return str(sibling.resolve())
+  return value
 
 
 @dataclasses.dataclass
@@ -281,10 +363,11 @@ class LaunchConfig:
       return None
     quant_type = fields.get("quant_type", "float8_per_row")
     exclude_layers = fields.get("exclude_layers")
-    if exclude_layers:
-      exclude_layers = list(DEFAULT_EXCLUDE_LAYERS) + [
-        name for name in exclude_layers if name not in DEFAULT_EXCLUDE_LAYERS
-      ]
+    if exclude_layers is None:
+      # A replay plan with no explicit exclude reproduces the exact recorded patterns.
+      exclude_layers = _replay_plan_exclude_layers(auto_precision)
+    else:
+      exclude_layers = _normalize_exclude_layers(exclude_layers)
     return QuantizeConfig(
       backend=fields.get("backend", "auto"),
       quant_type=quant_type,
@@ -361,11 +444,13 @@ def load_launch_config(path_or_dict: str | Path | Mapping[str, Any]) -> LaunchCo
   :param path_or_dict: YAML path or an already decoded launch mapping.
   :returns: A fully validated `LaunchConfig` with all sections preserved.
   """
-  if isinstance(path_or_dict, (str, Path)):
+  if isinstance(path_or_dict, (str, os.PathLike)):
     with open(path_or_dict, "r", encoding="utf-8") as handle:
       source = yaml.safe_load(handle)
+    yaml_dir: Optional[Path] = Path(path_or_dict).expanduser().resolve().parent
   elif isinstance(path_or_dict, Mapping):
     source = copy.deepcopy(dict(path_or_dict))
+    yaml_dir = None
   else:
     raise TypeError("load_launch_config expects a YAML path or a mapping.")
   if source is None:
@@ -396,13 +481,16 @@ def load_launch_config(path_or_dict: str | Path | Mapping[str, Any]) -> LaunchCo
     QUANTIZE_PARAM_SPECS,
     "--quantize-config",
   )
+  auto_precision = quantize.get("auto_precision")
+  if isinstance(auto_precision, Mapping) and "plan_path" in auto_precision:
+    auto_precision["plan_path"] = _resolve_plan_path_against_dir(auto_precision["plan_path"],
+                                                                 yaml_dir)
   svdq = resolve_param_pairs(
     _raw_mapping(_yaml_mapping(source.get("svdq"), "svdq")),
     SVDQ_PARAM_SPECS,
     "--svdq-config",
   )
   quant_type = quantize.get("quant_type")
-  auto_precision = quantize.get("auto_precision")
   disabled_auto_only = (auto_precision is not None and auto_precision.get("enabled") is False
                         and set(quantize) == {"auto_precision"})
   if auto_precision is not None and quant_type is None and not disabled_auto_only:

@@ -13,7 +13,7 @@ for module in extra_parallel_modules:
 
 - 传模块时按 `_is_text_encoder` / `_is_auto_encoder` / `_is_controlnet`（模块路径判定）分类；传 pipeline 时只看属性名 `text_encoder` / `vae` / `controlnet`。
 - 三个 `check_*` 对**已是模块**的入参不会去 pipeline 里找同名属性，所以直接传 `pipe.vae` 是最稳的用法。
-- `cache_interface.py` 在并行分发前用 `parse_extra_modules(pipe, names)` 把名字解析成模块。找不到名字时发出 warning。`text_encoder` 默认会选**参数量最大**的编码器（FLUX 的 `text_encoder_2`），指定原来的编码器时用 `skip_text_encoder_override=True`。
+- `cache_interface.py` 在并行分发前用 `parse_extra_modules(pipe, names)` 把名字解析成模块。找不到名字时发出 warning。`text_encoder` 默认走 `parse_text_encoder` 的**属性名启发式**（不是按参数量比较）：非 `Hunyuan`/`Kandinsky` 且存在 `text_encoder_2` 属性时选它（FLUX 即命中这条，其 `text_encoder_2` 恰好更大），其次看 `text_encoder_3`、（`GlmImage*` 的）`vision_language_encoder`、`text_encoder`；属性存在但值为 `None` 也会命中。要直接用默认 `text_encoder` 属性而不走该启发式，传 `skip_text_encoder_override=True`。
 - CLI 侧 `cli/parallel.py::prepare_extra_parallel_modules` 写的属性名是 `text_encoder` / `vae` / `controlnet`；pipeline 把 VAE 挂在 `video_vae` 这类别名上时只打一条 warning（`parallel-vae is set but no VAE found in the pipeline`）就继续跑，给 pipeline 补 `vae` 别名是标准修法。
 - 另外两个断言：`--parallel-config vae=true` 与 `--extra-config vae_tiling=true` / `--extra-config vae_slicing=true` 互斥（VAE-P 自己接管 tile 循环，不能与 diffusers 的 tiling/slicing 叠加）。
 

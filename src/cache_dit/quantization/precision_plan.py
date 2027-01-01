@@ -118,23 +118,16 @@ def resolve_quant_type(candidate_names: tuple[str, ...], base_type: str,
                        plan: dict[str, str]) -> tuple[str, list[str], list[tuple[str, str]]]:
   """Resolve one layer's plan target with longest-pattern priority.
 
+  :param candidate_names: Layer name candidates including TP aliases.
+  :param base_type: Fallback quantization type when no pattern matches.
+  :param plan: Pattern-to-quantization-type mapping.
   :returns: ``(quant_type, matched_patterns, conflicts)`` where ``conflicts`` lists
     equal-length patterns that matched with different quant types.
   """
 
-  matches = []
-  for pattern, qtype in plan.items():
-    if any(pattern in name for name in candidate_names):
-      matches.append((pattern, qtype.strip().lower()))
-  matched_patterns = [pattern for pattern, _ in matches]
-  if not matches:
-    return base_type, matched_patterns, []
-  max_len = max(len(pattern) for pattern, _ in matches)
-  top = [(pattern, qtype) for pattern, qtype in matches if len(pattern) == max_len]
-  top_types = {qtype for _, qtype in top}
-  if len(top_types) > 1:
-    return base_type, matched_patterns, top
-  return top[0][1], matched_patterns, []
+  from .shard import _resolve_plan_type_for_names
+
+  return _resolve_plan_type_for_names(candidate_names, base_type, plan)
 
 
 def _is_excluded(candidate_names: tuple[str, ...], excluded: list[str]) -> bool:
@@ -229,11 +222,12 @@ def collect_explicit_meta(module: nn.Module, config: QuantizeConfig, groups: dic
   target_types = {config.quant_type, *plan.values()}
   _check_cuda_gate(target_types)
   excluded = list(config.exclude_layers or [])
-  matched_patterns: set[str] = set()
+  matched_any: set[str] = set()
+  matched_effective: set[str] = set()
   metas: dict[str, LayerMeta] = {}
   for local_name, full_name, child, inner, candidate_names in iter_region_linears(module, config):
     qtype, matched, conflicts = resolve_quant_type(candidate_names, config.quant_type, plan)
-    matched_patterns.update(matched)
+    matched_any.update(matched)
     if conflicts:
       raise ValueError(f"Conflicting precision_plan patterns for layer {full_name!r}: "
                        f"{conflicts}; use different pattern lengths to set priority.")
@@ -241,6 +235,7 @@ def collect_explicit_meta(module: nn.Module, config: QuantizeConfig, groups: dic
       continue
     if config.filter_fn is not None and not config.filter_fn(inner, full_name):
       continue
+    matched_effective.update(matched)
     num_params = _global_weight_num_params(child, inner, full_name)
     parent_path, _, leaf_name = full_name.rpartition(".")
     if qtype not in _CACHE_DIT_NATIVE_TYPES:
@@ -258,8 +253,12 @@ def collect_explicit_meta(module: nn.Module, config: QuantizeConfig, groups: dic
                                  parent_path=parent_path,
                                  low_reason=reason)
   for pattern in plan:
-    if pattern not in matched_patterns:
+    if pattern not in matched_any:
       logger.warning("precision_plan pattern %r did not match any quantizable layer.", pattern)
+    elif pattern not in matched_effective:
+      logger.warning(
+        "precision_plan pattern %r matched layer(s) that were excluded by "
+        "exclude_layers/filter_fn; check the exclusion patterns.", pattern)
   return metas
 
 
@@ -375,12 +374,34 @@ def run_group(module: nn.Module, config: QuantizeConfig, quant_type: str,
 def set_mixed_metadata(module: nn.Module, config: QuantizeConfig, fp8_layers: list[str],
                        fp8_skipped: dict[str, str], fp4_layers: list[str],
                        fp4_skipped: dict[str, str]) -> None:
-  """Attach root quantization metadata for a mixed-family module."""
+  """Attach root quantization metadata for a mixed-family module.
 
-  module._is_quantized = True
-  module._quantize_config = config
-  module._quantize_type = config.quant_type
-  module._exclude_layers = list(config.exclude_layers or [])
+  ``_is_quantized`` reflects whether the module actually has at least one native FP8 or NVFP4
+  replacement layer. A plan that keeps every layer in BF16 (zero native quantized layers) sets
+  ``_is_quantized`` to ``False`` and clears stale ``_quantize_config``/``_quantize_type``/
+  ``_exclude_layers`` root attributes, leaving the module indistinguishable from a plain BF16
+  module for cache, adapter, Ray transfer and tensor-parallel paths; auto-precision provenance is
+  still recorded separately by the caller on ``_auto_precision_plan``/``_auto_precision_result``.
+  With at least one native quantized layer the config/type/exclude provenance is recorded as
+  before.
+
+  :param module: Root module whose metadata is recorded.
+  :param config: Effective quantization config retained as provenance for native layers.
+  :param fp8_layers: Names of layers actually replaced by native FP8 modules.
+  :param fp8_skipped: FP8 skip reasons keyed by layer name.
+  :param fp4_layers: Names of layers actually replaced by native NVFP4 modules.
+  :param fp4_skipped: FP4 skip reasons keyed by layer name.
+  """
+
+  module._is_quantized = bool(fp8_layers or fp4_layers)
+  if module._is_quantized:
+    module._quantize_config = config
+    module._quantize_type = config.quant_type
+    module._exclude_layers = list(config.exclude_layers or [])
+  else:
+    for attr in ("_quantize_config", "_quantize_type", "_exclude_layers"):
+      if hasattr(module, attr):
+        delattr(module, attr)
   if fp8_layers:
     module._fp8_quantized_layers = tuple(fp8_layers)
     module._fp8_skipped_layers = dict(fp8_skipped)

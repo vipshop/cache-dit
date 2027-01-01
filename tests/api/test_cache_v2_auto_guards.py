@@ -2637,3 +2637,200 @@ def test_enable_auto_on_prebuilt_auto_adapter_preserves_include_and_checks_mode(
       cache_dit.enable_cache(adapter_v1, DBCacheConfig(mode="v2", Fn_compute_blocks=1), auto=True)
   finally:
     cache_dit.disable_cache(t_v1)
+
+
+class _ApFusedToy(torch.nn.Module):
+
+  def __init__(self, dim=8):
+    super().__init__()
+    self.blocks = torch.nn.ModuleList([
+      torch.nn.Linear(dim, dim, bias=False),
+      torch.nn.Linear(dim, dim, bias=False),
+    ])
+
+
+def _ap_fused_install(monkeypatch):
+  import cache_dit.quantization.precision_plan as precision_plan
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(precision_plan, "_check_cuda_gate", lambda _types: None)
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a: (12, 0))
+  monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+
+def _ap_fused_plan(low_type):
+  from cache_dit.quantization import auto_precision_plan as plan_mod
+  from cache_dit.quantization import precision_plan
+  from cache_dit.quantization.config import QuantizeConfig
+
+  torch.manual_seed(31)
+  model = _ApFusedToy().to(torch.bfloat16).eval()
+  base_config = QuantizeConfig(backend="cache_dit",
+                               quant_type=low_type,
+                               regional_quantize=False,
+                               exclude_layers=[])
+  metas = precision_plan.collect_auto_meta(model, base_config, low_type, "bf16")
+  eligible = sorted(name for name, meta in metas.items() if meta.low_reason is None)
+  high = {eligible[-1]: "bf16"}
+  low = {name: low_type for name in eligible[:-1]}
+  report = {
+    "policy": "fixed_role",
+    "high_layers": high,
+    "low_layers": low,
+    "low_quant_type": low_type,
+    "high_quant_type": "bf16",
+    "exclude_layers": [],
+    "execution": {
+      "fp8_fused_mlp": False,
+      "fp4_fused_mlp": False
+    },
+  }
+  plan = plan_mod.build_auto_precision_plan(model, metas, low_type, high, low, report=report)
+  return plan
+
+
+def _ap_fused_replay_config(low_type, flag, enabled, plan_path="unused.json"):
+  from cache_dit.quantization.config import QuantizeConfig
+
+  return QuantizeConfig(backend="cache_dit",
+                        quant_type=low_type,
+                        regional_quantize=False,
+                        exclude_layers=[],
+                        **{flag: enabled},
+                        auto_precision={
+                          "policy": "replay",
+                          "plan_path": plan_path,
+                        })
+
+
+def _ap_fused_patches(monkeypatch):
+  import cache_dit.quantization.auto_precision_replay as replay_mod
+
+  calls = {"run_group": [], "fused": []}
+
+  def _fake_run_group(module, config, quant_type, names):
+    del module, config
+    calls["run_group"].append((quant_type, list(names)))
+    return list(names), {}
+
+  def _fake_fused(module, config):
+    del module
+    fused = (bool(config.fp8_fused_mlp), bool(config.fp4_fused_mlp))
+    calls["fused"].append(fused)
+
+  monkeypatch.setattr(replay_mod, "run_group", _fake_run_group)
+  monkeypatch.setattr(replay_mod, "apply_fused_passes", _fake_fused)
+  return calls
+
+
+@pytest.mark.parametrize("low_type,flag", [
+  ("nvfp4", "fp4_fused_mlp"),
+  ("float8_per_row", "fp8_fused_mlp"),
+])
+def test_ap_fused_execution_binds_replay_flags(monkeypatch, low_type, flag, tmp_path):
+  """A recorded execution flag mismatch is refused before any layer replacement."""
+
+  import copy
+  import cache_dit
+  from cache_dit.quantization.auto_precision_plan import (
+    dump_auto_precision_plan,
+    validate_auto_precision_plan,
+    validate_auto_precision_plan_snapshot,
+  )
+  from cache_dit.quantization.auto_precision_replay import (
+    execute_auto_precision_plan,
+    prepare_auto_precision_replay,
+    replay_auto_precision,
+  )
+
+  _ap_fused_install(monkeypatch)
+  plan = _ap_fused_plan(low_type)
+  assert plan["report"]["execution"] == {"fp8_fused_mlp": False, "fp4_fused_mlp": False}
+  plan_path = tmp_path / f"ap-fused-{low_type}.json"
+  dump_auto_precision_plan(plan_path, plan)
+
+  # matching flags replay through the public entry and keep the execution record
+  calls = _ap_fused_patches(monkeypatch)
+  matching = _ap_fused_replay_config(low_type, flag, False, plan_path=str(plan_path))
+  fresh = _ApFusedToy().to(torch.bfloat16).eval()
+  replayed = cache_dit.quantize(fresh, matching)
+  assert calls["run_group"], "matching replay must quantize the planned layers"
+  assert calls["fused"] == [(False, False)]
+  assert replayed._auto_precision_plan == plan
+  assert replayed._auto_precision_result["execution"] == {
+    "fp8_fused_mlp": False,
+    "fp4_fused_mlp": False
+  }
+
+  # mismatching flags reject on every entry before any layer is touched
+  mismatch = _ap_fused_replay_config(low_type, flag, True, plan_path=str(plan_path))
+  calls = _ap_fused_patches(monkeypatch)
+  fresh = _ApFusedToy().to(torch.bfloat16).eval()
+  before = {name: value.detach().clone() for name, value in fresh.state_dict().items()}
+  types_before = {name: type(module).__name__ for name, module in fresh.named_modules()}
+  with pytest.raises(ValueError, match=flag):
+    prepare_auto_precision_replay(fresh, mismatch, plan=plan)
+  with pytest.raises(ValueError, match=flag):
+    execute_auto_precision_plan(fresh, mismatch, plan)
+  with pytest.raises(ValueError, match=flag):
+    replay_auto_precision(fresh, mismatch, plan=plan)
+  with pytest.raises(ValueError, match=flag):
+    cache_dit.quantize(fresh, mismatch)
+  with pytest.raises(ValueError, match=flag):
+    validate_auto_precision_plan(fresh, mismatch, plan)
+  with pytest.raises(ValueError, match=flag):
+    validate_auto_precision_plan_snapshot(fresh, mismatch, plan)
+  assert calls == {"run_group": [], "fused": []}
+  assert {name: type(module).__name__ for name, module in fresh.named_modules()} == types_before
+  assert all(torch.equal(value, before[name]) for name, value in fresh.state_dict().items())
+  assert not hasattr(fresh, "_auto_precision_plan")
+  assert not getattr(fresh, "_is_quantized", False)
+  assert copy.deepcopy(plan) == plan
+
+
+def test_ap_fused_execution_validator_and_legacy_plans(monkeypatch):
+  """The execution validator rejects malformed records and skips legacy reports."""
+
+  import copy
+  from types import SimpleNamespace
+
+  from cache_dit.quantization.auto_precision_plan import _validate_plan_execution
+  from cache_dit.quantization.auto_precision_replay import replay_auto_precision
+
+  config = SimpleNamespace(fp8_fused_mlp=True, fp4_fused_mlp=False)
+  plan = {"report": {"execution": {"fp8_fused_mlp": True, "fp4_fused_mlp": False}}}
+  _validate_plan_execution(config, plan)
+  for execution in (False, "true", [], 1, {}, {
+      "fp8_fused_mlp": True
+  }, {
+      "fp8_fused_mlp": True,
+      "fp4_fused_mlp": False,
+      "extra": False
+  }, {
+      "fp8_fused_mlp": 1,
+      "fp4_fused_mlp": False
+  }, {
+      "fp8_fused_mlp": "true",
+      "fp4_fused_mlp": False
+  }):
+    with pytest.raises(ValueError, match="execution"):
+      _validate_plan_execution(config, {"report": {"execution": execution}})
+  with pytest.raises(ValueError, match="fp8_fused_mlp"):
+    _validate_plan_execution(SimpleNamespace(fp8_fused_mlp=False, fp4_fused_mlp=False), plan)
+  for legacy in ({}, {"report": None}, {"report": {}}, {"report": {"policy": "fixed_role"}}):
+    _validate_plan_execution(config, legacy)
+
+  _ap_fused_install(monkeypatch)
+  built = _ap_fused_plan("nvfp4")
+  legacy = copy.deepcopy(built)
+  legacy["report"].pop("execution")
+  calls = _ap_fused_patches(monkeypatch)
+  fresh = _ApFusedToy().to(torch.bfloat16).eval()
+  replayed = replay_auto_precision(fresh,
+                                   _ap_fused_replay_config("nvfp4", "fp4_fused_mlp", True),
+                                   plan=legacy)
+  assert replayed._auto_precision_plan == legacy
+  assert calls["run_group"]
+  assert calls["fused"] == [(False, True)]
