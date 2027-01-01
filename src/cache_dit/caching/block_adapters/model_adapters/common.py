@@ -54,3 +54,53 @@ def _default_call_float(pipe, name: str) -> Optional[float]:
   except (AttributeError, KeyError, TypeError, ValueError):
     pass
   return None
+
+
+# FLUX.2-Klein-KV replaces every block's attention processor with one of these two classes: they
+# read `kv_cache_mode` / `kv_cache` / `num_ref_tokens` from the forward kwargs and keep per-layer
+# reference-token K/V, so the model's loop contract differs from the plain FLUX.2 transformer.
+_FLUX2_KV_PROCESSORS = frozenset({"Flux2KVAttnProcessor", "Flux2KVParallelSelfAttnProcessor"})
+
+
+def _flux2_kv_processor_types() -> tuple:
+  """Return the FLUX.2 KV attention processor classes when this diffusers build ships them.
+
+  :returns: The processor classes, or an empty tuple on diffusers builds without KV processors.
+  """
+
+  try:
+    from diffusers.models.transformers.transformer_flux2 import (
+      Flux2KVAttnProcessor,
+      Flux2KVParallelSelfAttnProcessor,
+    )
+  except (ImportError, AttributeError):
+    return ()
+  return (Flux2KVAttnProcessor, Flux2KVParallelSelfAttnProcessor)
+
+
+def _flux2_uses_kv_cache(transformer) -> bool:
+  """Whether a FLUX.2 transformer runs the FLUX.2-Klein-KV reference-KV attention processors.
+
+  The check looks at the block attention processors themselves (instance type, with a class-name
+  fallback for vendored processors), never at the pipeline class name: plain FLUX.2 and FLUX.2-Klein
+  transformers share the same class and must keep their old contract.
+
+  :param transformer: Candidate FLUX.2 transformer.
+  :returns: True when the transformer carries the FLUX.2 KV-cache attention processors.
+  """
+
+  for blocks_attr in ("transformer_blocks", "single_transformer_blocks"):
+    blocks = getattr(transformer, blocks_attr, None)
+    if blocks is None:
+      continue
+    try:
+      first = blocks[0]
+    except (IndexError, KeyError, TypeError):
+      continue
+    processor = getattr(getattr(first, "attn", None), "processor", None)
+    if processor is None:
+      continue
+    if type(processor).__name__ in _FLUX2_KV_PROCESSORS or isinstance(processor,
+                                                                      _flux2_kv_processor_types()):
+      return True
+  return False

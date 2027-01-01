@@ -3,52 +3,7 @@ from ..block_registers import BlockAdapterRegister
 from ....envs import ENV
 from ...forward_pattern import ForwardPattern
 from ...v2.contracts import V2Contract
-from .common import _relaxed_assert
-
-# FLUX.2-Klein-KV replaces every block's attention processor with one of these two classes: they
-# read `kv_cache_mode` / `kv_cache` / `num_ref_tokens` from the forward kwargs and keep per-layer
-# reference-token K/V, so the model's loop contract differs from the plain FLUX.2 transformer.
-_FLUX2_KV_PROCESSORS = frozenset({"Flux2KVAttnProcessor", "Flux2KVParallelSelfAttnProcessor"})
-
-
-def _flux2_kv_processor_types() -> tuple:
-  """Return the FLUX.2 KV attention processor classes when this diffusers build ships them.
-
-  :returns: The processor classes, or an empty tuple on diffusers builds without KV processors.
-  """
-
-  try:
-    from diffusers.models.transformers.transformer_flux2 import (
-      Flux2KVAttnProcessor,
-      Flux2KVParallelSelfAttnProcessor,
-    )
-  except ImportError:
-    return ()
-  return (Flux2KVAttnProcessor, Flux2KVParallelSelfAttnProcessor)
-
-
-def _flux2_uses_kv_cache(transformer) -> bool:
-  """Whether a FLUX.2 transformer runs the FLUX.2-Klein-KV reference-KV attention processors.
-
-  The check looks at the block attention processors themselves (instance type, with a class-name
-  fallback for vendored processors), never at the pipeline class name: plain FLUX.2 and FLUX.2-Klein
-  transformers share the same class and must keep their old contract.
-
-  :param transformer: Candidate FLUX.2 transformer.
-  :returns: True when the transformer carries the FLUX.2 KV-cache attention processors.
-  """
-
-  processor_types = _flux2_kv_processor_types()
-  for blocks_attr in ("transformer_blocks", "single_transformer_blocks"):
-    blocks = getattr(transformer, blocks_attr, None)
-    if not blocks:
-      continue
-    processor = getattr(getattr(blocks[0], "attn", None), "processor", None)
-    if processor_types and isinstance(processor, processor_types):
-      return True
-    if type(processor).__name__ in _FLUX2_KV_PROCESSORS:
-      return True
-  return False
+from .common import _flux2_uses_kv_cache, _relaxed_assert
 
 
 def _flux2_kv_v2_contract(base: V2Contract) -> V2Contract:
