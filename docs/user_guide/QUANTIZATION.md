@@ -40,7 +40,7 @@ VAE quantization is not available:
 
 | Option | Meaning |
 |:---|:---|
-| `--quantize-config "float8_per_row,text:float8_wo"` | Generic options: a bare or `quant_type=` transformer type (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`\|`mindiesd`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback` (legacy PyTorch DTensor TP fallback; native zero-DTensor TP ignores it), `exclude_layers` (`+`-separated), `precision_plan` (`pattern1:type1+pattern2:type2`, see [Precision Plan](#hybrid-precision-plan)), `observer` (`true`/`false` or `enabled=true+json_path=./obs.json+max_steps=1+keep_refs_on_gpu=false`), `fp4_kwargs` (`weight_scale_search=rtn\|4o6`, native NVFP4 offline weight packing), `text:`/`text_encoder:` (a text encoder type, or `true` to reuse the transformer type), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. Because `,` separates top-level entries, inner plan/observer separators are `+` and `:`/`=`, never `,`. |
+| `--quantize-config "float8_per_row,text:float8_wo"` | Generic options: a bare or `quant_type=` transformer type (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`\|`mindiesd`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback` (legacy PyTorch DTensor TP fallback; native zero-DTensor TP ignores it), `exclude_layers` (`+`-separated), `precision_plan` (`pattern1:type1+pattern2:type2`, see [Precision Plan](#hybrid-precision-plan)), `observer` (`true`/`false` or `enabled=true+json_path=./obs.json+max_steps=1+keep_refs_on_gpu=false`), `fp4_kwargs` (`weight_scale_search=rtn\|4o6`, native NVFP4 offline weight packing), `auto_precision` (`policy=fixed_role` or `policy=replay`, see [Automatic Mixed-Precision Plan](#automatic-mixed-precision-plan-auto_precision-v1)), `text:`/`text_encoder:` (a text encoder type, or `true` to reuse the transformer type), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. Because `,` separates top-level entries, inner plan/observer separators are `+` and `:`/`=`, never `,`. |
 | `--svdq-config "k=v,k=v"` | SVDQuant options for an `svdq_*` type; the keys are the `svdq_kwargs` fields (`smooth_strategy`, `calibrate_precision`, `runtime_kernel`, `lora_layout`, `few_shot_*`, `packed_a4_*`, ...). Layerwise enable, placement and transfer options belong to `--offload-config 'svdq,...'`. |
 
 Convenience aliases: `float8` / `fp8` expand to `float8_per_row`; append `torchao` or `cache_dit`
@@ -750,7 +750,11 @@ cache_dit.quantize(transformer, config)
   without `plan_path` such as shorthand `auto_precision=true`), `policy=gradient`
   and every gradient-only key, as well as unknown keys, duplicated options, null/empty
   values and boolean or unparsable `budget_ratio` values with `ValueError`
-  during option parsing.
+  during option parsing. `allocator` and `score_aggregation` require an observer or
+  gradient policy, so they are effectively Python-only as well (`policy=observer` and
+  `policy=gradient` are rejected at CLI/YAML parse time); `auto_precision` also needs an
+  explicit `quant_type` in the same option group, `backend="cache_dit"` with a native
+  FP8/NVFP4 type, and is mutually exclusive with `precision_plan` and `observer`.
   For a launch YAML file, a relative `quantize.auto_precision.plan_path` is tried from
   the current working directory first and rewritten to the sibling file next to the YAML
   when only that one exists; absolute paths and in-memory mappings are kept as written.
@@ -841,9 +845,11 @@ cache_dit.quantize(transformer, config)
   patterns are retained. This also handles FLUX names such as `transformer_blocks...`
   and `single_transformer_blocks...` without cross-matching them.
 - Every successful run also stores a versioned exact plan on
-  `module._auto_precision_plan`, including model identity, per-layer geometry/support
-  metadata, TP mode/size, bias presence, topology and the NVFP4 packing recipe
-  (`fp4_kwargs.weight_scale_search`, default `rtn`). One rule decides that recipe for
+  `module._auto_precision_plan`, including model identity (the structural `model.class` plus
+  the candidate fingerprint over layer geometry/support: a sibling denoiser with the same
+  class and geometry can reuse the plan, while a different class or geometry is rejected),
+  per-layer geometry/support metadata, TP mode/size, bias presence, topology and the NVFP4
+  packing recipe (`fp4_kwargs.weight_scale_search`, default `rtn`). One rule decides that recipe for
   plan generation, replay and checkpoint restore alike: the base `quant_type` declares it
   even with zero low layers, a high layer declares it only when `plan.high_layers`
   actually names NVFP4, and a configured recipe without any NVFP4 layer in the plan fails
@@ -1376,11 +1382,26 @@ cache-dit-convert MODEL_DIR --save-dir OUTPUT_DIR \
 ```
 
 Streaming conversion (`cache-dit-convert ... --streaming`) is a separate code path
-from in-memory `quantize`. Passing a configured `auto_precision` block (including
-`auto_precision={"plan_path": ...}` replay) to streaming is rejected for every
-policy (`Streaming conversion does not run live auto_precision calibration`).
-Exact-plan replay on streaming uses the dedicated `--auto-precision-plan JSON`
-flag (which requires `--streaming`) instead:
+from in-memory `quantize`. It still requires `--quantize-config` (or the deprecated
+`--quant-type`) to declare the base configuration, for example
+`--quantize-config 'nvfp4,cache_dit'`. A configured `auto_precision` block inside that
+option is rejected for every policy, including `policy=replay`: a replay block is not
+a streaming replay, and the error points to `--auto-precision-plan` instead. Exact-plan
+replay on streaming uses that dedicated `--auto-precision-plan JSON` flag (which requires
+`--streaming`) together with `--quantize-config` for the base `quant_type`:
+
+```bash
+cache-dit-convert MODEL_DIR --save-dir MODEL_DIR --streaming \
+  --quantize-config 'nvfp4,cache_dit' --auto-precision-plan auto_precision.json
+```
+
+Non-streaming conversion (`cache-dit-convert` without `--streaming`) accepts
+`auto_precision` inside `--quantize-config` (for example
+`'nvfp4,cache_dit,auto_precision=policy=fixed_role+high_quant_type=bf16+budget_ratio=0.25'`),
+runs the standard `quantize()` plus `save_quantized_pipeline()` path, and records the exact
+plan in the component manifest of native FP8/NVFP4 components for loader validation. The
+argument and config handling of that path is covered by unit tests; this section makes no
+measured quality or latency claim for it.
 
 - `--auto-precision-plan` cannot be combined with SVDQ streaming (`config.is_svdq()`)
   or with an `exact_targets` mapping. Like all streaming conversions, it requires

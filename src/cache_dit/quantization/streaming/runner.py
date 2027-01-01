@@ -460,7 +460,16 @@ def _validate_streaming_config(config: QuantizeConfig) -> None:
   if config.observer is not None and getattr(config.observer, "enabled", False):
     raise ValueError("Streaming conversion does not support quantization observers.")
   if config.auto_precision is not None:
-    raise ValueError("Streaming conversion does not run live auto_precision calibration.")
+    policy = config.auto_precision.get("policy")
+    if policy == "replay":
+      raise ValueError(
+        "Streaming conversion does not run live auto_precision calibration and does not replay a "
+        "plan from --quantize-config. Pass the saved plan with --auto-precision-plan <plan.json> "
+        "and keep --quantize-config to the base quantization only (e.g. 'nvfp4,cache_dit').")
+    raise ValueError(
+      "Streaming conversion does not run live auto_precision calibration "
+      f"(got policy={policy!r}). Use non-streaming conversion or generate/serve for online "
+      "auto_precision, or pass a saved exact plan with --auto-precision-plan <plan.json>.")
   if config.calibrate_fn is not None or config.serialize_to is not None:
     raise ValueError("Streaming conversion does not support calibration or per-component "
                      "serialize_to.")

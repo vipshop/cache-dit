@@ -196,6 +196,7 @@ transformer type means `float8_per_row`. A `vae:` component is rejected.
 | `mxfp4_quantize_device` | `auto` (default), `cpu`, `cuda` |
 | `precision_plan` | `pattern1:type1+pattern2:type2` (or a YAML mapping); `+`-separated because `,` separates top-level entries; applies even with `regional_quantize=false`; `bf16` rejected (use `exclude_layers`) |
 | `observer` | `true`/`false` or `key=value` pairs joined by `+` over `enabled`, `json_path`, `max_steps`, `keep_refs_on_gpu` (e.g. `observer=enabled=true+json_path=./obs.json+max_steps=4`) |
+| `auto_precision` | Auto mixed-precision planner: `policy=fixed_role` or `policy=replay` (implied by `plan_path`), plus `high_quant_type`, `budget_ratio`, `budget_scope`, `plan_path`; requires explicit `quant_type`, `backend=cache_dit` and a native FP8/NVFP4 type; exclusive with `precision_plan`/`observer`; `policy=observer`/`policy=gradient`, `calibration_fn`, `allocator`, `score_aggregation` and gradient-only keys are Python-only; `enabled=false` may stand alone; paths containing `,`/`+` go in a launch YAML mapping |
 
 Convenience aliases: `float8`/`fp8` = `float8_per_row`; append `torchao` or `cache_dit` to pick the
 backend (`float8,cache_dit`, `nvfp4,cache_dit`); `SVDQ,rank=32` = `svdq_nvfp4_r32_dq` on sm120,
