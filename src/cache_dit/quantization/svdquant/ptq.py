@@ -2277,6 +2277,7 @@ def _quantize_context_layers(
         runtime_kernel=context.svdq_kwargs["runtime_kernel"],
         lora_layout=context.svdq_kwargs["lora_layout"],
         svd_refine_iters=context.svdq_kwargs["svd_refine_iters"],
+        nvfp4_residual_scale_search=context.svdq_kwargs["nvfp4_residual_scale_search"],
       )
     else:
       colwise_tp_group = (target_module.runtime.tp_group
@@ -2296,6 +2297,7 @@ def _quantize_context_layers(
         lora_layout=context.svdq_kwargs["lora_layout"],
         svd_refine_iters=context.svdq_kwargs["svd_refine_iters"],
         colwise_tp_group=colwise_tp_group,
+        nvfp4_residual_scale_search=context.svdq_kwargs["nvfp4_residual_scale_search"],
       )
 
     if quantized_layer_device != quantize_device:

@@ -689,3 +689,78 @@ def test_auto_precision_plan_snapshot_binding_guards(monkeypatch, caplog):
   assert validated["candidate_layers"] == plan["candidate_layers"]
   assert any("extra shell candidate" in message and "blocks.2." in message
              for message in messages), messages
+
+
+def _qk13_empty_auto_precision():
+  return {}
+
+
+def test_ray_plan_path_preflight_requires_a_readable_file(tmp_path):
+  """The driver-side auto_precision plan_path check accepts readable files only."""
+
+  import types
+
+  from cache_dit.caching.cache_interface import _validate_auto_precision_plan_path
+
+  _validate_auto_precision_plan_path(
+    types.SimpleNamespace(get_auto_precision=_qk13_empty_auto_precision))
+  plan_path = tmp_path / "plan.json"
+  plan_path.write_bytes(b"{}")
+  _validate_auto_precision_plan_path(
+    types.SimpleNamespace(get_auto_precision=lambda: {"plan_path": str(plan_path)}))
+  missing_path = tmp_path / "missing.json"
+  with pytest.raises(ValueError, match="plan_path is not readable"):
+    _validate_auto_precision_plan_path(
+      types.SimpleNamespace(get_auto_precision=lambda: {"plan_path": str(missing_path)}))
+
+
+def test_ray_quantize_config_serialization_preflight_without_ray(monkeypatch, tmp_path):
+  """Ray preflight rejects unserializable configs and unreadable plans before actor launch."""
+
+  import importlib.util
+  import pickle
+  import sys
+  import threading
+  import types
+
+  from cache_dit.caching.cache_interface import _validate_ray_quantize_config_serializable
+
+  if importlib.util.find_spec("cloudpickle") is not None:
+    import cloudpickle as cloudpickle_backend
+    serializer = types.SimpleNamespace(dumps=cloudpickle_backend.dumps)
+  else:
+    serializer = types.SimpleNamespace(dumps=pickle.dumps)
+  fake_ray = types.ModuleType("ray")
+  fake_ray.cloudpickle = serializer
+  monkeypatch.setitem(sys.modules, "ray", fake_ray)
+
+  lock = threading.Lock()
+
+  def _locked_calibrate(module):
+    return lock.acquire()
+
+  bad = types.SimpleNamespace(
+    calibrate_fn=_locked_calibrate,
+    filter_fn=None,
+    get_auto_precision=_qk13_empty_auto_precision,
+  )
+  with pytest.raises(ValueError, match="cloudpickle"):
+    _validate_ray_quantize_config_serializable(bad)
+
+  good = types.SimpleNamespace(
+    calibrate_fn=None,
+    filter_fn=None,
+    get_auto_precision=_qk13_empty_auto_precision,
+  )
+  _validate_ray_quantize_config_serializable(good)
+
+  missing_plan = types.SimpleNamespace(
+    calibrate_fn=None,
+    filter_fn=None,
+    get_auto_precision=lambda: {"plan_path": str(tmp_path / "missing_plan.json")},
+  )
+  with pytest.raises(ValueError, match="plan_path is not readable"):
+    _validate_ray_quantize_config_serializable(missing_plan)
+
+  monkeypatch.delitem(sys.modules, "ray")
+  assert "ray" not in sys.modules

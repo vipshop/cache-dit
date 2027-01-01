@@ -473,9 +473,9 @@ class Plan {
     TORCH_CHECK(workspace_->use_ce_tp2(),
                 "ReduceScatter/AllGather overlap requires a TP2 Copy Engine workspace");
     TORCH_CHECK(mode_ == native_fp8::kPerRow || mode_ == native_fp8::kPerBlock ||
-                  mode_ == kModeBf16 || mode_ == kModeSvdqW8a8,
-                "TP2 ReduceScatter/AllGather overlap supports per_row, per_block, bf16, and "
-                "svdq_w8a8 only");
+                  mode_ == kModeBf16 || mode_ == kModeSvdqW8a8 || mode_ == kModeNvfp4,
+                "TP2 ReduceScatter/AllGather overlap supports per_row, per_block, bf16, "
+                "svdq_w8a8, and nvfp4 only");
 
     const int m0 = (m_ + 1) / 2;
     const int m1 = m_ - m0;
@@ -485,6 +485,9 @@ class Plan {
     local_row_offset_ = (rank == 0) ? 0 : m0;
     peer_row_offset_ = (rank == 0) ? m0 : 0;
     const bool is_svdq = (mode_ == kModeSvdqW8a8);
+    const bool is_nvfp4 = (mode_ == kModeNvfp4);
+    // TP2 splits the global sequence into two non-empty halves; M=1 has an empty local shard.
+    TORCH_CHECK(!is_nvfp4 || m_ >= 2, "NVFP4 ReduceScatter/AllGather overlap requires M >= 2");
     if (is_svdq) {
       svdq_local_pad_ = ceil_div_align(batch_size_ * m_local_, kSvdqW8a8RowAlign);
       svdq_peer_pad_ = ceil_div_align(batch_size_ * m_peer_, kSvdqW8a8RowAlign);
@@ -492,12 +495,21 @@ class Plan {
 
     const int64_t slot_cap = tp2_ce_slot_cap(workspace_->ipc.capacity);
     if (collective_ == kCollectiveReduceScatter) {
-      const int row_align = is_svdq ? kSvdqW8a8RowAlign : 1;
-      validate_row_cover(rows_, is_svdq ? svdq_local_pad_ : m_local_, row_align);
-      validate_row_cover(peer_rows_, is_svdq ? svdq_peer_pad_ : m_peer_, row_align);
+      const int row_align = is_svdq ? kSvdqW8a8RowAlign : (is_nvfp4 ? 128 : 1);
+      if (is_nvfp4) {
+        validate_nvfp4_row_cover(rows_, batch_size_ * m_local_);
+        validate_nvfp4_row_cover(peer_rows_, batch_size_ * m_peer_);
+      } else {
+        validate_row_cover(rows_, is_svdq ? svdq_local_pad_ : m_local_, row_align);
+        validate_row_cover(peer_rows_, is_svdq ? svdq_peer_pad_ : m_peer_, row_align);
+      }
       const int64_t out_row_bytes = int64_t(n_) * kBf16Bytes;
       rows_ = cap_rows_to_slot(rows_, out_row_bytes, slot_cap, row_align);
       peer_rows_ = cap_rows_to_slot(peer_rows_, out_row_bytes, slot_cap, row_align);
+      if (is_nvfp4) {
+        validate_nvfp4_row_cover(rows_, batch_size_ * m_local_);
+        validate_nvfp4_row_cover(peer_rows_, batch_size_ * m_peer_);
+      }
       workspace_->ensure_rs_send_scratch();
       std::vector<int> heights;
       heights.reserve(rows_.size() + peer_rows_.size());
@@ -535,6 +547,15 @@ class Plan {
     if (ag_local_rows > 0) heights.push_back(ag_local_rows);
     heights.insert(heights.end(), ag_peer_chunks_.begin(), ag_peer_chunks_.end());
     init_bf16_lt_cache(heights);
+    if (is_nvfp4) {
+      const int max_rows = std::max(m_local_, m_peer_);
+      const int64_t k_scale_bytes = (int64_t(k_) / 64) * 512;
+      const auto dev_opts = at::TensorOptions().device(workspace_->device);
+      ag_qdata_scratch_ = at::empty({max_rows, k_ / 2}, dev_opts.dtype(at::kFloat4_e2m1fn_x2));
+      ag_sx_scratch_ = at::empty({((int64_t(max_rows) + 127) / 128) * k_scale_bytes},
+                                 dev_opts.dtype(at::kFloat8_e4m3fn));
+      ag_gx_scratch_ = at::empty({max_rows}, dev_opts.dtype(at::kFloat));
+    }
   }
 
   void run(const at::Tensor& a, const at::Tensor& b, const at::Tensor& out) const {
@@ -553,7 +574,9 @@ class Plan {
   }
 
   static int64_t ag_row_pack_bytes(int k, int mode) {
-    if (mode == kModeBf16 || mode == kModeSvdqW8a8) return int64_t(k) * kBf16Bytes;
+    if (mode == kModeBf16 || mode == kModeSvdqW8a8 || mode == kModeNvfp4) {
+      return int64_t(k) * kBf16Bytes;
+    }
     const int64_t sx_row_bytes =
       (mode == native_fp8::kPerBlock) ? int64_t(k / 128) * sizeof(float) : sizeof(float);
     return int64_t(k) + sx_row_bytes;
@@ -721,8 +744,8 @@ class Plan {
                  const at::Tensor& out) const {
     TORCH_CHECK(collective_ == kCollectiveAllReduce && mode_ == kModeNvfp4,
                 "Expected an NVFP4 AllReduce plan");
-    TORCH_CHECK(workspace_->use_ce_tp2() || workspace_->use_ce_tp8(),
-                "NVFP4 overlap requires a TP2 or TP8 Copy Engine workspace");
+    TORCH_CHECK(workspace_->use_ce_tp2() || workspace_->use_ce_tp4() || workspace_->use_ce_tp8(),
+                "NVFP4 overlap requires a TP2, TP4 or TP8 Copy Engine workspace");
     TORCH_CHECK(qx.sizes() == at::IntArrayRef({m_, k_ / 2}) &&
                   w.sizes() == at::IntArrayRef({n_, k_ / 2}) &&
                   out.sizes() == at::IntArrayRef({m_, n_}),
@@ -779,6 +802,157 @@ class Plan {
           at::from_blob(out_base + row_offset * out_row_bytes, {chunk_rows, n_}, bf16_opts);
         ::cache_dit::fp4::launch_fp4_gemm_rows(a_view, w, sa_view, wscales, ga_view, wglobal_scales,
                                                d_view, max_sm, stream);
+      });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+
+  void run_nvfp4_rs(const at::Tensor& qx_local, const at::Tensor& sx_local,
+                    const at::Tensor& gx_local, const at::Tensor& qx_peer,
+                    const at::Tensor& sx_peer, const at::Tensor& gx_peer, const at::Tensor& w,
+                    const at::Tensor& wscales, const at::Tensor& wglobal_scales,
+                    const at::Tensor& out) const {
+    TORCH_CHECK(collective_ == kCollectiveReduceScatter && mode_ == kModeNvfp4,
+                "Expected an NVFP4 ReduceScatter plan");
+    TORCH_CHECK(workspace_->use_ce_tp2(),
+                "NVFP4 ReduceScatter requires a TP2 Copy Engine workspace");
+    const int64_t local_rows = int64_t(batch_size_) * m_local_;
+    const int64_t peer_rows = int64_t(batch_size_) * m_peer_;
+    TORCH_CHECK(qx_local.sizes() == at::IntArrayRef({local_rows, k_ / 2}) &&
+                  qx_peer.sizes() == at::IntArrayRef({peer_rows, k_ / 2}) &&
+                  w.sizes() == at::IntArrayRef({n_, k_ / 2}),
+                "NVFP4 ReduceScatter expects qx[B*m_local,K/2], qx_peer[B*m_peer,K/2], W[N,K/2]");
+    TORCH_CHECK(qx_local.scalar_type() == at::kFloat4_e2m1fn_x2 &&
+                  qx_peer.scalar_type() == at::kFloat4_e2m1fn_x2 &&
+                  w.scalar_type() == at::kFloat4_e2m1fn_x2,
+                "NVFP4 ReduceScatter qx and weight must be float4_e2m1fn_x2");
+    TORCH_CHECK(sx_local.scalar_type() == at::kFloat8_e4m3fn &&
+                  sx_peer.scalar_type() == at::kFloat8_e4m3fn &&
+                  wscales.scalar_type() == at::kFloat8_e4m3fn,
+                "NVFP4 ReduceScatter block scales must be float8_e4m3fn");
+    const int64_t k_scale_bytes = (k_ / 64) * 512;
+    TORCH_CHECK(sx_local.numel() == ((local_rows + 127) / 128) * k_scale_bytes &&
+                  sx_peer.numel() == ((peer_rows + 127) / 128) * k_scale_bytes &&
+                  wscales.numel() == ((int64_t(n_) + 127) / 128) * k_scale_bytes,
+                "NVFP4 ReduceScatter block scale buffers do not match operand shapes");
+    TORCH_CHECK(gx_local.scalar_type() == at::kFloat && gx_local.dim() == 1 &&
+                  gx_local.numel() == local_rows && gx_peer.scalar_type() == at::kFloat &&
+                  gx_peer.dim() == 1 && gx_peer.numel() == peer_rows &&
+                  wglobal_scales.scalar_type() == at::kFloat && wglobal_scales.dim() == 1 &&
+                  wglobal_scales.numel() == n_,
+                "NVFP4 ReduceScatter global scales must be FP32 [B*m_local], [B*m_peer], [N]");
+    TORCH_CHECK(
+      out.sizes() == at::IntArrayRef({local_rows, n_}) && out.scalar_type() == at::kBFloat16,
+      "NVFP4 ReduceScatter output must be bfloat16 [B*m_local, N]");
+    for (const at::Tensor* tensor : {&qx_local, &sx_local, &gx_local, &qx_peer, &sx_peer, &gx_peer,
+                                     &w, &wscales, &wglobal_scales, &out}) {
+      check_tensor_device_contig_aligned(*tensor, true);
+    }
+    for (const auto& slab : workspace_->slabs) at::assert_no_overlap(out, slab);
+
+    const c10::cuda::CUDAGuard guard(workspace_->device);
+    const auto dev_opts = at::TensorOptions().device(workspace_->device);
+    const auto qx_opts = dev_opts.dtype(at::kFloat4_e2m1fn_x2);
+    const auto sf_opts = dev_opts.dtype(at::kFloat8_e4m3fn);
+    const auto f32_opts = dev_opts.dtype(at::kFloat);
+    const auto bf16_opts = dev_opts.dtype(at::kBFloat16);
+    const char* local_qx_base = static_cast<const char*>(qx_local.data_ptr());
+    const char* local_sx_base = static_cast<const char*>(sx_local.data_ptr());
+    const float* local_gx_base = gx_local.data_ptr<float>();
+    const char* peer_qx_base = static_cast<const char*>(qx_peer.data_ptr());
+    const char* peer_sx_base = static_cast<const char*>(sx_peer.data_ptr());
+    const float* peer_gx_base = gx_peer.data_ptr<float>();
+    auto* out_base = static_cast<char*>(out.data_ptr());
+    const int64_t out_row_bytes = int64_t(n_) * kBf16Bytes;
+    const int64_t qx_row_bytes = k_ / 2;
+    const int64_t sf_128row_bytes = int64_t(8) * k_;
+    const int max_sm = workspace_->compute_sms();
+
+    run_reducescatter_overlapped(
+      out_base, out_row_bytes, /*allow_compute_gctx=*/true, /*num_batches=*/1, local_rows,
+      peer_rows,
+      [&](bool is_peer, int /*b*/, int64_t row_off, int chunk_rows, char* dst_ptr,
+          cudaStream_t stream) {
+        const char* qbase = is_peer ? peer_qx_base : local_qx_base;
+        const char* sbase = is_peer ? peer_sx_base : local_sx_base;
+        const float* gbase = is_peer ? peer_gx_base : local_gx_base;
+        at::Tensor a_view = at::from_blob(const_cast<char*>(qbase + row_off * qx_row_bytes),
+                                          {chunk_rows, k_ / 2}, qx_opts);
+        at::Tensor sa_view =
+          at::from_blob(const_cast<char*>(sbase + (row_off / 128) * sf_128row_bytes),
+                        {((int64_t(chunk_rows) + 127) / 128) * k_scale_bytes}, sf_opts);
+        at::Tensor ga_view =
+          at::from_blob(const_cast<float*>(gbase + row_off), {chunk_rows}, f32_opts);
+        at::Tensor d_view = at::from_blob(dst_ptr, {chunk_rows, n_}, bf16_opts);
+        ::cache_dit::fp4::launch_fp4_gemm_rows(a_view, w, sa_view, wscales, ga_view, wglobal_scales,
+                                               d_view, max_sm, stream);
+      });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+
+  void run_nvfp4_ag(const at::Tensor& x_local, const at::Tensor& w, const at::Tensor& wscales,
+                    const at::Tensor& wglobal_scales, const std::optional<at::Tensor>& bias,
+                    const at::Tensor& out) const {
+    TORCH_CHECK(collective_ == kCollectiveAllGather && mode_ == kModeNvfp4,
+                "Expected an NVFP4 AllGather plan");
+    TORCH_CHECK(workspace_->use_ce_tp2(), "NVFP4 AllGather requires a TP2 Copy Engine workspace");
+    const int64_t local_rows = int64_t(batch_size_) * m_local_;
+    const int64_t out_rows = int64_t(batch_size_) * m_;
+    TORCH_CHECK(x_local.sizes() == at::IntArrayRef({local_rows, k_}) &&
+                  x_local.scalar_type() == at::kBFloat16,
+                "NVFP4 AllGather expects BF16 X_local[B*m_local,K]");
+    TORCH_CHECK(
+      w.sizes() == at::IntArrayRef({n_, k_ / 2}) && w.scalar_type() == at::kFloat4_e2m1fn_x2,
+      "NVFP4 AllGather expects weight[N,K/2] float4_e2m1fn_x2");
+    const int64_t k_scale_bytes = (k_ / 64) * 512;
+    TORCH_CHECK(wscales.scalar_type() == at::kFloat8_e4m3fn &&
+                  wscales.numel() == ((int64_t(n_) + 127) / 128) * k_scale_bytes,
+                "NVFP4 AllGather weight block scales do not match the weight shape");
+    TORCH_CHECK(wglobal_scales.scalar_type() == at::kFloat && wglobal_scales.dim() == 1 &&
+                  wglobal_scales.numel() == n_,
+                "NVFP4 AllGather global scales must be FP32 [N]");
+    TORCH_CHECK(
+      out.sizes() == at::IntArrayRef({out_rows, n_}) && out.scalar_type() == at::kBFloat16,
+      "NVFP4 AllGather output must be bfloat16 [B*M, N]");
+    const at::Tensor aligned_x = ensure_aligned_16(x_local);
+    for (const at::Tensor* tensor : {&aligned_x, &w, &wscales, &wglobal_scales, &out}) {
+      check_tensor_device_contig_aligned(*tensor, true);
+    }
+    if (bias.has_value()) {
+      check_tensor_device_contig_aligned(*bias, true);
+      TORCH_CHECK(bias->scalar_type() == at::kBFloat16 && bias->dim() == 1 && bias->numel() == n_,
+                  "NVFP4 AllGather bias must be BF16 [N]");
+    }
+    for (const auto& slab : workspace_->slabs) at::assert_no_overlap(out, slab);
+
+    const c10::cuda::CUDAGuard guard(workspace_->device);
+    TORCH_CHECK(ag_qdata_scratch_.defined() && ag_qdata_scratch_.size(0) >= m_local_ &&
+                  ag_qdata_scratch_.size(0) >= m_peer_,
+                "NVFP4 AllGather plan quantization scratch is not initialized");
+    const int max_chunk_rows = static_cast<int>(ag_qdata_scratch_.size(0));
+    const auto dev_opts = at::TensorOptions().device(workspace_->device);
+    const auto bf16_opts = dev_opts.dtype(at::kBFloat16);
+    const auto* x_base = static_cast<const char*>(aligned_x.data_ptr());
+    auto* out_base = static_cast<char*>(out.data_ptr());
+    const int64_t out_row_bytes = int64_t(n_) * kBf16Bytes;
+    const int64_t x_row_bytes = int64_t(k_) * kBf16Bytes;
+
+    run_allgather_overlapped(
+      x_base, x_row_bytes, nullptr, 0, out_base + int64_t(local_row_offset_) * out_row_bytes,
+      out_base + int64_t(peer_row_offset_) * out_row_bytes, out_row_bytes, batch_size_, m_local_,
+      m_,
+      [&](const char* x_ptr, const char* /*sx_ptr*/, char* dst_ptr, int rows, cudaStream_t stream) {
+        TORCH_CHECK(rows > 0 && rows <= max_chunk_rows, "Invalid NVFP4 AllGather chunk rows");
+        at::Tensor x_view = at::from_blob(const_cast<char*>(x_ptr), {rows, k_}, bf16_opts);
+        const int64_t sx_numel = ((int64_t(rows) + 127) / 128) * k_scale_bytes;
+        at::Tensor qdata_view = ag_qdata_scratch_.narrow(0, 0, rows);
+        at::Tensor sx_view = ag_sx_scratch_.narrow(0, 0, sx_numel);
+        at::Tensor gx_view = ag_gx_scratch_.narrow(0, 0, rows);
+        at::Tensor d_view = at::from_blob(dst_ptr, {rows, n_}, bf16_opts);
+        const c10::cuda::CUDAStreamGuard stream_guard(
+          c10::cuda::getStreamFromExternal(stream, workspace_->device.index()));
+        ::cache_dit::fp4::fp4_quantize(x_view, qdata_view, sx_view, gx_view, /*level1=*/true);
+        ::cache_dit::fp4::fp4_gemm(qdata_view, w, sx_view, wscales, gx_view, wglobal_scales, bias,
+                                   d_view);
       });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
@@ -994,6 +1168,18 @@ class Plan {
       remaining -= chunk;
     }
     TORCH_CHECK(remaining == 0, "Row plan must cover total rows");
+  }
+
+  static void validate_nvfp4_row_cover(const std::vector<int>& rows, int total) {
+    int remaining = total;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const int chunk = rows[i];
+      TORCH_CHECK(chunk > 0 && chunk <= remaining, "Invalid NVFP4 row plan");
+      TORCH_CHECK(i + 1 == rows.size() || chunk % 128 == 0,
+                  "NVFP4 non-last row segments must be multiples of 128");
+      remaining -= chunk;
+    }
+    TORCH_CHECK(remaining == 0, "NVFP4 row plan must cover total rows");
   }
 
   static at::Tensor ensure_aligned_16(const at::Tensor& tensor) {
@@ -1506,6 +1692,9 @@ class Plan {
   std::vector<int> ag_local_chunks_;
   std::vector<int> ag_peer_chunks_;
   bool ag_full_region_ = false;
+  at::Tensor ag_qdata_scratch_;
+  at::Tensor ag_sx_scratch_;
+  at::Tensor ag_gx_scratch_;
   std::vector<std::pair<int, Bf16LtGemm>> bf16_lt_by_m_;
 };
 
@@ -1540,6 +1729,29 @@ void register_gc_tp_ops(pybind11::module_& ops) {
     .def("run_nvfp4", &Plan::run_nvfp4)
     .def("run_fp8_weight_only", &Plan::run_fp8_weight_only)
     .def("run_nvfp4_weight_only", &Plan::run_nvfp4_weight_only)
+    .def(
+      "run_nvfp4_rs",
+      [](const Plan& self, const at::Tensor& qx_local, const at::Tensor& sx_local,
+         const at::Tensor& gx_local, const at::Tensor& qx_peer, const at::Tensor& sx_peer,
+         const at::Tensor& gx_peer, const at::Tensor& w, const at::Tensor& wscales,
+         const at::Tensor& wglobal_scales, const at::Tensor& out, int /*global_m*/,
+         int /*batch_size*/) {
+        self.run_nvfp4_rs(qx_local, sx_local, gx_local, qx_peer, sx_peer, gx_peer, w, wscales,
+                          wglobal_scales, out);
+      },
+      pybind11::arg("qx_local"), pybind11::arg("sx_local"), pybind11::arg("gx_local"),
+      pybind11::arg("qx_peer"), pybind11::arg("sx_peer"), pybind11::arg("gx_peer"),
+      pybind11::arg("w"), pybind11::arg("wscales"), pybind11::arg("wglobal_scales"),
+      pybind11::arg("out"), pybind11::arg("global_m") = 0, pybind11::arg("batch_size") = 1)
+    .def(
+      "run_nvfp4_ag",
+      [](const Plan& self, const at::Tensor& x_local, const at::Tensor& w,
+         const at::Tensor& wscales, const at::Tensor& wglobal_scales,
+         const std::optional<at::Tensor>& bias, const at::Tensor& out, int /*global_m*/,
+         int /*batch_size*/) { self.run_nvfp4_ag(x_local, w, wscales, wglobal_scales, bias, out); },
+      pybind11::arg("x_local"), pybind11::arg("w"), pybind11::arg("wscales"),
+      pybind11::arg("wglobal_scales"), pybind11::arg("bias"), pybind11::arg("out"),
+      pybind11::arg("global_m") = 0, pybind11::arg("batch_size") = 1)
     .def("run_svdq_w8a8", &Plan::run_svdq_w8a8)
     .def(
       "run_scaled_rs",

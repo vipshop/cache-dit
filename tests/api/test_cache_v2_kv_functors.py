@@ -1882,3 +1882,88 @@ def test_execute_all_bf16_plan_keeps_module_unquantized(monkeypatch: pytest.Monk
   assert model._auto_precision_plan == plan
   assert model._auto_precision_result["low_layers"] == {}
   assert model._auto_precision_result["high_layers"] == {"fc": "bf16"}
+
+
+def test_nvfp4_linear_meta_geometry_and_nonpersistent_buffers() -> None:
+  """NVFP4 meta construction pins padding geometry and non-persistent buffers."""
+
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp4.linear import NVFP4WeightOnlyLinear
+  from cache_dit.quantization.fp4.linear import _scale_shape
+
+  assert _scale_shape(1, 64) == (32, 16)
+  assert _scale_shape(128, 64) == (32, 16)
+  assert _scale_shape(129, 64) == (64, 16)
+  assert _scale_shape(128, 15360) == (32, 3840)
+  assert _scale_shape(129, 3072) == (64, 768)
+
+  for cls in (NVFP4Linear, NVFP4WeightOnlyLinear):
+    module = cls.from_linear_meta(torch.nn.Linear(100, 130, bias=True))
+    assert isinstance(module, cls)
+    assert (module.in_features, module.out_features) == (100, 130)
+    assert (module.quantized_in_features, module.quantized_out_features) == (256, 256)
+    assert tuple(module.qweight.shape) == (256, 128)
+    assert module.qweight.dtype == torch.float4_e2m1fn_x2
+    assert tuple(module.wscales.shape) == (64, 64)
+    assert module.wscales.dtype == torch.float8_e4m3fn
+    assert tuple(module.wglobal_scales.shape) == (256, )
+    assert module.wglobal_scales.dtype == torch.float32
+    assert module.bias is not None and module.bias.shape == (256, )
+    assert module.bias.dtype == torch.bfloat16 and module.bias.requires_grad is False
+    assert module._is_inner_quantized is True
+    assert getattr(module, "weight_only", False) is (cls is NVFP4WeightOnlyLinear)
+    assert module.extra_repr() == "in_features=100, out_features=130, bias=True"
+    state = module.state_dict()
+    for name in ("qweight", "wscales", "wglobal_scales"):
+      assert name not in state
+
+  no_bias = NVFP4Linear.from_linear_meta(torch.nn.Linear(256, 128, bias=False))
+  assert (no_bias.quantized_in_features, no_bias.quantized_out_features) == (256, 128)
+  assert tuple(no_bias.qweight.shape) == (128, 128)
+  assert tuple(no_bias.wscales.shape) == (32, 64)
+  assert no_bias.bias is None
+  with pytest.raises(TypeError, match="expects nn.Linear"):
+    NVFP4Linear.from_linear_meta(torch.nn.Module())
+
+
+def test_fp4_kwargs_validation_and_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+  """Native NVFP4 fp4_kwargs merge defaults, normalize values and fail closed."""
+
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *a, **kw: True))
+
+  cfg = QuantizeConfig(backend="cache_dit",
+                       quant_type="nvfp4",
+                       fp4_kwargs={"weight_scale_search": "4O6"})
+  assert cfg.get_fp4_kwargs() == {"weight_scale_search": "4o6"}
+  returned = cfg.get_fp4_kwargs()
+  returned["weight_scale_search"] = "mutated"
+  assert cfg.get_fp4_kwargs() == {"weight_scale_search": "4o6"}
+
+  default_cfg = QuantizeConfig(backend="cache_dit", quant_type="nvfp4_weight_only")
+  assert default_cfg.get_fp4_kwargs() == {"weight_scale_search": "rtn"}
+
+  planned = QuantizeConfig(backend="cache_dit",
+                           quant_type="nvfp4",
+                           precision_plan={"fc": "nvfp4"},
+                           fp4_kwargs={"weight_scale_search": "rtn"})
+  assert planned.get_fp4_kwargs() == {"weight_scale_search": "rtn"}
+
+  with pytest.raises(ValueError, match="Unsupported native NVFP4 kwargs"):
+    QuantizeConfig(backend="cache_dit", quant_type="nvfp4", fp4_kwargs={"unknown": 1})
+  with pytest.raises(TypeError, match="must be a str"):
+    QuantizeConfig(backend="cache_dit", quant_type="nvfp4", fp4_kwargs={"weight_scale_search": 4})
+  with pytest.raises(ValueError, match="must be one of"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   fp4_kwargs={"weight_scale_search": "greedy"})
+  with pytest.raises(TypeError, match="must be a dict"):
+    QuantizeConfig(backend="cache_dit", quant_type="nvfp4", fp4_kwargs=["rtn"])
+  with pytest.raises(ValueError, match="only valid for native NVFP4"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="float8_per_row",
+                   fp4_kwargs={"weight_scale_search": "rtn"})
+  with pytest.raises(ValueError, match="only valid for native NVFP4"):
+    QuantizeConfig(backend="torchao", quant_type="nvfp4", fp4_kwargs={"weight_scale_search": "rtn"})

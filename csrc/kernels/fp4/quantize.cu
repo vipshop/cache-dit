@@ -64,13 +64,16 @@
  * quantize_fp4_kernel: one thread per 16-value group. It performs two Vec8BF16
  *   loads, the scale conversion, eight packed-byte stores via one uint2 write,
  *   and explicit zero writes for padded scale rows.
- * quantize_fp4_fused_kernel: K=15360 only. One 128-thread CTA owns a row. Pass 1
- *   caches the row in shared memory with 128-bit loads while recording group and
- *   warp maxima. After a CTA reduction computes global_r, pass 2 reads shared
- *   memory, handles four groups (K64) per thread, writes two uint4 qdata vectors,
- *   and packs four UE4M3 scales into one aligned u32 store. It removes the
- *   row-amax launch and the second global read. Other K values retain the older
- *   two kernels because their measured latency is better or equal.
+ * quantize_fp4_fused_kernel: one CTA owns a padded row for the aligned K
+ *   whitelist (3072, 4096, 6144, 8192, 9216, 12288, 15360). Every thread owns
+ *   one or two K16 groups: pass 1 loads the row once and keeps its BF16 groups
+ *   in registers while recording the row maximum. After a CTA reduction
+ *   computes global_r, pass 2 quantizes the register-cached groups and writes
+ *   one 8-byte qdata vector plus one UE4M3 scale byte per group. It removes
+ *   the row-amax launch and the second global read. The grid covers padded_rows
+ *   so every scale byte, including padding rows, is written by the kernel and
+ *   no cudaMemsetAsync is needed. Other K values retain the two kernels because
+ *   their measured latency is better or equal.
  */
 
 namespace cache_dit::fp4 {
@@ -105,13 +108,24 @@ __global__ void row_amax_fp4_kernel(const __nv_bfloat16* __restrict__ input,
   }
 }
 
-// Fused two-pass schedule (one kernel, not one global-memory pass):
-//   [load row to smem + group/row max] -> [CTA global scale]
-//   -> [smem read + UE4M3/E2M1 + packed stores].
-// Shared memory is partitioned into the BF16 row, per-group maxima, per-warp
-// maxima, and two row parameters. The two __syncthreads calls are required:
-// first publish all group maxima before deriving the row scale, then publish
-// inv_global before any thread quantizes. No global row-amax roundtrip exists.
+// Fused single-pass schedule (one kernel, not one global-memory pass):
+//   [load K16 groups into registers + row max] -> [CTA global scale]
+//   -> [register cache + UE4M3/E2M1 + packed stores].
+// Each thread owns one or two K16 groups, so the BF16 values stay in
+// registers and only a tiny static shared buffer carries the per-warp maxima
+// and inv_global. The two __syncthreads calls are required: first publish all
+// warp maxima before deriving the row scale, then publish inv_global before
+// any thread quantizes. No global row-amax roundtrip exists.
+// Padding rows of the padded grid own no qdata or global scale. They only
+// write zero into their canonical scale bytes, which completes the buffer
+// without a separate cudaMemsetAsync.
+__device__ __forceinline__ void zero_padding_row_scales(uint8_t* scales_bytes, int row, int kChunks,
+                                                        int tid, int kThreads) {
+  for (int chunk = tid; chunk < kChunks; chunk += kThreads) {
+    *reinterpret_cast<uint32_t*>(scales_bytes + sf_byte_offset(row, chunk * 4, kChunks)) = 0u;
+  }
+}
+
 template <int kK, int kThreads>
 __global__ void __launch_bounds__(kThreads, 1)
   quantize_fp4_fused_kernel(const __nv_bfloat16* __restrict__ input,
@@ -122,37 +136,36 @@ __global__ void __launch_bounds__(kThreads, 1)
   constexpr int kChunks = kK / 64;
   constexpr int kGroups = kK / kSFVec;
   constexpr int kWarps = kThreads / 32;
+  constexpr int kIters = (kGroups + kThreads - 1) / kThreads;
+  __shared__ float warp_amax[kWarps];
+  __shared__ float row_inv_global;
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
+  auto* scales_bytes = reinterpret_cast<uint8_t*>(block_scales);
+  if (row >= rows) {
+    zero_padding_row_scales(scales_bytes, row, kChunks, tid, kThreads);
+    return;
+  }
   const int lane = tid & 31;
   const int warp = tid >> 5;
-
-  extern __shared__ uint8_t fused_smem[];
-  auto* x_cache = reinterpret_cast<Vec8BF16*>(fused_smem);
-  auto* group_amax = reinterpret_cast<float*>(fused_smem + kK * sizeof(__nv_bfloat16));
-  auto* warp_amax = group_amax + kGroups;
-  auto* row_params = warp_amax + kWarps;
   const auto* input_row = input + static_cast<size_t>(row) * kK;
-  auto* qdata_row = reinterpret_cast<uint8_t*>(qdata) + static_cast<size_t>(row) * (kK / 2);
-  auto* scales_bytes = reinterpret_cast<uint8_t*>(block_scales);
 
+  Vec8BF16 cached[kIters][2];
   float thread_amax = 0.0f;
-  for (int chunk = tid; chunk < kChunks; chunk += kThreads) {
-    float local_amax[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-    for (int vec = 0; vec < 8; ++vec) {
-      const int index = chunk * 8 + vec;
-      const Vec8BF16 values = reinterpret_cast<const Vec8BF16*>(input_row)[index];
-      x_cache[index] = values;
+  for (int iter = 0; iter < kIters; ++iter) {
+    const int group = tid + iter * kThreads;
+    if (group < kGroups) {
+      const int col = group * kSFVec;
+      cached[iter][0] = *reinterpret_cast<const Vec8BF16*>(input_row + col);
+      cached[iter][1] = *reinterpret_cast<const Vec8BF16*>(input_row + col + 8);
 #pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        local_amax[vec / 2] = fmaxf(local_amax[vec / 2], fabsf(__bfloat162float(values.elem[j])));
+      for (int vec = 0; vec < 2; ++vec) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          thread_amax = fmaxf(thread_amax, fabsf(__bfloat162float(cached[iter][vec].elem[j])));
+        }
       }
-    }
-#pragma unroll
-    for (int group = 0; group < 4; ++group) {
-      group_amax[chunk * 4 + group] = local_amax[group];
-      thread_amax = fmaxf(thread_amax, local_amax[group]);
     }
   }
 
@@ -173,28 +186,24 @@ __global__ void __launch_bounds__(kThreads, 1)
     const float global_scale = __fdiv_rn(amax, kFp4ScaleMax);
     const float inv_global = global_scale > 0.0f ? __fdiv_rn(1.0f, global_scale) : 0.0f;
     global_scales[row] = global_scale;
-    row_params[0] = inv_global;
+    row_inv_global = inv_global;
   }
   __syncthreads();
-  const float inv_global = row_params[0];
+  const float inv_global = row_inv_global;
+  auto* qdata_row = reinterpret_cast<uint8_t*>(qdata) + static_cast<size_t>(row) * (kK / 2);
 
-  for (int chunk = tid; chunk < kChunks; chunk += kThreads) {
-    uint4 packed0 = {};
-    uint4 packed1 = {};
-    auto* packed_words0 = reinterpret_cast<uint32_t*>(&packed0);
-    auto* packed_words1 = reinterpret_cast<uint32_t*>(&packed1);
-    uint32_t scale_word = 0;
 #pragma unroll
-    for (int group = 0; group < 4; ++group) {
+  for (int iter = 0; iter < kIters; ++iter) {
+    const int group = tid + iter * kThreads;
+    if (group < kGroups) {
       float values[kSFVec];
       float normalized_amax = 0.0f;
 #pragma unroll
       for (int vec = 0; vec < 2; ++vec) {
-        const Vec8BF16 input_values = x_cache[chunk * 8 + group * 2 + vec];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
           const int index = vec * 8 + j;
-          values[index] = __fmul_rn(__bfloat162float(input_values.elem[j]), inv_global);
+          values[index] = __fmul_rn(__bfloat162float(cached[iter][vec].elem[j]), inv_global);
           normalized_amax = fmaxf(normalized_amax, fabsf(values[index]));
         }
       }
@@ -209,15 +218,9 @@ __global__ void __launch_bounds__(kThreads, 1)
         words[index / 8] |= static_cast<uint32_t>(cvt_f2_to_e2m1x2(v, v) & 0xF)
                             << ((index % 8) * 4);
       }
-      auto* destination = group < 2 ? packed_words0 + group * 2 : packed_words1 + (group - 2) * 2;
-      destination[0] = words[0];
-      destination[1] = words[1];
-      scale_word |= static_cast<uint32_t>(scale_byte) << (group * 8);
+      *reinterpret_cast<uint2*>(qdata_row + group * 8) = make_uint2(words[0], words[1]);
+      scales_bytes[sf_byte_offset(row, group, kChunks)] = scale_byte;
     }
-    reinterpret_cast<uint4*>(qdata_row)[chunk * 2] = packed0;
-    reinterpret_cast<uint4*>(qdata_row)[chunk * 2 + 1] = packed1;
-    *reinterpret_cast<uint32_t*>(scales_bytes + sf_byte_offset(row, chunk * 4, kChunks)) =
-      scale_word;
   }
 #endif
 }
@@ -225,8 +228,8 @@ __global__ void __launch_bounds__(kThreads, 1)
 // Generic group kernel. The grid also covers scale-padding rows; those rows
 // return immediately after writing zero, while logical rows read two Vec8BF16
 // fragments and produce exactly 16 E2M1 values (8 packed bytes). Keeping the
-// padding write in this kernel avoids a separate scale memset on the generic K
-// path. The fused large-K path instead memsets the scale buffer once up front.
+// padding write in this kernel avoids a separate scale memset on either the
+// generic or the fused K path.
 template <bool kLevel1>
 __global__ void quantize_fp4_kernel(const __nv_bfloat16* __restrict__ input,
                                     cutlass::float_e2m1_t* __restrict__ qdata,
@@ -317,9 +320,10 @@ struct SwigluInput {
   }
 };
 
-// K=15360 counterpart of the specialized one-CTA-per-row producer. The gated
-// BF16 values are cached once, then reduced and packed with the same rounding
-// sequence as the plain specialized kernel.
+// SwiGLU counterpart of the fused one-CTA-per-row producer. Each thread owns
+// one or more K16 groups and keeps the gated BF16 values in registers, then
+// reduces and packs with the same rounding sequence as the plain fused kernel.
+// Padding rows only zero their scale bytes.
 template <int kK, int kThreads>
 __global__ void __launch_bounds__(kThreads, 1)
   quantize_swiglu_fp4_fused_kernel(SwigluInput input, cutlass::float_e2m1_t* __restrict__ qdata,
@@ -329,36 +333,35 @@ __global__ void __launch_bounds__(kThreads, 1)
   constexpr int kChunks = kK / 64;
   constexpr int kGroups = kK / kSFVec;
   constexpr int kWarps = kThreads / 32;
+  constexpr int kIters = (kGroups + kThreads - 1) / kThreads;
+  __shared__ float warp_amax[kWarps];
+  __shared__ float row_inv_global;
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
+  auto* scales_bytes = reinterpret_cast<uint8_t*>(block_scales);
+  if (row >= rows) {
+    zero_padding_row_scales(scales_bytes, row, kChunks, tid, kThreads);
+    return;
+  }
   const int lane = tid & 31;
   const int warp = tid >> 5;
 
-  extern __shared__ uint8_t fused_smem[];
-  auto* x_cache = reinterpret_cast<Vec8BF16*>(fused_smem);
-  auto* group_amax = reinterpret_cast<float*>(fused_smem + kK * sizeof(__nv_bfloat16));
-  auto* warp_amax = group_amax + kGroups;
-  auto* row_params = warp_amax + kWarps;
-  auto* qdata_row = reinterpret_cast<uint8_t*>(qdata) + static_cast<size_t>(row) * (kK / 2);
-  auto* scales_bytes = reinterpret_cast<uint8_t*>(block_scales);
-
+  Vec8BF16 cached[kIters][2];
   float thread_amax = 0.0f;
-  for (int chunk = tid; chunk < kChunks; chunk += kThreads) {
-    float local_amax[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-    for (int vec = 0; vec < 8; ++vec) {
-      const int index = chunk * 8 + vec;
-      const Vec8BF16 values = input.load8(row, index * 8);
-      x_cache[index] = values;
+  for (int iter = 0; iter < kIters; ++iter) {
+    const int group = tid + iter * kThreads;
+    if (group < kGroups) {
+      const int col = group * kSFVec;
+      cached[iter][0] = input.load8(row, col);
+      cached[iter][1] = input.load8(row, col + 8);
 #pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        local_amax[vec / 2] = fmaxf(local_amax[vec / 2], fabsf(__bfloat162float(values.elem[j])));
+      for (int vec = 0; vec < 2; ++vec) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          thread_amax = fmaxf(thread_amax, fabsf(__bfloat162float(cached[iter][vec].elem[j])));
+        }
       }
-    }
-#pragma unroll
-    for (int group = 0; group < 4; ++group) {
-      group_amax[chunk * 4 + group] = local_amax[group];
-      thread_amax = fmaxf(thread_amax, local_amax[group]);
     }
   }
 
@@ -379,28 +382,24 @@ __global__ void __launch_bounds__(kThreads, 1)
     const float global_scale = __fdiv_rn(amax, kFp4ScaleMax);
     const float inv_global = global_scale > 0.0f ? __fdiv_rn(1.0f, global_scale) : 0.0f;
     global_scales[row] = global_scale;
-    row_params[0] = inv_global;
+    row_inv_global = inv_global;
   }
   __syncthreads();
-  const float inv_global = row_params[0];
+  const float inv_global = row_inv_global;
+  auto* qdata_row = reinterpret_cast<uint8_t*>(qdata) + static_cast<size_t>(row) * (kK / 2);
 
-  for (int chunk = tid; chunk < kChunks; chunk += kThreads) {
-    uint4 packed0 = {};
-    uint4 packed1 = {};
-    auto* packed_words0 = reinterpret_cast<uint32_t*>(&packed0);
-    auto* packed_words1 = reinterpret_cast<uint32_t*>(&packed1);
-    uint32_t scale_word = 0;
 #pragma unroll
-    for (int group = 0; group < 4; ++group) {
+  for (int iter = 0; iter < kIters; ++iter) {
+    const int group = tid + iter * kThreads;
+    if (group < kGroups) {
       float values[kSFVec];
       float normalized_amax = 0.0f;
 #pragma unroll
       for (int vec = 0; vec < 2; ++vec) {
-        const Vec8BF16 input_values = x_cache[chunk * 8 + group * 2 + vec];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
           const int index = vec * 8 + j;
-          values[index] = __fmul_rn(__bfloat162float(input_values.elem[j]), inv_global);
+          values[index] = __fmul_rn(__bfloat162float(cached[iter][vec].elem[j]), inv_global);
           normalized_amax = fmaxf(normalized_amax, fabsf(values[index]));
         }
       }
@@ -415,15 +414,9 @@ __global__ void __launch_bounds__(kThreads, 1)
         words[index / 8] |= static_cast<uint32_t>(cvt_f2_to_e2m1x2(v, v) & 0xF)
                             << ((index % 8) * 4);
       }
-      auto* destination = group < 2 ? packed_words0 + group * 2 : packed_words1 + (group - 2) * 2;
-      destination[0] = words[0];
-      destination[1] = words[1];
-      scale_word |= static_cast<uint32_t>(scale_byte) << (group * 8);
+      *reinterpret_cast<uint2*>(qdata_row + group * 8) = make_uint2(words[0], words[1]);
+      scales_bytes[sf_byte_offset(row, group, kChunks)] = scale_byte;
     }
-    reinterpret_cast<uint4*>(qdata_row)[chunk * 2] = packed0;
-    reinterpret_cast<uint4*>(qdata_row)[chunk * 2 + 1] = packed1;
-    *reinterpret_cast<uint32_t*>(scales_bytes + sf_byte_offset(row, chunk * 4, kChunks)) =
-      scale_word;
   }
 #endif
 }
@@ -561,6 +554,86 @@ void check_quantize_inputs(const at::Tensor& input, const at::Tensor& qdata,
               "fp4_quantize requires 16-byte aligned input and qdata.");
 }
 
+template <int kK, int kThreads>
+void launch_fused_fp4(const __nv_bfloat16* src, cutlass::float_e2m1_t* packed,
+                      cutlass::float_ue4m3_t* scales, float* global, int rows, int padded_rows,
+                      cudaStream_t stream) {
+  quantize_fp4_fused_kernel<kK, kThreads>
+    <<<padded_rows, kThreads, 0, stream>>>(src, packed, scales, global, rows);
+}
+
+// Column whitelist for the fused producer. Each case picks the thread count
+// that assigns one or two K16 groups to every thread. The kernel owns the
+// padded grid, so padding rows zero their own canonical scale bytes and every
+// other K keeps the two-kernel path.
+bool launch_fused_fp4_for_cols(int cols, const __nv_bfloat16* src, cutlass::float_e2m1_t* packed,
+                               cutlass::float_ue4m3_t* scales, float* global, int rows,
+                               int padded_rows, cudaStream_t stream) {
+  switch (cols) {
+    case 3072:
+      launch_fused_fp4<3072, 192>(src, packed, scales, global, rows, padded_rows, stream);
+      return true;
+    case 4096:
+      launch_fused_fp4<4096, 256>(src, packed, scales, global, rows, padded_rows, stream);
+      return true;
+    case 6144:
+      launch_fused_fp4<6144, 384>(src, packed, scales, global, rows, padded_rows, stream);
+      return true;
+    case 8192:
+      launch_fused_fp4<8192, 256>(src, packed, scales, global, rows, padded_rows, stream);
+      return true;
+    case 9216:
+      launch_fused_fp4<9216, 288>(src, packed, scales, global, rows, padded_rows, stream);
+      return true;
+    case 12288:
+      launch_fused_fp4<12288, 384>(src, packed, scales, global, rows, padded_rows, stream);
+      return true;
+    case 15360:
+      launch_fused_fp4<15360, 512>(src, packed, scales, global, rows, padded_rows, stream);
+      return true;
+    default:
+      return false;
+  }
+}
+
+template <int kK, int kThreads>
+void launch_fused_swiglu_fp4(SwigluInput input, cutlass::float_e2m1_t* packed,
+                             cutlass::float_ue4m3_t* scales, float* global, int rows,
+                             int padded_rows, cudaStream_t stream) {
+  quantize_swiglu_fp4_fused_kernel<kK, kThreads>
+    <<<padded_rows, kThreads, 0, stream>>>(input, packed, scales, global, rows);
+}
+
+bool launch_fused_swiglu_fp4_for_cols(SwigluInput input, cutlass::float_e2m1_t* packed,
+                                      cutlass::float_ue4m3_t* scales, float* global, int rows,
+                                      int padded_rows, cudaStream_t stream) {
+  switch (input.cols) {
+    case 3072:
+      launch_fused_swiglu_fp4<3072, 192>(input, packed, scales, global, rows, padded_rows, stream);
+      return true;
+    case 4096:
+      launch_fused_swiglu_fp4<4096, 256>(input, packed, scales, global, rows, padded_rows, stream);
+      return true;
+    case 6144:
+      launch_fused_swiglu_fp4<6144, 384>(input, packed, scales, global, rows, padded_rows, stream);
+      return true;
+    case 8192:
+      launch_fused_swiglu_fp4<8192, 256>(input, packed, scales, global, rows, padded_rows, stream);
+      return true;
+    case 9216:
+      launch_fused_swiglu_fp4<9216, 288>(input, packed, scales, global, rows, padded_rows, stream);
+      return true;
+    case 12288:
+      launch_fused_swiglu_fp4<12288, 384>(input, packed, scales, global, rows, padded_rows, stream);
+      return true;
+    case 15360:
+      launch_fused_swiglu_fp4<15360, 512>(input, packed, scales, global, rows, padded_rows, stream);
+      return true;
+    default:
+      return false;
+  }
+}
+
 }  // namespace
 
 void fp4_quantize(const at::Tensor& input, at::Tensor& qdata, at::Tensor& block_scales,
@@ -580,19 +653,12 @@ void fp4_quantize(const at::Tensor& input, at::Tensor& qdata, at::Tensor& block_
   float* global = level1 ? global_scales.data_ptr<float>() : nullptr;
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
-  const bool use_fused = level1 && cols == 15360;
-  if (use_fused) {
-    cudaMemsetAsync(scales, 0, block_scales.numel(), stream);
-    constexpr int kCols = 15360;
-    constexpr int kThreads = 128;
-    const int smem_bytes = kCols * 2 + (kCols / kSFVec) * 4 + 64;
-    auto kernel = quantize_fp4_fused_kernel<kCols, kThreads>;
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
-    kernel<<<rows, kThreads, smem_bytes, stream>>>(src, packed, scales, global, rows);
-  } else if (level1) {
-    row_amax_fp4_kernel<<<(rows + 7) / 8, 256, 0, stream>>>(src, global, rows, cols);
-    quantize_fp4_kernel<true>
-      <<<(total_groups + 255) / 256, 256, 0, stream>>>(src, packed, scales, global, rows, cols);
+  if (level1) {
+    if (!launch_fused_fp4_for_cols(cols, src, packed, scales, global, rows, padded_rows, stream)) {
+      row_amax_fp4_kernel<<<(rows + 7) / 8, 256, 0, stream>>>(src, global, rows, cols);
+      quantize_fp4_kernel<true>
+        <<<(total_groups + 255) / 256, 256, 0, stream>>>(src, packed, scales, global, rows, cols);
+    }
   } else {
     quantize_fp4_kernel<false>
       <<<(total_groups + 255) / 256, 256, 0, stream>>>(src, packed, scales, global, rows, cols);
@@ -668,18 +734,13 @@ void fp4_quantize_swiglu(const at::Tensor& value, const std::optional<at::Tensor
   float* global = level1 ? global_scales.data_ptr<float>() : nullptr;
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
-  if (level1 && cols == 15360) {
-    cudaMemsetAsync(scales, 0, block_scales.numel(), stream);
-    constexpr int kCols = 15360;
-    constexpr int kThreads = 128;
-    const int smem_bytes = kCols * 2 + (kCols / kSFVec) * 4 + 64;
-    auto kernel = quantize_swiglu_fp4_fused_kernel<kCols, kThreads>;
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
-    kernel<<<rows, kThreads, smem_bytes, stream>>>(input, packed, scales, global, rows);
-  } else if (level1) {
-    row_amax_swiglu_fp4_kernel<<<(rows + 7) / 8, 256, 0, stream>>>(input, global, rows);
-    quantize_swiglu_fp4_kernel<true>
-      <<<(total_groups + 255) / 256, 256, 0, stream>>>(input, packed, scales, global, rows);
+  if (level1) {
+    if (!launch_fused_swiglu_fp4_for_cols(input, packed, scales, global, rows, padded_rows,
+                                          stream)) {
+      row_amax_swiglu_fp4_kernel<<<(rows + 7) / 8, 256, 0, stream>>>(input, global, rows);
+      quantize_swiglu_fp4_kernel<true>
+        <<<(total_groups + 255) / 256, 256, 0, stream>>>(input, packed, scales, global, rows);
+    }
   } else {
     quantize_swiglu_fp4_kernel<false>
       <<<(total_groups + 255) / 256, 256, 0, stream>>>(input, packed, scales, global, rows);
