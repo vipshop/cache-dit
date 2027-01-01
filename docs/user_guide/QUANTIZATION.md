@@ -868,17 +868,25 @@ cache_dit.quantize(transformer, config)
   validates schema without running planning) and `validate_auto_precision_plan`;
   `candidate_fingerprint` and `validate_auto_precision_plan_data` are also exported
   from `cache_dit.quantization.auto_precision_plan`.
-- Embedded report re-validation on replay is specific to gradient plans:
-  `_validate_plan_report_for_replay` returns immediately unless the embedded
-  `report` has `policy == "gradient"`, and for gradient plans requires the bounded
-  gradient report schema, valid report scalars and `high_layers`/`low_layers`
-  matching the plan. It runs on the S0 broadcast load
-  (`_validate_replay_plan_data`), in `prepare_auto_precision_replay` (before the
-  transactional weight snapshot), in `execute_auto_precision_plan` and in
-  `_validate_plan_binding` (reached by component-manifest plan binding). Observer
-  and fixed-role embedded reports are not re-validated by that helper; on the S3
-  plan/report broadcast (`broadcast_plan(..., stage="S3", validate=_validate_plan_payload)`)
-  the broadcast report must equal the plan's embedded `report` object.
+- Embedded report re-validation on replay covers every planning policy:
+  `_validate_plan_report_for_replay` accepts an omitted, `null` or empty
+  `report` (a v1 plan may carry no embedded report), and otherwise re-checks
+  every planner field the report records against the exact plan:
+  `high_layers`/`low_layers`/`low_quant_type`, `high_quant_type` (an all-low
+  plan accepts `bf16` or a known native type), `policy`, `exclude_layers`,
+  report scalars, role-group consistency (plan layers only, no overlap, one
+  side of the high/low boundary, `selected` matching `high_layers`) and the
+  recorded accounting (`total_params`, `selected_params`, `eligible_params`
+  and `budget_params` recomputed from the plan layer metadata and
+  `budget_ratio`). A gradient report — or any report carrying gradient fields
+  — must also pass the bounded gradient schema with `policy == "gradient"`.
+  It runs on the S0 broadcast load (`_validate_replay_plan_data`), in
+  `prepare_auto_precision_replay` (before the transactional weight snapshot),
+  in `execute_auto_precision_plan` and in `_validate_plan_binding` (reached by
+  component-manifest plan binding); on the S3 plan/report broadcast
+  (`broadcast_plan(..., stage="S3", validate=_validate_plan_payload)`) the
+  broadcast report must carry every planner field and equal the plan's
+  embedded `report` object.
 
 - Distributed planning is symmetric across the resolved group and keeps every
   single-process guarantee. Group resolution itself runs inside an `S0-bootstrap`
