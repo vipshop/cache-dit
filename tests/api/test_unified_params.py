@@ -540,3 +540,44 @@ def test_h3_family_exclude_hooks_keep_model_protections():
   args = _argparse.Namespace(quantize=False, quantize_exclude_layers=None)
   _fasth3_quantize_exclusions(args)
   assert args.quantize_exclude_layers is None
+
+
+def test_float8_per_block_quantize_config_parses_and_validates():
+  """float8_per_block CLI/param contract stays aligned with the unified parser."""
+
+  from cache_dit.config_specs import QUANTIZE_PARAM_SPECS, parse_quantize_params, resolve_param_pairs
+
+  raw = parse_quantize_params(
+    "float8_per_block,cache_dit,fp8_fused_mlp=true,regional_quantize=false,"
+    "per_tensor_fallback=false,verbose=true,text:float8_per_row,"
+    "precision_plan=attn.to_q:float8_per_block")
+  fields = resolve_param_pairs(raw, QUANTIZE_PARAM_SPECS, "--quantize-config")
+  assert fields["quant_type"] == "float8_per_block"
+  assert fields["backend"] == "cache_dit"
+  assert fields["fp8_fused_mlp"] is True
+  assert fields["regional_quantize"] is False
+  assert fields["per_tensor_fallback"] is False
+  assert fields["verbose"] is True
+  assert fields["text_encoder"] == "float8_per_row"
+  assert fields["precision_plan"] == {"attn.to_q": "float8_per_block"}
+
+  args = resolve([
+    "--quantize-config", "float8_per_block,cache_dit,fp8_fused_mlp=true,text:float8_per_row,"
+    "precision_plan=attn.to_k:float8_per_block"
+  ])
+  assert args.quantize_type == "float8_per_block"
+  assert args.quantize_fields["backend"] == "cache_dit"
+  assert args.quantize_fields["fp8_fused_mlp"] is True
+  assert args.quantize_fields["text_encoder"] == "float8_per_row"
+  assert args.quantize_fields["precision_plan"] == {"attn.to_k": "float8_per_block"}
+  assert resolve(["--quantize-config",
+                  "float8_per_block"]).quantize_fields["quant_type"] == ("float8_per_block")
+
+  invalid_configs = (
+    ("float8_per_block,bogus=1", "Unknown --quantize-config keys"),
+    ("float8_per_block,backend=bogus", "expects one of"),
+    ("float8_per_block,fp8_fused_mlp=maybe", "expects a boolean"),
+  )
+  for config, match in invalid_configs:
+    with pytest.raises(ValueError, match=match):
+      resolve_param_pairs(parse_quantize_params(config), QUANTIZE_PARAM_SPECS, "--quantize-config")

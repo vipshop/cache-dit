@@ -108,6 +108,7 @@ _SVDQ_RUNTIME_KERNELS = ("native", "cute", "flashinfer", "flashinfer+cute-dsl",
                          "flashinfer+cutlass-sm120")
 _SVDQ_QUANTIZE_DEVICES = ("auto", "cpu", "cuda")
 _SVDQ_SMOOTH_STRATEGIES = ("activation", "identity", "weight", "weight_inv", "few_shot")
+_SVDQ_NVFP4_RESIDUAL_SCALE_SEARCHES = ("default", "4o6")
 _SVDQ_FEW_SHOT_RELAX_STRATEGIES = ("fixed", "top", "auto", "stable_auto", "power", "log", "rank")
 _SVDQ_FEW_SHOT_RELAX_WARN_THRESHOLD = 3.0
 _FP4_WEIGHT_SCALE_SEARCHES = ("rtn", "4o6")
@@ -276,6 +277,13 @@ _SVDQ_KWARGS_DEFAULTS: dict[str, Any] = {
   # The default value is 0, which disables refinement and keeps the original
   # one-shot SVD behavior.
   "svd_refine_iters": 0,
+  # Offline NVFP4 residual block-scale packing search. "default" keeps the original
+  # per-16 round-to-nearest residual scales (channel = row_amax / (448 * 6)). "4o6"
+  # selects per-16 M=6 (block_amax/6) vs M=4 (block_amax/4) E4M3 block scales by local
+  # MSE under a 6 * 256 channel denominator, mirroring the native NVFP4 weight-scale
+  # search. It only changes the packed residual scales; the runtime GEMM and LoRA paths
+  # are unchanged. Supported for NVFP4 only.
+  "nvfp4_residual_scale_search": "default",
   # Number of weight scale stages for packed W1/W2/W3. W1/W2 resolve an omitted
   # value to 3 because their 2/4-level codebooks require the extra local
   # exponent to reach usable precision; stage 3 is a precision requirement, not
@@ -441,6 +449,16 @@ def _resolve_svdq_smooth_strategy(key: str, value: Any) -> str:
   if normalized not in _SVDQ_SMOOTH_STRATEGIES:
     raise ValueError(
       f"svdq_kwargs[{key!r}] must be one of {_SVDQ_SMOOTH_STRATEGIES}, got {value!r}.")
+  return normalized
+
+
+def _resolve_svdq_nvfp4_residual_scale_search(key: str, value: Any) -> str:
+  if not isinstance(value, str):
+    raise TypeError(f"svdq_kwargs[{key!r}] must be a str, got {type(value)}.")
+  normalized = value.lower()
+  if normalized not in _SVDQ_NVFP4_RESIDUAL_SCALE_SEARCHES:
+    raise ValueError(f"svdq_kwargs[{key!r}] must be one of "
+                     f"{_SVDQ_NVFP4_RESIDUAL_SCALE_SEARCHES}, got {value!r}.")
   return normalized
 
 
@@ -753,6 +771,7 @@ def _resolve_svdq_kwargs(svdq_kwargs: Optional[Dict[str, Any]]) -> Dict[str, Any
     "few_shot_auto_compile": _resolve_svdq_bool_kwarg,
     "fused_mlp": _resolve_svdq_bool_kwarg,
     "svd_refine_iters": _resolve_svdq_non_negative_int,
+    "nvfp4_residual_scale_search": _resolve_svdq_nvfp4_residual_scale_search,
     "packed_a4_stages": _resolve_svdq_packed_a4_stages,
     "packed_a4_inner_group": _resolve_svdq_packed_a4_inner_group,
     "calibration_spans_path": _resolve_svdq_calibration_spans_path,
@@ -1138,6 +1157,9 @@ class QuantizeConfig:
           "packed_a4_stages"] != 3:
         raise ValueError("svdq_kwargs['packed_a4_inner_group'] = 2 requires "
                          "svdq_kwargs['packed_a4_stages'] = 3.")
+      if (self.svdq_kwargs["nvfp4_residual_scale_search"] != "default" and precision != "nvfp4"):
+        raise ValueError("svdq_kwargs['nvfp4_residual_scale_search'] is only supported for SVDQ "
+                         f"NVFP4; got quant_type={self.quant_type!r}.")
       if precision in ("fp8", "w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4"):
         unsupported = {
           "runtime_kernel": None,

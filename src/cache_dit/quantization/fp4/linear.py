@@ -274,12 +274,12 @@ class NVFP4Linear(NativeQuantizedLinearMixin, nn.Module):
     return self.forward_quant(qx, sx, gx, x.shape[:-1], activation=activation)
 
   def tp_overlap_spec(self, collective: str) -> "TpOverlapLayerSpec | None":
-    """Return the SM120 gc_tp spec for AllReduce overlap, or ``None``.
+    """Return the SM120 gc_tp spec for TP2 overlap collectives, or ``None``.
 
     :param collective: Collective name requested by ``tp_overlap``.
-    :returns: ``TpOverlapLayerSpec`` for ``all_reduce``, else ``None``.
+    :returns: ``TpOverlapLayerSpec`` for AllReduce, ReduceScatter or AllGather, else ``None``.
     """
-    if collective != "all_reduce":
+    if collective not in ("all_reduce", "reduce_scatter", "all_gather"):
       return None
     from ...distributed.tensor_parallel.layers import TpOverlapLayerSpec
 
@@ -297,24 +297,83 @@ class NVFP4Linear(NativeQuantizedLinearMixin, nn.Module):
     *,
     geom: "SequenceShardGeometry | None" = None,
   ) -> torch.Tensor:
-    """Evaluate rowwise NVFP4 W4A4 GEMM + AllReduce overlap without adding bias.
+    """Evaluate rowwise NVFP4 W4A4 GEMM + AllReduce/ReduceScatter overlap without adding bias.
 
     :param local_x: Local BF16 input activation ``[..., in_features]``.
     :param plan: Active gc_tp plan id created by ``open_gc_tp_session`` or ``gc_tp_plans``.
-    :param geom: Must be ``None``; NVFP4 overlap only supports AllReduce.
-    :returns: Replicated BF16 output ``[..., out_features]``.
+    :param geom: Optional TP2 sequence-shard geometry for ReduceScatter; ``None`` selects
+      AllReduce.
+    :returns: BF16 output ``[batch_size, local_seq_len, out_features]`` for ReduceScatter or
+      replicated ``[..., out_features]`` for AllReduce.
     """
+    from ...kernels import gc_tp as gc_tp_ops
+
     if geom is not None:
-      raise ValueError("NVFP4 rowwise gc_tp overlap only supports AllReduce (geom=None).")
+      if local_x.dim() != 3:
+        raise ValueError(
+          f"NVFP4 ReduceScatter overlap expects 3D local input [batch, seq, in_features], got "
+          f"shape={tuple(local_x.shape)}.")
+      if geom.global_seq_len < 2:
+        raise ValueError(
+          f"NVFP4 ReduceScatter overlap requires global_seq_len >= 2, got {geom.global_seq_len}.")
+      m0 = (geom.global_seq_len + 1) // 2
+      peer_offset = m0 if geom.tp_rank == 0 else 0
+      peer_len = geom.global_seq_len - geom.local_seq_len
+      local_slice = local_x.narrow(1, geom.local_offset, geom.local_seq_len)
+      peer_slice = local_x.narrow(1, peer_offset, peer_len)
+      qx_local, sx_local, gx_local = self.quantize_input(local_slice)
+      qx_peer, sx_peer, gx_peer = self.quantize_input(peer_slice)
+      reduce_scatter = gc_tp_ops.gc_tp_nvfp4_gemm_reducescatter
+      padded = reduce_scatter(
+        qx_local,
+        sx_local,
+        gx_local,
+        qx_peer,
+        sx_peer,
+        gx_peer,
+        self.qweight,
+        self.wscales,
+        self.wglobal_scales,
+        plan,
+        geom.global_seq_len,
+        geom.batch_size,
+        geom.local_seq_len,
+      )
+      return padded[:, :self.out_features].reshape(geom.batch_size, geom.local_seq_len,
+                                                   self.out_features)
     rows = local_x.numel() // local_x.shape[-1]
     if rows == 0:
       return local_x.new_empty((*local_x.shape[:-1], self.out_features), dtype=torch.bfloat16)
-    from ...kernels import gc_tp as gc_tp_ops
-
     qx, sx, gx = self.quantize_input(local_x)
     padded = gc_tp_ops.gc_tp_nvfp4_gemm_allreduce(qx, self.qweight, sx, self.wscales, gx,
                                                   self.wglobal_scales, plan)
     return padded[:, :self.out_features].reshape(*local_x.shape[:-1], self.out_features)
+
+  def forward_overlap_colwise(
+    self,
+    x_local: torch.Tensor,
+    plan: int,
+    global_m: int,
+    batch_size: int,
+  ) -> torch.Tensor:
+    """Evaluate colwise NVFP4 W4A4 AllGather + quantize/GEMM overlap with local bias.
+
+    :param x_local: Local BF16 sequence-shard activation ``[batch, local_seq, in_features]``.
+    :param plan: Active gc_tp plan id created by ``open_gc_tp_session`` or ``gc_tp_plans``.
+    :param global_m: Global sequence length across TP ranks.
+    :param batch_size: Batch size of ``x_local``.
+    :returns: BF16 output ``[batch_size, global_m, out_features]`` including local bias.
+    """
+    from ...kernels import gc_tp as gc_tp_ops
+
+    flat = x_local.reshape(-1, x_local.shape[-1])
+    if flat.shape[1] != self.quantized_in_features:
+      flat = F.pad(flat, (0, self.quantized_in_features - flat.shape[1]))
+    flat = flat.contiguous()
+    padded = gc_tp_ops.gc_tp_nvfp4_allgather_gemm(flat, self.qweight, self.wscales,
+                                                  self.wglobal_scales, self.bias, plan, global_m,
+                                                  batch_size)
+    return padded[:, :self.out_features].reshape(batch_size, global_m, self.out_features)
 
   def dequantize_weight(self) -> torch.Tensor:
     """Reconstruct the dense weight for diagnostics.

@@ -192,47 +192,50 @@ __global__ void quantize_per_tensor_kernel(const __nv_bfloat16* __restrict__ inp
   }
 }
 
+// One CTA owns one padding-free row and each of its warps walks an interleaved
+// subset of the row's independent 1x128 blocks. Every block needs only a
+// warp-local reduction, so no shared memory or block barrier is involved. The
+// host contract requires cols % kScaleBlock == 0, so each lane loads exactly
+// four BF16 values once, keeps them in registers across the warp reduction,
+// and writes one packed uint32 qdata word. The previous schedule read the same
+// four values a second time from global/L2 memory after the reduction and ran
+// one warp per row, leaving most of the CTA's warps idle for long K.
 __global__ void quantize_per_block_activation_kernel(const __nv_bfloat16* __restrict__ input,
                                                      __nv_fp8_e4m3* __restrict__ output,
                                                      float* __restrict__ scale, int64_t rows,
                                                      int64_t cols) {
   const int warp = threadIdx.x / kWarpSize;
   const int lane = threadIdx.x % kWarpSize;
-  const int64_t row = static_cast<int64_t>(blockIdx.x) * kWarpsPerBlock + warp;
+  const int64_t row = blockIdx.x;
   if (row >= rows) {
     return;
   }
 
-  const int64_t num_k_blocks = (cols + kScaleBlock - 1) / kScaleBlock;
+  const int64_t num_k_blocks = cols / kScaleBlock;
   const __nv_bfloat16* src = input + row * cols;
   __nv_fp8_e4m3* dst = output + row * cols;
-  for (int64_t block = 0; block < num_k_blocks; ++block) {
-    const int64_t begin = block * kScaleBlock;
-    const int64_t remaining = cols - begin;
-    const int width = static_cast<int>(remaining < kScaleBlock ? remaining : kScaleBlock);
+  float* row_scale = scale + row * num_k_blocks;
+  const int lane_col = lane * 4;
+  for (int64_t block = warp; block < num_k_blocks; block += kWarpsPerBlock) {
+    const int64_t offset = block * kScaleBlock + lane_col;
+    const Vec4BF16 vec = *reinterpret_cast<const Vec4BF16*>(src + offset);
+    float values[4];
     float amax = 0.0f;
-    for (int col = lane * 4; col < width; col += kWarpSize * 4) {
-      const Vec4BF16 vec = *reinterpret_cast<const Vec4BF16*>(src + begin + col);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        amax = fmaxf(amax, fabsf(__bfloat162float(vec.elem[i])));
-      }
+    for (int i = 0; i < 4; ++i) {
+      values[i] = __bfloat162float(vec.elem[i]);
+      amax = fmaxf(amax, fabsf(values[i]));
     }
     amax = warp_max(amax);
     const float safe_scale = amax == 0.0f ? 1.0f : amax / kE4M3Max;
     if (lane == 0) {
-      scale[row * num_k_blocks + block] = amax == 0.0f ? 0.0f : safe_scale;
+      row_scale[block] = amax == 0.0f ? 0.0f : safe_scale;
     }
-    for (int col = lane * 4; col < width; col += kWarpSize * 4) {
-      const Vec4BF16 vec = *reinterpret_cast<const Vec4BF16*>(src + begin + col);
-      uint32_t packed;
-      auto* halves = reinterpret_cast<unsigned short*>(&packed);
-      halves[0] = cvt_f2_to_e4m3x2(__bfloat162float(vec.elem[0]) / safe_scale,
-                                   __bfloat162float(vec.elem[1]) / safe_scale);
-      halves[1] = cvt_f2_to_e4m3x2(__bfloat162float(vec.elem[2]) / safe_scale,
-                                   __bfloat162float(vec.elem[3]) / safe_scale);
-      *reinterpret_cast<uint32_t*>(dst + begin + col) = packed;
-    }
+    uint32_t packed;
+    auto* halves = reinterpret_cast<unsigned short*>(&packed);
+    halves[0] = cvt_f2_to_e4m3x2(values[0] / safe_scale, values[1] / safe_scale);
+    halves[1] = cvt_f2_to_e4m3x2(values[2] / safe_scale, values[3] / safe_scale);
+    *reinterpret_cast<uint32_t*>(dst + offset) = packed;
   }
 }
 
@@ -374,7 +377,8 @@ void fp8_quantize(const at::Tensor& input, at::Tensor& output, at::Tensor& scale
     } else {
       TORCH_CHECK(scale.numel() == rows * num_k_blocks,
                   "per-block activation scale has an invalid shape.");
-      const int blocks = static_cast<int>((rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
+      TORCH_CHECK(rows <= INT32_MAX, "per-block activation row count must fit in int32.");
+      const int blocks = static_cast<int>(rows);
       quantize_per_block_activation_kernel<<<blocks, kThreads, 0, stream>>>(src, dst, scales, rows,
                                                                             cols);
     }

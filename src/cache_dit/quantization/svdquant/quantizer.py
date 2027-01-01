@@ -10,6 +10,7 @@ import torch.distributed as dist
 from torch import nn
 import torch.nn.functional as F
 
+from ..config import _SVDQ_NVFP4_RESIDUAL_SCALE_SEARCHES
 from ..config import _SVDQ_RUNTIME_KERNELS
 from .lowrank import decompose_lowrank_residual
 from .packing import adapt_svdq_module_state_dict
@@ -253,6 +254,7 @@ def _fake_quantize_dequantize_residual(
   precision: str,
   math_dtype: torch.dtype,
   torch_dtype: torch.dtype,
+  scale_search: str = "default",
 ) -> torch.Tensor:
   """Simulate a residual quantize/dequantize round-trip entirely in float.
 
@@ -269,6 +271,8 @@ def _fake_quantize_dequantize_residual(
   :param precision: Target weight format, `"int4"` or `"nvfp4"`.
   :param math_dtype: Intermediate dtype used for scale computation and rounding.
   :param torch_dtype: Storage dtype the packer casts scales to before packing.
+  :param scale_search: NVFP4 residual block-scale search, forwarded to
+    `_compute_nvfp4_channel_and_group_scales`; ignored for INT4.
   :returns: The float dequantized reconstruction of `residual`, same shape and dtype.
   """
 
@@ -280,6 +284,7 @@ def _fake_quantize_dequantize_residual(
       residual,
       math_dtype=math_dtype,
       output_dtype=torch_dtype,
+      scale_search=scale_search,
     )
     channel_scales = channel_scales.to(dtype=math_dtype)
     group_scales = group_scales.to(dtype=math_dtype)
@@ -314,6 +319,7 @@ def _refine_lowrank_split(
   calibrate_precision: str,
   math_dtype: torch.dtype,
   torch_dtype: torch.dtype,
+  scale_search: str = "default",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
   """Split a smoothed weight into low-rank factors and residual, optionally refining the split.
 
@@ -335,6 +341,8 @@ def _refine_lowrank_split(
   :param calibrate_precision: SVD precision route, forwarded as `svd_precision`.
   :param math_dtype: Intermediate dtype for the residual quantization simulation.
   :param torch_dtype: Output dtype for the returned tensors.
+  :param scale_search: NVFP4 residual block-scale search used by the simulated
+    quantize/dequantize round of each refinement iteration.
   :returns: A tuple `(down, up, residual)` matching `decompose_lowrank_residual`'s contract.
   """
 
@@ -356,6 +364,7 @@ def _refine_lowrank_split(
       precision=precision,
       math_dtype=math_dtype,
       torch_dtype=torch_dtype,
+      scale_search=scale_search,
     )
     lowrank_down, lowrank_up, _ = decompose_lowrank_residual(
       refit_target,
@@ -856,13 +865,91 @@ def _compute_group_scales(
   return scales
 
 
+def _resolve_nvfp4_residual_scale_search(scale_search: str) -> str:
+  if not isinstance(scale_search, str):
+    raise TypeError(f"nvfp4_residual_scale_search must be a str, got {type(scale_search)}.")
+  normalized = scale_search.lower()
+  if normalized not in _SVDQ_NVFP4_RESIDUAL_SCALE_SEARCHES:
+    raise ValueError(f"nvfp4_residual_scale_search must be one of "
+                     f"{_SVDQ_NVFP4_RESIDUAL_SCALE_SEARCHES}, got {scale_search!r}.")
+  return normalized
+
+
+def _nvfp4_four_over_six_residual_scales(
+  weight: torch.Tensor,
+  *,
+  output_dtype: torch.dtype | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Select per-16 residual block scales from M=6 and M=4 candidates by local MSE.
+
+  Mirrors the native NVFP4 Four Over Six weight-scale search: the per-row channel scale uses a
+  ``6 * 256`` denominator so the ``M=4`` E4M3 block scale peaks at 384, below the 448 E4M3
+  maximum, and each 16-value block picks whichever candidate minimizes its quantized block MSE.
+  Selection normalizes with the stored channel scale, so the chosen block scales are the exact
+  E4M3 values the packer later writes into ``wcscales``.
+
+  :param weight: Residual weight matrix with shape `[out_features, in_features]`.
+  :param output_dtype: Dtype the packer stores the channel and block scales in, or `None` to keep
+    float32 scales.
+  :returns: `(channel_scales, group_scales)` with shapes `[out_features, 1, 1, 1]` and
+    `[out_features, 1, in_features // 16, 1]`.
+  """
+  out_features, in_features = weight.shape
+  group_size = _resolve_svdq_group_size("nvfp4")
+  if in_features % group_size != 0:
+    raise ValueError(f"Expected in_features divisible by {group_size}, got {in_features}.")
+  num_groups = in_features // group_size
+  weight_f32 = weight.to(dtype=torch.float32).view(out_features, 1, num_groups, group_size)
+  block_absmax = weight_f32.abs().amax(dim=-1, keepdim=True)
+  channel_scales = _repair_invalid_scale(block_absmax.amax(dim=2, keepdim=True).div(256.0 * 6.0))
+  if output_dtype is not None:
+    channel_scales = channel_scales.to(dtype=output_dtype)
+  channel_f32 = channel_scales.to(dtype=torch.float32)
+  normalized = weight_f32.div(channel_f32)
+  block_absmax_norm = normalized.abs().amax(dim=-1, keepdim=True)
+  scale6 = _repair_invalid_scale(block_absmax_norm.div(6.0)).to(torch.float8_e4m3fn)
+  scale4 = _repair_invalid_scale(block_absmax_norm.div(4.0)).to(torch.float8_e4m3fn)
+  scale6_f32 = scale6.to(dtype=torch.float32)
+  scale4_f32 = scale4.to(dtype=torch.float32)
+  codebook = torch.tensor(_NVFP4_CODEBOOK, dtype=torch.float32, device=weight.device)
+  tiny = torch.finfo(torch.float32).tiny
+  codes6 = fp_quantize(normalized.div(scale6_f32.clamp_min(tiny)), codebook=codebook)
+  codes4 = fp_quantize(normalized.div(scale4_f32.clamp_min(tiny)), codebook=codebook)
+  mse6 = (codebook[codes6] * scale6_f32 - normalized).pow(2).mean(dim=-1, keepdim=True)
+  mse4 = (codebook[codes4] * scale4_f32 - normalized).pow(2).mean(dim=-1, keepdim=True)
+  group_scales = torch.where(mse4 < mse6, scale4_f32, scale6_f32)
+  # An E4M3 subnormal underflow would make the packer divide by a zero block scale; floor the
+  # selected scale at the smallest positive E4M3 value instead.
+  min_scale = torch.tensor(2.0 ** -9, dtype=torch.float32, device=weight.device)
+  group_scales = torch.where(group_scales > 0, group_scales, min_scale)
+  if output_dtype is not None:
+    group_scales = group_scales.to(dtype=output_dtype)
+  return channel_scales, group_scales
+
+
 @torch.inference_mode()
 def _compute_nvfp4_channel_and_group_scales(
   weight: torch.Tensor,
   *,
   math_dtype: torch.dtype = torch.float32,
   output_dtype: torch.dtype | None = None,
+  scale_search: str = "default",
 ) -> tuple[torch.Tensor, torch.Tensor]:
+  """Compute NVFP4 channel and per-16 block scales for a residual weight matrix.
+
+  :param weight: Residual weight matrix with shape `[out_features, in_features]`.
+  :param math_dtype: Intermediate dtype used by the default rounding path.
+  :param output_dtype: Optional dtype for the returned scale tensors.
+  :param scale_search: NVFP4 residual block-scale packing search. `"default"` keeps the original
+    per-row `448 * 6` round-to-nearest scales; `"4o6"` selects per-16 M=6/M=4 E4M3 block scales by
+    local MSE under a `6 * 256` channel denominator.
+  :returns: A tuple `(channel_scales, group_scales)` with shapes `[out_features, 1, 1, 1]` and
+    `[out_features, 1, in_features // 16, 1]`.
+  """
+  search = _resolve_nvfp4_residual_scale_search(scale_search)
+  if search == "4o6":
+    return _nvfp4_four_over_six_residual_scales(weight, output_dtype=output_dtype)
+
   out_features, in_features = weight.shape
   group_size = _resolve_svdq_group_size("nvfp4")
   if in_features % group_size != 0:
@@ -1234,6 +1321,7 @@ def _quantize_from_smooth_scale(
   lora_layout: str | None = None,
   svd_refine_iters: int = 0,
   smooth_pre_sliced: bool = False,
+  nvfp4_residual_scale_search: str = "default",
 ) -> SVDQW4A4Linear | dict[str, torch.Tensor]:
   """Quantize a linear layer from an explicitly resolved runtime smooth vector.
 
@@ -1241,12 +1329,17 @@ def _quantize_from_smooth_scale(
   number of groups before smoothing, low-rank decomposition and group scale computation (zeros for
   the weight, ones for the smooth vectors), matching the runtime K padding; it produces the same
   packed tensors as an explicitly zero-padded group-aligned weight.
+
+  `nvfp4_residual_scale_search` selects the offline NVFP4 residual block-scale search (`"default"`
+  keeps the original round-to-nearest scales; `"4o6"` searches per-16 M=6/M=4 E4M3 scales by
+  local MSE) and is ignored for INT4 residuals.
   """
 
   if _normalize_svdq_precision(precision) in ("w1a4", "w2a4", "w3a4"):
     raise ValueError("Packed W1/W2/W3 must use quantize_svdq_wNaN, not the W4A4 quantizer.")
   if not isinstance(linear, nn.Linear):
     raise TypeError(f"Expected nn.Linear, got {type(linear)}.")
+  scale_search = _resolve_nvfp4_residual_scale_search(nvfp4_residual_scale_search)
 
   device = torch.device(device or linear.weight.device)
   torch_dtype = _normalize_dtype(torch_dtype, device)
@@ -1315,6 +1408,7 @@ def _quantize_from_smooth_scale(
     calibrate_precision=calibrate_precision,
     math_dtype=math_dtype,
     torch_dtype=torch_dtype,
+    scale_search=scale_search,
   )
   scale_kwargs = {
     "math_dtype": math_dtype,
@@ -1325,6 +1419,7 @@ def _quantize_from_smooth_scale(
   if _normalize_svdq_precision(precision) == "nvfp4":
     channel_scales, group_scales = _compute_nvfp4_channel_and_group_scales(
       residual,
+      scale_search=scale_search,
       **scale_kwargs,
     )
   else:
@@ -1443,6 +1538,7 @@ def _quantize_from_activation_span(
   svd_refine_iters: int = 0,
   colwise_tp_group: dist.ProcessGroup | None = None,
   precomputed_weight_span: torch.Tensor | None = None,
+  nvfp4_residual_scale_search: str = "default",
 ) -> SVDQW4A4Linear | dict[str, torch.Tensor]:
   """Quantize a linear layer from either PTQ activation spans or DQ mode.
 
@@ -1484,6 +1580,9 @@ def _quantize_from_activation_span(
     shards; the weight span is MAX-reduced over it so every rank derives the same smooth factor.
   :param precomputed_weight_span: Optional already-reduced weight span that replaces the local
     span computation and its collective.
+  :param nvfp4_residual_scale_search: NVFP4 residual block-scale packing search; `"default"` keeps
+    the original round-to-nearest scales and `"4o6"` searches per-16 M=6/M=4 E4M3 scales by local
+    MSE. Ignored for other weight formats.
   :returns: Either a ready-to-load SVDQ module state dict or an instantiated
     `SVDQW4A4Linear`.
   """
@@ -1547,6 +1646,7 @@ def _quantize_from_activation_span(
     svd_refine_iters=svd_refine_iters,
     tp_info=tp_info,
     smooth_pre_sliced=tp_info is not None and tp_info.is_rowwise,
+    nvfp4_residual_scale_search=nvfp4_residual_scale_search,
   )
 
 
@@ -1567,6 +1667,7 @@ def _quantize_svdq_w4a4_layer(
   activation_buffer_flush_sample_count: int | None = 1,
   activation_buffer_flush_cpu_bytes: int | None = None,
   svd_refine_iters: int = 0,
+  nvfp4_residual_scale_search: str = "default",
 ) -> SVDQW4A4Linear | dict[str, torch.Tensor]:
   """Quantize a float `nn.Linear` into the cache-dit SVDQ W4A4 format.
 
@@ -1594,6 +1695,9 @@ def _quantize_svdq_w4a4_layer(
     merge when `streaming=True`.
   :param svd_refine_iters: Number of alternating SVD refinement rounds applied to the
     low-rank/residual split. `0` (the default) keeps the original one-shot SVD.
+  :param nvfp4_residual_scale_search: NVFP4 residual block-scale packing search; `"default"` keeps
+    the original round-to-nearest scales and `"4o6"` searches per-16 M=6/M=4 E4M3 scales by local
+    MSE. Ignored for other weight formats.
 
   :returns: Either a quantized `SVDQW4A4Linear` module or the corresponding module
   `state_dict`, depending on `return_state_dict`.
@@ -1651,4 +1755,5 @@ def _quantize_svdq_w4a4_layer(
     return_state_dict=return_state_dict,
     calibrate_precision=calibrate_precision,
     svd_refine_iters=svd_refine_iters,
+    nvfp4_residual_scale_search=nvfp4_residual_scale_search,
   )
