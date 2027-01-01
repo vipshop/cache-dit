@@ -1079,3 +1079,55 @@ def test_quantize_config_expand_legal_overrides_keep_values(monkeypatch):
   assert text_encoder.calibrate_fn is calibrate_fn
   assert text_encoder.fp4_kwargs is None
   assert text_encoder.component_quant_types() == {"text_encoder": "float8_per_row"}
+
+
+def test_qk07_sp_nvfp4_tp2_gate_and_spec():
+  from cache_dit.kernels import gc_tp as gc_tp_mod
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp4.linear import NVFP4WeightOnlyLinear
+
+  for collective in ("reduce_scatter", "all_gather"):
+    assert gc_tp_mod._validate_gc_tp_spec(1024, 1024, "nvfp4", collective, 2,
+                                          allow_unit=False) is None
+    assert gc_tp_mod._validate_gc_tp_spec(1024, 1024, "nvfp4", collective, 4,
+                                          allow_unit=False) is not None
+    assert gc_tp_mod._validate_gc_tp_spec(1024, 1024, "nvfp4", collective, 8,
+                                          allow_unit=False) is not None
+    assert gc_tp_mod._validate_gc_tp_spec(1024, 384, "nvfp4", collective, 2,
+                                          allow_unit=False) is not None
+  nv = NVFP4Linear(128, 128, bias=False)
+  for collective in ("all_reduce", "reduce_scatter", "all_gather"):
+    spec = nv.tp_overlap_spec(collective)
+    assert spec is not None and spec.mode == "nvfp4" and spec.collective == collective
+    assert (spec.n_pad, spec.k_pad) == (128, 256)
+  assert NVFP4WeightOnlyLinear(128, 128, bias=False).tp_overlap_spec("all_gather") is None
+
+
+def test_qk07_sp_nvfp4_rs_row_plans():
+  from cache_dit.kernels import gc_tp as gc_tp_mod
+
+  cap = 12 << 20
+  for m in (2, 129, 4273):
+    for batch_size in (1, 2):
+      local0, peer0 = gc_tp_mod._rs_row_plans("nvfp4",
+                                              m,
+                                              2048,
+                                              1024,
+                                              2,
+                                              0,
+                                              None,
+                                              cap,
+                                              batch_size=batch_size)
+      local1, peer1 = gc_tp_mod._rs_row_plans("nvfp4",
+                                              m,
+                                              2048,
+                                              1024,
+                                              2,
+                                              1,
+                                              None,
+                                              cap,
+                                              batch_size=batch_size)
+      assert local0 == peer1 and peer0 == local1
+      m0, m1 = (m + 1) // 2, m // 2
+      assert sum(local0) == batch_size * m0 and sum(peer0) == batch_size * m1
+      assert all(r % 128 == 0 for r in local0[:-1]) and all(r % 128 == 0 for r in peer0[:-1])
