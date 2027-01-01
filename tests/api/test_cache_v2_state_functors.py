@@ -1232,3 +1232,54 @@ print("SUB_OK", steps)
     rows = json.load(handle)
   assert {row["name"] for row in rows} == {"proj_in", "proj_out"}
   assert all(row["n"] == 3 * 8 * 10 for row in rows)
+
+
+def test_layerwise_reap_completed_transfers_scans_pending_only() -> None:
+  from cache_dit.offload.layerwise import LayerwiseOffloadHandle
+  from cache_dit.offload.layerwise import _LayerwiseTarget
+
+  handle = object.__new__(LayerwiseOffloadHandle)
+  handle.targets = [
+    _LayerwiseTarget(name=f"t{index}", module=torch.nn.Identity(), index=index)
+    for index in range(8)
+  ]
+  handle._init_runtime_bookkeeping()
+  assert set(handle._targets_by_index) == set(range(8))
+  for index, target in enumerate(handle.targets):
+    assert handle._targets_by_index[index] is target
+  onload_seen: list[int] = []
+  offload_seen: list[int] = []
+  handle._reap_completed_onload = lambda target: onload_seen.append(target.index)
+  handle._reap_completed_offload = lambda target: offload_seen.append(target.index)
+  handle._pending_onload_targets.update({2, 5})
+  handle._pending_offload_targets.add(7)
+  handle._reap_completed_transfers()
+  assert sorted(onload_seen) == [2, 5]
+  assert offload_seen == [7]
+
+
+def test_layerwise_reap_skips_consumed_pending_target_events() -> None:
+  from cache_dit.offload.layerwise import LayerwiseOffloadHandle
+  from cache_dit.offload.layerwise import _LayerwiseTarget
+
+  class _Event:
+
+    def __init__(self) -> None:
+      self.queries = 0
+
+    def query(self) -> bool:
+      self.queries += 1
+      return True
+
+  handle = object.__new__(LayerwiseOffloadHandle)
+  target = _LayerwiseTarget(name="t", module=torch.nn.Identity(), index=0)
+  handle.targets = [target]
+  handle._init_runtime_bookkeeping()
+  event = _Event()
+  target.pending_onload_event = event
+  calls: list[int] = []
+  handle._reap_completed_onload = lambda item: calls.append(item.index)
+  handle._reap_completed_offload = lambda item: calls.append(item.index)
+  handle._reap_completed_transfers()
+  assert calls == []
+  assert event.queries == 0
