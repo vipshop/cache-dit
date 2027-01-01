@@ -226,3 +226,74 @@ def test_planner_dispatch_and_wan_vace_cp_plan_contract():
   out_spec = plan["proj_out"]
   assert isinstance(out_spec, _ContextParallelOutput)
   assert (out_spec.gather_dim, out_spec.expected_dims) == (1, 3)
+
+
+def test_explain_quant_plan_reports_native_plan_without_mutating(monkeypatch):
+  import json
+
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.plan_report import explain_quantize_plan
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+
+  class _Block(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.attn = torch.nn.Linear(16, 16)
+
+  class _Toy(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.modulation = torch.nn.Linear(16, 16)
+      self.blocks = torch.nn.ModuleList([_Block(), _Block()])
+
+  model = _Toy().to(torch.bfloat16)
+  before = [(name, type(module).__name__) for name, module in model.named_modules()]
+  config = QuantizeConfig(
+    backend="cache_dit",
+    quant_type="nvfp4",
+    regional_quantize=False,
+    exclude_layers=["mod"],
+    precision_plan={
+      "attn": "float8_per_row",
+      "missing": "float8_per_block"
+    },
+  )
+  report = explain_quantize_plan(model, config)
+  assert report["scope"] == "mixed"
+  assert report["quantized_by_type"]["float8_per_row"]["layers"] == [
+    "blocks.0.attn", "blocks.1.attn"
+  ]
+  assert report["zero_match_patterns"] == ["missing"]
+  assert report["excluded_layers_count"] == 1
+  assert report["patterns"]["attn"]["matched_effective"] == 2
+  for pattern in report["patterns"].values():
+    assert pattern["matched_total"] == (pattern["matched_effective"] +
+                                        pattern["matched_but_excluded"] +
+                                        pattern["matched_but_filtered"] +
+                                        pattern["matched_but_overridden"] +
+                                        pattern["matched_but_unsupported"])
+  assert [(name, type(module).__name__) for name, module in model.named_modules()] == before
+  assert not hasattr(model, "_is_quantized")
+  json.dumps(report)
+
+
+def test_explain_quant_plan_cli_flag_requires_quantize_config():
+  from cache_dit.cli.entrypoint import get_base_args, maybe_postprocess_args
+
+  parser = get_base_args(parse=False)
+  assert parser.parse_args([]).explain_quant_plan is False
+  assert parser.parse_args(["--explain-quant-plan"]).explain_quant_plan is True
+  assert "--explain-quant-plan" in parser.format_help()
+  with pytest.raises(ValueError, match="--explain-quant-plan requires --quantize-config"):
+    maybe_postprocess_args(parser.parse_args(["--explain-quant-plan"]))
+  args = maybe_postprocess_args(
+    parser.parse_args([
+      "--quantize-config", "nvfp4,cache_dit,precision_plan=attn:float8_per_row",
+      "--explain-quant-plan"
+    ]))
+  assert args.explain_quant_plan is True
+  assert args.quantize is True
