@@ -222,7 +222,7 @@ class Magi2BaseGroupedLinear(_BaseFP32GuardMixin, Magi2GroupedLinear):
         continue
       w = weight[index].t()
       if reduce and rows.dtype != out.dtype:
-        if current_platform.supports_mixed_dtype_mm():
+        if rows.is_cuda and current_platform.supports_mixed_dtype_mm():
           torch.mm(rows, w, out_dtype=torch.float32, out=out_rows)
         else:
           torch.mm(rows.float(), w.float(), out=out_rows)
