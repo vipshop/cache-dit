@@ -297,3 +297,38 @@ def test_explain_quant_plan_cli_flag_requires_quantize_config():
     ]))
   assert args.explain_quant_plan is True
   assert args.quantize is True
+
+
+def _assert_metrics_cv2_extra(extras):
+  metrics_deps = list(extras["metrics"])
+  assert "opencv-python-headless" in metrics_deps
+  assert "opencv-python" not in metrics_deps
+  assert "opencv-contrib-python" not in metrics_deps
+
+
+def _project_optional_dependencies():
+  import tomllib
+  from pathlib import Path
+
+  pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+  return tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["optional-dependencies"]
+
+
+def test_metrics_extra_declares_headless_opencv():
+  from pathlib import Path
+
+  _assert_metrics_cv2_extra(_project_optional_dependencies())
+  metrics_source = (Path(__file__).resolve().parents[2] / "src" / "cache_dit" / "metrics" /
+                    "metrics.py").read_text(encoding="utf-8")
+  assert "cv2" in metrics_source
+
+
+def test_metrics_cv2_extra_guard_rejects_missing_headless_opencv():
+  import copy
+
+  extras = _project_optional_dependencies()
+  _assert_metrics_cv2_extra(extras)
+  mutated = copy.deepcopy(extras)
+  mutated["metrics"] = [dep for dep in mutated["metrics"] if dep != "opencv-python-headless"]
+  with pytest.raises(AssertionError):
+    _assert_metrics_cv2_extra(mutated)
