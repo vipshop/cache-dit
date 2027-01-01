@@ -304,13 +304,19 @@ Then, apply the quantization config from yaml.
 
 `quantize_config` keys must be `QuantizeConfig` field names. Unknown keys (including typos such as
 `precision_plans` or `exclude_layer`) raise a `ValueError` during `load_configs` instead of being
-silently ignored. Keys whose YAML value is `null` fall back to the `QuantizeConfig` default.
+silently ignored. A single field whose YAML value is `null` falls back to the `QuantizeConfig`
+default for that field; when the whole `quantize_config` section is `null` or missing,
+`load_quantize_config` / `load_configs` return `quantize_config=None` (quantization stays
+disabled).
 
 `precision_plan` accepts either a mapping or a string written as `pattern1:type1+pattern2:type2`
 (use `+` between pairs, not `,`), and `auto_precision` accepts either a mapping or a string written
 as `key=value` options joined with `+` (YAML accepts the `fixed_role` and `replay` policies; other
 policies require the Python API). Both string forms are parsed with the same casters as
-`--quantize-config`:
+`--quantize-config`. If `auto_precision` (as a string or a mapping) uses a relative `plan_path`
+such as `./plan.json`, `load_configs` stores it unchanged and replay reads it relative to the
+current working directory of the process, not the YAML file's directory; prefer an absolute path or
+ensure the process cwd is the intended base directory.
 
 ```yaml
 quantize_config:
