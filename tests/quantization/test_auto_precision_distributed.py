@@ -1270,6 +1270,7 @@ def _worker_legacy_dtensor(rank: int, out_dir: Path) -> dict:
     legit = json.loads(json.dumps(plan))
     legit["low_layers"].pop("qkv.to_q")
     legit["high_layers"]["qkv.to_q"] = "bf16"
+    legit.pop("report", None)
     legit_path = out_dir / "legacy_bf16_plan.json"
     if rank == 0:
       legit_path.write_text(json.dumps(legit, sort_keys=True), encoding="utf-8")
