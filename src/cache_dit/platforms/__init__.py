@@ -1,15 +1,6 @@
-# torchada must be imported before Torch ecosystem modules capture CUDA symbols.
-# Keep this lazy so CPU and CUDA installations do not require torchada.
+import torch
 import importlib
 from typing import TYPE_CHECKING
-
-try:
-  import torchada  # noqa: F401
-except ImportError:
-  torchada = None
-
-import torch
-
 from .platform import (  # noqa: F401
   BasePlatform, CudaPlatform, CpuPlatform, MusaPlatform, NPUPlatform, is_cuda_alike_device,
 )
@@ -31,10 +22,8 @@ def resolve_current_platform_cls_qualname() -> str:
     return "cache_dit.platforms.platform.CudaPlatform"
   if (hasattr(torch.version, "musa") and torch.version.musa is not None
       and torch.musa.is_available()):
-    # Re-import through the normal import hook so embedders and tests that
-    # intentionally hide torchada receive the safe CPU fallback.
     try:
-      import torchada as _torchada  # noqa: F401
+      import torchada  # noqa: F401
     except ImportError:
       return "cache_dit.platforms.platform.CpuPlatform"
 
