@@ -784,8 +784,8 @@ def _enable_cache_impl(
     context_kwargs["params_modifiers"] = params_modifiers
 
   if quantize_config is not None:
-    assert isinstance(quantize_config,
-                      QuantizeConfig), "quantize_config should be of type QuantizeConfig."
+    if not isinstance(quantize_config, QuantizeConfig):
+      raise TypeError("quantize_config should be of type QuantizeConfig.")
 
   if cfg_parallel:
     parallelism_config._maybe_init_cfg_meshes()
@@ -1074,21 +1074,39 @@ def _enable_cache_impl(
       # configs with single component.
       if pipe is not None:
         expanded_quantize_configs = QuantizeConfig.expand_configs(quantize_config)
+        requested_components = []
+        missing_components = []
+        resolved_components = []
         for config in expanded_quantize_configs:
           components_to_quantize = config.components_to_quantize
-          components = parse_extra_modules(pipe, components_to_quantize)
-          assert len(components) == len(components_to_quantize), (
-            f"Some components in quantize_config.components_to_quantize: "
-            f"{components_to_quantize} are not found in the pipeline, please check the "
-            f"component names or directly pass the actual modules in components_to_quantize.")
-          for component, name in zip(components, components_to_quantize):
+          requested_components.extend(components_to_quantize)
+          for requested in components_to_quantize:
+            # Resolve each component by its own name instead of relying on positional
+            # pairing, so a missing component can never shift later entries.
+            components = parse_extra_modules(pipe, [requested])
+            if len(components) != 1:
+              if requested not in missing_components:
+                missing_components.append(requested)
+              continue
+            component = components[0]
             # The text_encoder module maybe overridden by parse_extra_modules,
             # so we will try to get the actual module name from the patched
             # _actual_module_name attribute if exists.
-            name = getattr(component, "_actual_module_name", name)
-            # Enable quantization for the specified component inplace
-            quantized_component = _quantize_module(component, config)
-            setattr(pipe, name, quantized_component)
+            name = getattr(component, "_actual_module_name", requested)
+            resolved_components.append((component, name, config))
+        if missing_components:
+          pipe_attrs = getattr(pipe, "__dict__", {})
+          available_components = sorted(attr for attr, value in pipe_attrs.items()
+                                        if isinstance(value, torch.nn.Module))
+          raise ValueError(
+            f"Some components in quantize_config.components_to_quantize: "
+            f"{requested_components} are not found in the pipeline: {missing_components}. "
+            f"Available components: {available_components}. Please check the component names "
+            f"or directly pass the actual modules in components_to_quantize.")
+        for component, name, config in resolved_components:
+          # Enable quantization for the specified component inplace
+          quantized_component = _quantize_module(component, config)
+          setattr(pipe, name, quantized_component)
 
   if getattr(parallelism_config, "tp_overlap", False):
     from ..distributed.tensor_parallel.sharding import is_tp_device_move_deferred
