@@ -376,3 +376,39 @@ def test_precision_plan_glob_cli_config_parse(monkeypatch):
         "float8_per_row,cache_dit,precision_plan==attn\\.(to_q|to_v)+x:float8_per_row"
       ]))
     build_quantize_config(args)
+
+
+def test_gc_tp_tp4_nvfp4_spec_gate():
+  from cache_dit.distributed.config import ParallelismConfig
+  from cache_dit.kernels import gc_tp as gc_tp_mod
+
+  cfg = ParallelismConfig(tp_size=4, tp_overlap=True)
+  assert cfg.tp_size == 4 and cfg.tp_overlap and cfg.strify() == "TP4_TPOV"
+  for tp_size in (2, 4, 8):
+    assert gc_tp_mod._validate_gc_tp_spec(3072,
+                                          512,
+                                          "nvfp4",
+                                          "all_reduce",
+                                          tp_size,
+                                          allow_unit=False) is None
+  assert gc_tp_mod._validate_gc_tp_spec(3072, 512, "nvfp4", "all_reduce", 3,
+                                        allow_unit=False) is not None
+  for collective in ("reduce_scatter", "all_gather"):
+    assert gc_tp_mod._validate_gc_tp_spec(3072, 512, "nvfp4", collective, 4,
+                                          allow_unit=False) is not None
+  assert gc_tp_mod._validate_gc_tp_spec(3072, 384, "nvfp4", "all_reduce", 4,
+                                        allow_unit=False) is not None
+  assert gc_tp_mod._validate_gc_tp_spec(3100, 512, "nvfp4", "all_reduce", 4,
+                                        allow_unit=False) is not None
+
+
+def test_gc_tp_tp4_nvfp4_row_schedule_128_aligned():
+  from cache_dit.kernels import gc_tp as gc_tp_mod
+
+  cap = 8 << 20
+  for n_pad in (3072, 12288):
+    for m in (1, 127, 128, 513, 4096, 9217):
+      rows = gc_tp_mod._select_row_counts("nvfp4", m, n_pad, None, tp_size=4, capacity_bytes=cap)
+      assert sum(rows) == m and all(r > 0 for r in rows)
+      assert all(r % 128 == 0 for r in rows[:-1])
+      assert all(r * n_pad * 2 <= cap for r in rows)

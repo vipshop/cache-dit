@@ -721,8 +721,8 @@ class Plan {
                  const at::Tensor& out) const {
     TORCH_CHECK(collective_ == kCollectiveAllReduce && mode_ == kModeNvfp4,
                 "Expected an NVFP4 AllReduce plan");
-    TORCH_CHECK(workspace_->use_ce_tp2() || workspace_->use_ce_tp8(),
-                "NVFP4 overlap requires a TP2 or TP8 Copy Engine workspace");
+    TORCH_CHECK(workspace_->use_ce_tp2() || workspace_->use_ce_tp4() || workspace_->use_ce_tp8(),
+                "NVFP4 overlap requires a TP2, TP4 or TP8 Copy Engine workspace");
     TORCH_CHECK(qx.sizes() == at::IntArrayRef({m_, k_ / 2}) &&
                   w.sizes() == at::IntArrayRef({n_, k_ / 2}) &&
                   out.sizes() == at::IntArrayRef({m_, n_}),
