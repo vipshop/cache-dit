@@ -3613,3 +3613,112 @@ def test_v2_suspension_depth_underflow_raises_runtime_error():
     assert local.depth == -1
   finally:
     cache_dit.disable_cache(adapter)
+
+
+def test_v2_late_stack2_finish_error_rolls_back_stack1_atomically():
+  """When stack 2 fails inside finish() after stack 1 already finished, stack 1 must roll back too."""
+  from cache_dit.caching.cache_contexts.calibrators import TaylorSeerCalibratorConfig
+
+  class _DualStackBlock(nn.Module):
+
+    def __init__(self, idx, stack):
+      super().__init__()
+      self.idx = idx
+      g = torch.Generator().manual_seed(100 * stack + idx)
+      self.w = nn.Parameter(torch.randn(16, generator=g) * 0.2)
+      self.b = nn.Parameter(torch.randn(16, generator=g) * 0.2)
+
+    def forward(self, hidden_states, encoder_hidden_states=None, timestep=None):
+      t = float(timestep.mean()) if torch.is_tensor(timestep) else 0.0
+      cond = encoder_hidden_states.mean(dim=1, keepdim=True)
+      h = hidden_states + 0.35 * torch.tanh(hidden_states * 0.7 + self.w + cond) + self.b * 0.1 + 0.02 * t
+      return h, encoder_hidden_states * 0.99
+
+  class _DualStackModel(nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.transformer_blocks = nn.ModuleList([_DualStackBlock(i, 0) for i in range(10)])
+      self.single_transformer_blocks = nn.ModuleList([_DualStackBlock(i, 1) for i in range(10)])
+
+    def forward(self, hidden_states, encoder_hidden_states=None, timestep=None,
+                early_exit_stack2=False):
+      h, e = hidden_states, encoder_hidden_states
+      for b in self.transformer_blocks:
+        h, e = b(hidden_states=h, encoder_hidden_states=e, timestep=timestep)
+      for i, b in enumerate(self.single_transformer_blocks):
+        h, e = b(hidden_states=h, encoder_hidden_states=e, timestep=timestep)
+        if i == 1 and early_exit_stack2:
+          break
+      return h
+
+  def _enable(m):
+    cfg = DBCacheConfig(mode="v2", Fn_compute_blocks=2, Bn_compute_blocks=1,
+                        max_warmup_steps=1, residual_diff_threshold=0.4,
+                        max_cached_steps=-1, max_continuous_cached_steps=-1,
+                        enable_separate_cfg=True, num_inference_steps=None)
+    adapter = BlockAdapter(
+      transformer=m,
+      blocks=[m.transformer_blocks, m.single_transformer_blocks],
+      blocks_name=["transformer_blocks", "single_transformer_blocks"],
+      forward_pattern=[ForwardPattern.Pattern_0, ForwardPattern.Pattern_0],
+    )
+    cache_dit.enable_cache(adapter,
+                           cache_config=cfg,
+                           calibrator_config=TaylorSeerCalibratorConfig(taylorseer_order=1))
+    return adapter
+
+  def _make():
+    torch.manual_seed(0)
+    m = _DualStackModel()
+    return m, _enable(m)
+
+  base_h = torch.randn(2, 12, 16, generator=torch.Generator().manual_seed(42)) * 0.5
+  ec = torch.randn(2, 12, 16, generator=torch.Generator().manual_seed(43)) * 0.3 + 3.0
+  eu = torch.randn(2, 12, 16, generator=torch.Generator().manual_seed(44)) * 0.3 - 3.0
+
+  def _pair(k):
+    h = base_h * (1.0 - 0.03 * k)
+    t = torch.tensor([10.0 - 0.5 * k])
+    return [(h, ec, t), (h, eu, t)]
+
+  m_bug, ad_bug = _make()
+  m_ref, ad_ref = _make()
+  try:
+    # Warm up so uncond branch becomes cacheable.
+    for k in range(4):
+      for h, e, t in _pair(k):
+        with torch.no_grad():
+          m_bug(h, e, t)
+          m_ref(h, e, t)
+
+    # On the failing pass: stack 1 completes finish(); stack 2 breaks right after Fn (index 1)
+    # on a cache hit so no tail block runs and finish() raises after stack 1 committed.
+    h_fail = base_h * 0.87
+    t_fail = torch.tensor([8.0])
+    with torch.no_grad():
+      m_bug(h_fail, ec, t_fail)
+      m_ref(h_fail, ec, t_fail)
+      with pytest.raises(RuntimeError) as exc_info:
+        m_bug(h_fail, eu, t_fail, early_exit_stack2=True)
+    assert "cache hit" in str(exc_info.value) or "reconstructed Mn output" in str(exc_info.value), (
+      f"unexpected error: {exc_info.value}")
+
+    assert all(c.cursor.active is False and c._pass_snapshot is None
+               for c in m_bug._cache_dit_v2_installer.coordinators)
+    ctxs_bug = [m_bug._context_manager.get_context(n) for n in m_bug._context_names]
+    ctxs_ref = [m_ref._context_manager.get_context(n) for n in m_ref._context_names]
+    assert ctxs_bug[0].transformer_executed_steps == ctxs_bug[1].transformer_executed_steps
+
+    # Subsequent clean passes must stay bit-identical to a reference that never saw the failed pass.
+    for k in range(5, 11):
+      for h, e, t in _pair(k):
+        with torch.no_grad():
+          out_bug = m_bug(h, e, t)
+          out_ref = m_ref(h, e, t)
+        assert ctxs_bug[0].is_separate_cfg_step() == ctxs_bug[1].is_separate_cfg_step()
+        assert torch.equal(out_bug, out_ref), (
+          f"divergence {(out_bug - out_ref).abs().max().item()} on pass {k}")
+  finally:
+    cache_dit.disable_cache(ad_bug)
+    cache_dit.disable_cache(ad_ref)

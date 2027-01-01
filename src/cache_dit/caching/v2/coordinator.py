@@ -89,6 +89,7 @@ class BlockCoordinator:
     self.auto_switch_inputs = tuple(auto_switch_inputs or ())
     self._warned_auto_switch = False
     self._pass_snapshot = None
+    self._pass_coordinator_state = None
     self.total_dispatch_calls = 0
     self.total_compute_calls = 0
     self.total_decision_calls = 0
@@ -319,21 +320,27 @@ class BlockCoordinator:
       return "the first cached pass for this prefix-KV state must refresh residual buffers"
     return None
 
-  def abort_pass(self) -> None:
+  def abort_pass(self, *, rollback_committed: bool = False) -> None:
     """Roll back context state recorded for an unfinished or failed pass, if any.
 
     Idempotent; safe to call when no pass is open. Physical cumulative scheduling counters
-    (`total_*`) are intentionally left untouched. When a pass was actually open, its uncommitted
+    (`total_*`) are intentionally left untouched. When a pass was actually open (or
+    `rollback_committed=True` after a sibling stack's `finish()` failed), its uncommitted
     inferred CFG cadence tracking state is also reset and the next run treated as post-gap.
     """
     was_open = self.cursor.active
     token = self._pass_snapshot
+    coordinator_state = self._pass_coordinator_state
     self._pass_snapshot = None
+    self._pass_coordinator_state = None
     self.cursor.active = False
-    if was_open:
+    if was_open or rollback_committed:
       self._cfg_cadence_state = None
       self._cfg_cadence_after_gap = True
-    rollback_token_quietly(token)
+      if coordinator_state is not None:
+        (self._kv_extracted, self._kv_cache_ref,
+         self._kv_needs_refresh, self._last_kv_mode) = coordinator_state
+      rollback_token_quietly(token)
 
   def begin(self, inputs: dict) -> None:
     """Start a transformer pass and validate its model-level cache contract."""
@@ -424,6 +431,12 @@ class BlockCoordinator:
         snap = snapshot_pass_state(context)
         if snap is not None:
           self._pass_snapshot = (context, snap)
+        self._pass_coordinator_state = (
+          self._kv_extracted,
+          self._kv_cache_ref,
+          self._kv_needs_refresh,
+          self._last_kv_mode,
+        )
       if reasons and not preserve_history:
         self._clear_residual_history()
       if reasons:
@@ -926,7 +939,7 @@ class BlockCoordinator:
       return
     if cursor.calls == 0:
       cursor.active = False
-      self._pass_snapshot = None
+      # Keep _pass_snapshot until the installer closes all stacks (or the next begin/abort).
       self._cfg_cadence_state = None
       self._cfg_cadence_after_gap = True
       return
@@ -955,7 +968,8 @@ class BlockCoordinator:
       self._last_kv_mode = cursor.metadata.get("kv_mode")
     cursor.phase = "done"
     cursor.active = False
-    self._pass_snapshot = None
+    # Keep _pass_snapshot open so a sibling stack's failing finish() can roll back this
+    # already-finished stack too; the installer releases all snapshots once every stack commits.
     for name in ("original_hidden", "original_encoder", "fn_hidden", "fn_encoder", "last_hidden",
                  "last_encoder", "skip_hidden", "skip_encoder"):
       setattr(cursor, name, None)
