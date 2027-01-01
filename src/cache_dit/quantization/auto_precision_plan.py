@@ -312,6 +312,38 @@ def validate_auto_precision_plan_data(plan: Mapping[str, Any]) -> dict[str, Any]
   return _validate_schema(plan)
 
 
+def _validate_plan_execution(config: Any, plan: Mapping[str, Any]) -> None:
+  """Bind the fused-MLP switches recorded by an exact plan to the replay config.
+
+  ``policy="fixed_role"`` and ``policy="observer"`` plans record the fused MLP switches in
+  ``report["execution"]``. A replay whose config disagrees would silently change which layers
+  run through fused forward passes, so it is rejected here. Gradient plans never record
+  ``execution`` and legacy plans without the key keep their previous replay behaviour.
+
+  :param config: Quantization config that replays the plan.
+  :param plan: Exact plan, possibly with an embedded report.
+  :raises ValueError: When ``report["execution"]`` is malformed or disagrees with ``config``.
+  """
+
+  report = plan.get("report")
+  if not isinstance(report, Mapping) or "execution" not in report:
+    return
+  execution = report["execution"]
+  if (not isinstance(execution, Mapping) or set(execution) != {"fp8_fused_mlp", "fp4_fused_mlp"}
+      or any(not isinstance(execution[key], bool) for key in execution)):
+    raise ValueError("Auto-precision plan report execution must be an object with exactly the "
+                     "boolean fp8_fused_mlp and fp4_fused_mlp fields.")
+  planned_fp8 = execution["fp8_fused_mlp"]
+  planned_fp4 = execution["fp4_fused_mlp"]
+  config_fp8 = bool(getattr(config, "fp8_fused_mlp", False))
+  config_fp4 = bool(getattr(config, "fp4_fused_mlp", False))
+  if planned_fp8 != config_fp8 or planned_fp4 != config_fp4:
+    raise ValueError(
+      f"Auto-precision plan execution mismatch: plan was generated with "
+      f"fp8_fused_mlp={planned_fp8}, fp4_fused_mlp={planned_fp4}; the replay config uses "
+      f"fp8_fused_mlp={config_fp8}, fp4_fused_mlp={config_fp4}. replay with matching flags.")
+
+
 def _validate_plan_binding(module: nn.Module, config: Any, plan: Mapping[str, Any],
                            topology: Mapping[str, Any] | None) -> dict[str, Any]:
   if getattr(module, "_is_quantized", False):
@@ -341,6 +373,7 @@ def _validate_plan_binding(module: nn.Module, config: Any, plan: Mapping[str, An
   from .auto_precision import _validate_plan_report_for_replay
 
   _validate_plan_report_for_replay(resolved)
+  _validate_plan_execution(config, resolved)
   return resolved
 
 
