@@ -23,6 +23,29 @@ __all__ = [
 ]
 
 
+def _drop_stale_auto_precision_provenance(transformer: torch.nn.Module) -> None:
+  """Drop exact auto-precision provenance invalidated by runtime TP re-sharding.
+
+  The exact plan records the layer geometry, parallelism topology and sharding metadata captured
+  when it was generated. Runtime TP re-sharding changes that topology, so keeping the snapshot would
+  let a later checkpoint store an outdated plan that no longer describes the sharded module.
+  Removing the provenance lets the checkpoint save cleanly without the stale plan.
+
+  :param transformer: Module whose native FP8/NVFP4 layers were just re-sharded.
+  """
+
+  dropped = []
+  for attr in ("_auto_precision_plan", "_auto_precision_result"):
+    if getattr(transformer, attr, None) is not None:
+      delattr(transformer, attr)
+      dropped.append(attr)
+  if dropped:
+    logger.info(
+      "Runtime TP re-sharding invalidated the exact auto-precision plan; dropped stale "
+      "provenance %s from %s. Save the checkpoint without the outdated plan.", dropped,
+      transformer.__class__.__name__)
+
+
 class ContextParallelismPlanner:
 
   def apply(
@@ -239,6 +262,7 @@ class TensorParallelismPlanner:
       from ...quantization.shard import requantize_native_shards
 
       requantize_native_shards(transformer)
+      _drop_stale_auto_precision_provenance(transformer)
 
     return self._sync_normalization_record(transformer)
 
@@ -335,6 +359,7 @@ class TensorParallelismPlanner:
       from ...quantization.native_shard import requantize_native_shards
 
       requantize_native_shards(transformer)
+      _drop_stale_auto_precision_provenance(transformer)
     return transformer
 
   @staticmethod
