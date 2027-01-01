@@ -156,3 +156,14 @@ def test_musa_layerwise_cpu_offload_prefetches_and_runs():
   assert observed_next_devices == ["musa"]
   assert output.device.type == "musa"
   assert bool(torch.isfinite(output).all().item())
+
+
+def test_cuda_alike_device_routing_without_hardware(monkeypatch):
+  """The routing helper must classify CUDA-alike devices without a GPU."""
+  from cache_dit.platforms import is_cuda_alike_device
+
+  assert is_cuda_alike_device("cuda") is True
+  assert is_cuda_alike_device("musa") is True
+  assert is_cuda_alike_device("cpu") is False
+  assert is_cuda_alike_device("cuda:0") is True
+  assert is_cuda_alike_device("musa:0") is True

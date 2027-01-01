@@ -14,6 +14,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ....platforms import current_platform, is_cuda_alike_device
 from .common_layers import Magi2GroupedLinear
 from .parallel import Magi2ParallelGroup, get_magi2_tp_group
 
@@ -221,7 +222,7 @@ class Magi2BaseGroupedLinear(_BaseFP32GuardMixin, Magi2GroupedLinear):
         continue
       w = weight[index].t()
       if reduce and rows.dtype != out.dtype:
-        if rows.is_cuda:
+        if is_cuda_alike_device(rows):
           torch.mm(rows, w, out_dtype=torch.float32, out=out_rows)
         else:
           torch.mm(rows.float(), w.float(), out=out_rows)
@@ -1131,7 +1132,8 @@ class Magi2BasePostAdapter(_BaseFP32GuardMixin, nn.Module):
       rows, target = inputs[kind], indices[kind]
       weight = linear.weight.float()
       chunk = rows.shape[0]
-      if rows.is_cuda and torch.cuda.get_device_properties(rows.device).total_memory < (200 << 30):
+      if (is_cuda_alike_device(rows)
+          and current_platform.get_device_properties(rows.device).total_memory < (200 << 30)):
         chunk = _POST_ADAPTER_ROW_CHUNK
       for start in range(0, rows.shape[0], chunk):
         stop = min(rows.shape[0], start + chunk)

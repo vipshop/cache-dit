@@ -24,6 +24,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ....platforms import current_platform, is_cuda_alike_device
 from .parallel import Magi2ParallelGroup, ep_dispatch, ep_undispatch, get_magi2_ep_group
 
 __all__ = [
@@ -920,8 +921,8 @@ def varlen_attention_with_sink(
   :returns: ``[tokens, heads, head_dim]`` attention output.
   """
 
-  if _flash_attn_varlen_func is not None and q.dtype in (torch.float16,
-                                                         torch.bfloat16) and q.is_cuda:
+  if (_flash_attn_varlen_func is not None and current_platform.supports_flash_attention()
+      and q.dtype in (torch.float16, torch.bfloat16) and is_cuda_alike_device(q)):
     if max_seqlen_q is None:
       max_seqlen_q = int(torch.diff(cu_seqlens_q).max().item()) if cu_seqlens_q.numel() > 1 else 0
     if max_seqlen_k is None:
