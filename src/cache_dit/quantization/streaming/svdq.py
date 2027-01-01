@@ -641,6 +641,7 @@ def quantize_svdq_local_linear(
       runtime_kernel=kwargs.get("runtime_kernel"),
       lora_layout=kwargs.get("lora_layout"),
       svd_refine_iters=int(kwargs.get("svd_refine_iters", 0)),
+      nvfp4_residual_scale_search=str(kwargs.get("nvfp4_residual_scale_search", "default")),
       colwise_tp_group=colwise_tp_group,
       precomputed_weight_span=precomputed_weight_span,
     )
