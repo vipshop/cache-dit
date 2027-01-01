@@ -126,3 +126,58 @@ def test_v1_in_place_blocks_preserve_fn_and_mn_residuals(pattern):
   assert all(math.isfinite(diff) and 0.0 < diff < RESIDUAL_DIFF_THRESHOLD for diff in hit_diffs)
   assert torch.isfinite(residual).all()
   assert residual.abs().max() > 0.0
+
+
+def test_auto_precision_budget_ratio_zero_is_accepted_with_validation_boundaries(monkeypatch):
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+
+  def build(value):
+    return QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": value,
+                          })
+
+  for value in (0, 0.0, 1e-6, 0.25, 1.0):
+    assert build(value).get_auto_precision()["budget_ratio"] == float(value)
+  for value in (-0.1, -1e-9, 1.0001, 2, float("nan"), float("inf")):
+    with pytest.raises(ValueError, match="budget_ratio"):
+      build(value)
+  for value in (True, False):
+    with pytest.raises(TypeError, match="budget_ratio"):
+      build(value)
+
+
+def test_auto_precision_budget_ratio_zero_cli_and_yaml(monkeypatch):
+  from cache_dit.cli.entrypoint import get_base_args, maybe_postprocess_args
+  from cache_dit.cli.quantize import build_quantize_config
+  from cache_dit.launch_config import load_launch_config
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  parser = get_base_args(parse=False)
+  args = maybe_postprocess_args(
+    parser.parse_args([
+      "--quantize-config",
+      "nvfp4,cache_dit,auto_precision=policy=fixed_role+high_quant_type=float8_per_row+"
+      "budget_ratio=0",
+    ]))
+  assert build_quantize_config(args).get_auto_precision()["budget_ratio"] == 0.0
+
+  launch = load_launch_config({
+    "quantize": {
+      "quant_type": "nvfp4",
+      "backend": "cache_dit",
+      "auto_precision": {
+        "policy": "fixed_role",
+        "high_quant_type": "float8_per_row",
+        "budget_ratio": 0,
+      },
+    }
+  })
+  assert launch.cache_kwargs()["quantize_config"].get_auto_precision()["budget_ratio"] == 0.0
