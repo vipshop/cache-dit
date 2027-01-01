@@ -1468,7 +1468,7 @@ quantize_config = QuantizeConfig(
   observer=QuantizationObserverConfig(
     enabled=True,                 # the only switch; default False
     json_path="./fp8_observers.json",
-    max_steps=1,                  # dump after N transformer forwards
+    max_steps=1,                  # refresh JSON every N root forwards (tail flushed at exit)
     keep_refs_on_gpu=False,       # True keeps the bf16 refs on device
     # Only observe the layers you care about; Python regex, `re.search`
     # semantics on the fully qualified name, so a fragment is enough.
@@ -1483,6 +1483,12 @@ layers cost no memory and add no GEMM: matching `feed_forward` on a
 double/single-stream DiT observes 144 of 336 linears and roughly halves the
 observer overhead. Invalid regexes raise `ValueError` at config construction
 time.
+
+With `max_steps > 0` the JSON is refreshed every `max_steps` observed root
+forward passes; `max_steps <= 0` only writes at interpreter exit, where a final
+refresh is also written whenever samples arrived after the last refresh.
+Missing parent directories of `json_path` are created on write, and an
+exit-time dump failure is logged instead of aborting the remaining observers.
 
 With `observer=None` (the default) the quantization path skips the feature
 completely — no module walk, no bf16 weight snapshot, no forward hooks — so

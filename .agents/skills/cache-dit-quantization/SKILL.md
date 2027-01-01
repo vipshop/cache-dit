@@ -202,7 +202,7 @@ streaming 永不跑 calibration forward，所以 PTQ 的 per-layer activation sp
 |---|---|---|
 | `enabled` | `False` | 唯一开关，关闭时零开销（不做模块遍历、不挂 hook） |
 | `json_path` | `None`（落到 `./quant_observer.json`） | 聚合结果落盘位置 |
-| `max_steps` | `1` | 每 N 次 transformer forward 刷新一次，`<=0` 只在退出时 dump |
+| `max_steps` | `1` | 每 N 次 transformer forward 刷新一次，`<=0` 只在退出时 dump；退出时若自上次刷新后还有新样本会补写一次 |
 | `keep_refs_on_gpu` | `False` | 参考权重常驻显存（快，但约翻倍权重显存） |
 | `layer_name_patterns` | `None`（观察全部量化 linear） | 正则（`re.search`）过滤层名，过滤发生在快照之前 |
 
