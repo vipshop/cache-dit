@@ -1,5 +1,6 @@
 """`--quantize-config` / `--svdq-config` resolution and quantization application."""
 
+import json
 import os
 from typing import Any, Dict, List, Optional
 
@@ -146,6 +147,9 @@ def _resolve_cli_quantization(args) -> None:
                       and bool(getattr(args, "resume", False))
                       and isinstance(manifest.get("streaming"), dict))
   if manifest is not None and not streaming_resume:
+    if getattr(args, "explain_quant_plan", False):
+      raise ValueError("--explain-quant-plan requires --quantize-config on a float model; a "
+                       "pre-quantized pipeline checkpoint already contains quantized weights.")
     if args.quantize_params is not None:
       raise ValueError("A quantized pipeline checkpoint already contains quantized weights; "
                        "--quantize-config cannot be applied again.")
@@ -185,6 +189,13 @@ def _resolve_cli_quantization(args) -> None:
   # its own is a no-op; with an explicit base type it deliberately requests all-low quantization.
   args.quantize = False if disabled_auto_only else bool(set(fields) - {"text_encoder"})
   args.quantize_type = (fields.get("quant_type") or "float8_per_row") if args.quantize else None
+  if getattr(args, "explain_quant_plan", False):
+    if not args.quantize:
+      raise ValueError("--explain-quant-plan requires --quantize-config with transformer "
+                       "quantization (e.g. 'nvfp4,cache_dit').")
+    if args.quantize_type in ("bitsandbytes_4bit", "bnb_4bit", "w8a8_npu"):
+      raise ValueError("--explain-quant-plan supports only native cache_dit FP8/NVFP4 "
+                       "quantization.")
   if fields.get("text_encoder") is True:
     if args.quantize_type is None:
       raise ValueError("--quantize-config 'text_encoder=true' needs a transformer quant_type, "
@@ -345,6 +356,51 @@ def _maybe_enable_opaque_torchao_fp8(args, backend: QuantizeBackend) -> None:
     enable_opaque_torchao_float8_scaled_mm()
 
 
+def _quant_plan_report_path(args) -> str:
+  """Return the report path next to ``--save-path`` or in the working directory.
+
+  :param args: Parsed CLI namespace.
+  :returns: Destination path for ``quant_plan_report.json``.
+  """
+
+  save_path = getattr(args, "save_path", None)
+  directory = os.path.dirname(os.path.abspath(save_path)) if save_path else os.getcwd()
+  return os.path.join(directory, "quant_plan_report.json")
+
+
+def _maybe_explain_quant_plan(args, pipe_or_adapter) -> None:
+  """Write the read-only quantization plan report before any quantization happens.
+
+  :param args: Parsed CLI namespace.
+  :param pipe_or_adapter: Pipeline or block adapter whose primary transformer is audited.
+  """
+
+  if not getattr(args, "explain_quant_plan", False):
+    return
+  if not getattr(args, "quantize", False):
+    raise ValueError("--explain-quant-plan requires --quantize-config with transformer "
+                     "quantization (e.g. 'nvfp4,cache_dit').")
+  pipe = pipe_or_adapter.pipe if isinstance(pipe_or_adapter, BlockAdapter) else pipe_or_adapter
+  _, transformer = resolve_transformer(pipe)
+  if not isinstance(transformer, torch.nn.Module):
+    raise ValueError("--explain-quant-plan could not find a transformer module in the pipeline.")
+  from ..quantization.plan_report import explain_quantize_plan
+
+  report = explain_quantize_plan(transformer, build_quantize_config(args))
+  path = _quant_plan_report_path(args)
+  directory = os.path.dirname(path)
+  os.makedirs(directory, exist_ok=True)
+  with open(path, "w", encoding="utf-8") as handle:
+    json.dump(report, handle, indent=2, sort_keys=True)
+    handle.write("\n")
+  counts = {qtype: entry["count"] for qtype, entry in report["quantized_by_type"].items()}
+  logger.info("Quantization plan report written to %s", path)
+  logger.info(
+    "[explain] scope=%s types=%s excluded=%d filtered=%d skipped=%d "
+    "zero-match patterns=%s", report["scope"], counts, report["excluded_layers_count"],
+    report["filter_rejected_count"], report["skipped_layers_count"], report["zero_match_patterns"])
+
+
 def prepare_cli_transformer_quantize_config(
   args,
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
@@ -371,6 +427,7 @@ def prepare_cli_transformer_quantize_config(
   for transformer in transformers:
     if isinstance(transformer, torch.nn.Module):
       declare_repeated_blocks(transformer)
+  _maybe_explain_quant_plan(args, pipe_or_adapter)
   return build_quantize_config(args)
 
 
@@ -407,6 +464,7 @@ def maybe_quantize_transformer(
     transformer_name, transformer = resolve_transformer(pipe)
     # Regional scoping needs `_repeated_blocks`, which a few diffusers models never declare.
     declare_repeated_blocks(transformer)
+    _maybe_explain_quant_plan(args, pipe_or_adapter)
     if transformer is None:
       logger.warning("quantize is set but no transformer found in the pipeline.")
     elif not isinstance(transformer, torch.nn.Module):

@@ -204,6 +204,11 @@ else `svdq_int4_r32_dq`; `text:float8_wo` = `float8_weight_only`.
 
 `--svdq-config` — only with an `svdq_*` `quant_type`.
 
+`--explain-quant-plan` (see Diagnostics) writes a read-only audit report of the native
+`precision_plan` selection (per-type layer counts, per-pattern effective/excluded/filtered/
+overridden/unsupported matches, zero-match patterns, small-GEMM advisory, hardware notes) to
+`quant_plan_report.json` next to `--save-path` before quantizing, then continues the normal run.
+
 | Key | Meaning |
 |---|---|
 | `runtime_kernel` | `native` (default), `cute`, `flashinfer`, `flashinfer+cute-dsl`, `flashinfer+cutlass-sm120` |
@@ -356,6 +361,7 @@ the AdaLN tables are actually streamed (no transformer quantization and no `tp`)
 | `--profile-activities` | `CPU GPU` | Any of `CPU`, `GPU`, `MEM` |
 | `--profile-with-stack` | True | Record stacks |
 | `--profile-record-shapes` | True | Record tensor shapes |
+| `--explain-quant-plan` | False | Write a read-only audit report of the native `precision_plan` selection to `quant_plan_report.json` next to `--save-path` (or cwd) before quantizing, then continue the run; requires `--quantize-config` with native `cache_dit` FP8/NVFP4 quantization (rejects `auto_precision`/TorchAO/SVDQ/MXFP4/FP6) |
 | `--disable-fuse-lora` | False | Skip `fuse_lora` even when LoRA weights are given |
 
 ## `cache_dit.serve`

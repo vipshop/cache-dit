@@ -116,6 +116,7 @@ has been renamed.
 | `--warmup-prompt` | Prompt used only during warmup | Text; default None |
 | `--repeat` | Timed repeats | Integer; default 1 |
 | `--save-path` | Output image/video path | Path; default None |
+| `--explain-quant-plan` | Write a read-only audit report of the native `precision_plan` selection to `quant_plan_report.json` next to `--save-path` (or `./quant_plan_report.json`) before quantizing, then continue the normal run; requires `--quantize-config` with native `cache_dit` FP8/NVFP4 quantization | Flag; default False |
 | `--cache-summary`, `--summary` | Log cache statistics | Flag; default False |
 | `--track-memory`, `--mem` | Report peak GPU memory | Flag; default False |
 | `--profile` | Enable `torch.profiler` | Flag; default False |
@@ -336,6 +337,22 @@ the plan's recorded list; an explicit `exclude_layers` (including an explicit em
 match it. Replay also checks the plan's structural identity (`model.class` plus the candidate
 fingerprint over layer geometry/support): a sibling denoiser with the same class and geometry can
 reuse a plan, while a different class or geometry is rejected.
+
+`--explain-quant-plan` audits a native `cache_dit` FP8/NVFP4 plan before any layer is replaced:
+it writes `quant_plan_report.json` next to `--save-path` (or to the working directory), logs a
+summary, and then runs the normal quantization and inference. The report lists per-type layer
+counts with weight sizes, each `precision_plan` pattern's effective / excluded / filtered /
+overridden / unsupported matches, zero-match patterns, native hardware notes, and an advisory
+note for layers whose smallest weight dimension is below 1024 (the note never changes the
+selection). It requires `--quantize-config` with transformer quantization, works offline on CPU,
+and rejects `auto_precision`, TorchAO, SVDQ, MXFP4 and FP6 plans.
+
+```bash
+cache-dit-generate flux --quantize-config \
+  'nvfp4,cache_dit,precision_plan=attn.to_q:float8_per_row+nonexistent:float8_per_block' \
+  --explain-quant-plan --sampling-config 'height=512,width=512,steps=2,seed=0' \
+  --warmup 0 --repeat 1 --save-path out/out.png    # writes out/quant_plan_report.json
+```
 
 `--svdq-config` requires an `svdq_*` transformer type:
 

@@ -206,6 +206,15 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "quantization is not supported.",
   )
   parser.add_argument(
+    "--explain-quant-plan",
+    action="store_true",
+    default=False,
+    help="Write a read-only audit report of the native precision_plan selection to "
+    "quant_plan_report.json next to --save-path (or ./quant_plan_report.json) before "
+    "quantizing, then continue the normal run. Requires --quantize-config with native "
+    "cache_dit FP8/NVFP4 quantization; the report never changes the selected layers.",
+  )
+  parser.add_argument(
     "--svdq-config",
     "--svdq-params",
     dest="svdq_params",

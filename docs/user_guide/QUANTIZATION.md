@@ -1453,6 +1453,66 @@ memory, image quality or latency, and is distinct both from metadata-only checks
 and from full-scale (482B-class TP8) payload conversion and pipeline inference
 acceptance.
 
+## Explain a Quantization Plan (read-only)
+
+`explain_quantize_plan(module, config, *, include_layers=True)` returns a JSON-safe audit report
+for a static native `backend="cache_dit"` FP8/NVFP4 plan (explicit `precision_plan` and/or base
+`quant_type`) without modifying the module:
+
+```python
+from cache_dit.quantization.plan_report import explain_quantize_plan
+from cache_dit import QuantizeConfig
+
+config = QuantizeConfig(
+  quant_type="nvfp4",
+  backend="cache_dit",
+  regional_quantize=False,
+  precision_plan={
+    "attn.to_q": "float8_per_row",
+    "nonexistent": "float8_per_block",
+  },
+)
+report = explain_quantize_plan(pipe.transformer, config)
+```
+
+The prediction reuses the same selection helpers and pattern resolver as quantization, so the
+layers, resolved types and skip reasons match the subsequent `cache_dit.quantize` call for both
+single-family plans and mixed FP8/NVFP4 plans. Report fields:
+
+- `scope` (`"native"` or `"mixed"`), `total_linears`, `quantized_layers_count`,
+  `excluded_layers_count`, `filter_rejected_count`, `skipped_layers_count`.
+- `quantized_by_type`: per-type layer count, layer names (when `include_layers=True`),
+  `weight_param_count` (global weight elements) and `estimated_weight_bytes` (approximate packed
+  weight bytes only: FP8 1 byte/weight, NVFP4 0.5 byte/weight; excludes scales, biases and
+  non-linear parameters).
+- `patterns`: per `precision_plan` pattern `quant_type`, `matched_total`, `matched_effective`,
+  `matched_but_excluded`, `matched_but_filtered`, `matched_but_overridden` (a longer pattern won)
+  and `matched_but_unsupported`; the five outcome counters sum to `matched_total`. Top-level
+  `zero_match_patterns` lists patterns that matched no candidate linear, and
+  `patterns_with_no_effect` lists matched patterns that never assigned a layer.
+- `skipped_layers`: skip reasons grouped with counts and example layer names.
+- `small_gemm_advisory`: layers whose smallest weight dimension is below 1024 with an advisory
+  note; it never changes the selection.
+- `hardware_notes`: current CUDA availability / capability vs the SM120 requirement for native
+  FP8/NVFP4; informational only, so the report also works offline on CPU.
+- `quantize_errors`: messages quantization would raise when no layer is selected (or a plan type
+  has zero supported layers); the report itself still returns.
+
+`auto_precision` configs (their plan exists only after planning — inspect
+`module._auto_precision_plan`), TorchAO, SVDQ, MXFP4 and FP6 raise `NotImplementedError`. Invalid
+or conflicting `precision_plan` configs raise the same `ValueError` as quantization.
+
+From the CLI, `--explain-quant-plan` writes the report to `quant_plan_report.json` next to
+`--save-path` (or `./quant_plan_report.json`), logs a summary, and then runs the normal
+quantization and inference. It requires `--quantize-config` with native `cache_dit` FP8/NVFP4
+transformer quantization:
+
+```bash
+cache-dit-generate flux \
+  --quantize-config 'nvfp4,cache_dit,precision_plan=attn.to_q:float8_per_row+nonexistent:float8_per_block' \
+  --explain-quant-plan --save-path out.png
+```
+
 ## Per-Layer Accuracy Observers (diagnostics, OFF by default)
 
 When a quantized model loses precision and you need to know *which* layers are
