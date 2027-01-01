@@ -37,8 +37,11 @@ from .journal import (
   tensor_nbytes,
   validate_relative_artifact_name,
 )
-from .support import resolve_non_persistent_state_allowlist
-from .support import streaming_dtype_error
+from .support import (
+  meta_non_persistent_state_candidates,
+  resolve_non_persistent_state_allowlist,
+  streaming_dtype_error,
+)
 from .svdq import (
   build_svdq_layer_entry,
   svdq_entry_structural_view,
@@ -1131,10 +1134,12 @@ def build_binding(
   :param exact_plan: Optional AP-4/AP-5 exact plan for ordinary ``nn.Linear`` replay.
   :param torch_dtype: Required runtime dtype of the bundled shell (native FP8/FP4 needs bf16).
   :param component_config_digest: Optional digest of the pre-planning component config snapshot.
-  :param allow_non_persistent_buffers: Exact non-persistent buffer and tensor attribute names the
-    caller explicitly allows; every other non-persistent buffer or tensor attribute still fails
-    closed. Names must be deterministic pure functions of the component config computed in
-    ``__init__``, never values derived from loaded checkpoint weights or random state.
+  :param allow_non_persistent_buffers: Exact names of unmaterialized (meta) non-persistent
+    buffers and tensor attributes the caller explicitly allows; every other meta non-persistent
+    buffer or tensor attribute still fails closed, and concrete constructor values are already
+    materialized so they need and accept no allowlist entry. Names must be deterministic pure
+    functions of the component config computed in ``__init__``, never values derived from loaded
+    checkpoint weights or random state.
   :returns: The validated component binding.
   """
 
@@ -1246,11 +1251,7 @@ def build_binding(
     raise ValueError("Streaming conversion did not select any quantized linear layer. Check "
                      "exclude_layers, repeated_blocks, and the requested quant_type.")
 
-  from ..serialization import _iter_tensor_attributes
-
-  persistent = set(shell.state_dict())
-  non_persistent = sorted(name for name, _ in shell.named_buffers() if name not in persistent)
-  tensor_attributes = sorted(path for path, _kind, _value in _iter_tensor_attributes(shell))
+  non_persistent, tensor_attributes = meta_non_persistent_state_candidates(shell)
   allowed_non_persistent, allowed_tensor_attributes = resolve_non_persistent_state_allowlist(
     non_persistent, tensor_attributes, allow_non_persistent_buffers)
   if allowed_non_persistent or allowed_tensor_attributes:

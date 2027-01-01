@@ -143,10 +143,11 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     type=str,
     default=None,
     metavar="NAMES",
-    help="Comma-separated exact names of non-persistent buffers or tensor attributes (for "
-    "example 'time_text_embed.time_proj.freqs,pos_embed.freqs') that are deterministic "
-    "constructor constants computed from the component config in __init__; only valid with "
-    "--streaming. Unlisted non-persistent state still fails closed.",
+    help="Comma-separated exact names of meta (unmaterialized) non-persistent buffers or tensor "
+    "attributes (for example 'time_text_embed.time_proj.freqs,pos_embed.freqs') that are "
+    "deterministic constructor constants computed from the component config in __init__; only "
+    "valid with --streaming, and every name must match on every streamed component. Concrete "
+    "constructor values need no opt-in; unlisted meta non-persistent state still fails closed.",
   )
   parser.add_argument(
     "--streaming-output-shard-size",

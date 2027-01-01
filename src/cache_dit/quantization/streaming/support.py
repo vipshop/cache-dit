@@ -211,33 +211,56 @@ def normalize_non_persistent_buffer_names(
   return tuple(dict.fromkeys(names))
 
 
+def meta_non_persistent_state_candidates(shell: Any) -> tuple[list[str], list[str]]:
+  """Detect unmaterialized (meta) non-persistent buffers and tensor attributes of a shell.
+
+  Only leaves still on the meta device have no value in the shell and need the
+  ``--allow-non-persistent-buffers`` constructor extraction. Non-persistent buffers or tensor
+  attributes whose constructor already produced concrete values (for example CPU-computed
+  frequency bands) are materialized on the shell and are not candidates: they need no opt-in
+  and their exact names are not accepted by the allowlist.
+
+  :param shell: Component shell built on the meta device.
+  :returns: ``(non_persistent_buffers, tensor_attributes)`` sorted exact names.
+  """
+
+  from ..serialization import _iter_tensor_attributes
+
+  persistent = set(shell.state_dict())
+  buffers = sorted(name for name, tensor in shell.named_buffers()
+                   if name not in persistent and bool(getattr(tensor, "is_meta", False)))
+  attributes = []
+  for path, kind, value in _iter_tensor_attributes(shell):
+    leaves = [value] if kind == "tensor" else list(value)
+    if any(bool(getattr(leaf, "is_meta", False)) for leaf in leaves):
+      attributes.append(path)
+  return buffers, sorted(attributes)
+
+
 def resolve_non_persistent_state_allowlist(
   non_persistent: Sequence[str],
   tensor_attributes: Sequence[str],
   allow: str | Sequence[str] | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-  """Validate an allowlist against non-persistent buffers and tensor attributes.
+  """Validate an allowlist against unmaterialized non-persistent state.
 
-  Both categories are constructor state a meta shell cannot materialize. Every detected name
-  that is not explicitly allowed keeps failing closed.
+  Both categories are meta constructor state a meta shell cannot materialize. Every detected
+  name that is not explicitly allowed keeps failing closed; without an allowlist the original
+  rejection messages are raised unchanged apart from the appended opt-in hint.
 
-  :param non_persistent: Non-persistent buffer names detected on the component shell.
-  :param tensor_attributes: Tensor attribute paths detected on the component shell.
+  :param non_persistent: Unmaterialized (meta) non-persistent buffer names detected on the
+    component shell.
+  :param tensor_attributes: Unmaterialized (meta) tensor attribute paths detected on the
+    component shell.
   :param allow: Exact allowed names, a raw CLI string, or ``None``.
   :returns: ``(allowed_buffers, allowed_attributes)`` in first-seen order.
-  :raises ValueError: When the allowlist is malformed, names a path that is neither a
-    non-persistent buffer nor a tensor attribute of this shell, or leaves detected state
-    unresolved.
+  :raises ValueError: When the allowlist is malformed, names a path that is not an
+    unmaterialized non-persistent buffer or tensor attribute of this shell, or leaves detected
+    state unresolved.
   """
 
   buffers = sorted(non_persistent)
   attributes = sorted(tensor_attributes)
-  buffer_set = set(buffers)
-  attribute_set = set(attributes)
-  ambiguous = sorted(buffer_set & attribute_set)
-  if ambiguous:
-    raise ValueError(f"Name(s) {ambiguous} are ambiguous: the component shell exposes them as "
-                     "both non-persistent buffers and tensor attributes.")
   allowed = normalize_non_persistent_buffer_names(allow)
   if allowed is None:
     if buffers:
@@ -253,10 +276,16 @@ def resolve_non_persistent_state_allowlist(
         "converter or remove those attributes. If they are deterministic constructor constants, "
         "pass --allow-non-persistent-buffers with their exact names.")
     return (), ()
+  buffer_set = set(buffers)
+  attribute_set = set(attributes)
+  ambiguous = sorted(buffer_set & attribute_set)
+  if ambiguous:
+    raise ValueError(f"Name(s) {ambiguous} are ambiguous: the component shell exposes them as "
+                     "both non-persistent buffers and tensor attributes.")
   unknown = sorted(set(allowed) - buffer_set - attribute_set)
   if unknown:
     raise ValueError(
-      f"--allow-non-persistent-buffers names {unknown} do not match any non-persistent "
+      f"--allow-non-persistent-buffers names {unknown} do not match any meta non-persistent "
       f"buffer or tensor attribute of this component. Non-persistent buffers "
       f"({len(buffers)}): {buffers[:12]}; tensor attributes "
       f"({len(attributes)}): {attributes[:12]}.")
@@ -287,11 +316,13 @@ def resolve_non_persistent_buffer_allowlist(
 ) -> tuple[str, ...]:
   """Validate an allowlist against non-persistent buffers only.
 
-  :param non_persistent: Non-persistent buffer names detected on the component shell.
+  :param non_persistent: Unmaterialized (meta) non-persistent buffer names detected on the
+    component shell.
   :param allow: Exact allowed buffer names, a raw CLI string, or ``None``.
   :returns: The allowed names in first-seen order; empty when the shell has none.
-  :raises ValueError: When the allowlist is malformed, names a buffer that is not a
-    non-persistent buffer of this shell, or leaves other non-persistent buffers unresolved.
+  :raises ValueError: When the allowlist is malformed, names a buffer that is not an
+    unmaterialized non-persistent buffer of this shell, or leaves other non-persistent buffers
+    unresolved.
   """
 
   allowed_buffers, _ = resolve_non_persistent_state_allowlist(non_persistent, (), allow)
@@ -302,6 +333,7 @@ __all__ = [
   "NATIVE_STREAMING_KINDS",
   "SUPPORTED_STREAMING_DESCRIPTION",
   "SVDQ_PTQ_STREAMING_REASON",
+  "meta_non_persistent_state_candidates",
   "normalize_non_persistent_buffer_names",
   "parse_non_persistent_buffer_names",
   "resolve_non_persistent_buffer_allowlist",

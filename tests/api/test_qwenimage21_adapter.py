@@ -514,7 +514,7 @@ def test_streaming_constructor_buffer_manifest_roundtrip(tmp_path, monkeypatch):
                                                binding=binding,
                                                journal=journal,
                                                shard_size_bytes=1024,
-                                               nonpersistent_buffers=buffers)
+                                               nonpersistent_buffers=spec)
   assert manifest["nonpersistent_buffers"] == spec
   assert set(manifest) - set(default_manifest) == {"nonpersistent_buffers"}
 
@@ -659,3 +659,130 @@ def test_streaming_constructor_tensor_attribute_manifest_roundtrip(tmp_path, mon
   for restored, expected in zip(meta_module.rope, reference.rope):
     assert restored.dtype == expected.dtype
     assert torch.equal(restored, expected)
+
+
+def test_streaming_concrete_cpu_state_needs_no_allowlist(tmp_path, monkeypatch):
+  from safetensors.torch import save_file
+
+  import torch
+  from torch import nn
+
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.streaming import runner as runner_module
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *a, **k: True))
+
+  class _ConcreteToy(nn.Module):
+
+    def __init__(self, dim: int = 16) -> None:
+      super().__init__()
+      self.proj = nn.Linear(dim, dim, bias=True)
+      self.rope_bands = torch.arange(8, dtype=torch.float32, device="cpu")
+      self.register_buffer("freqs", torch.arange(4, dtype=torch.float32), persistent=False)
+      self.register_buffer("cpu_bands",
+                           torch.arange(4, dtype=torch.float32, device="cpu"),
+                           persistent=False)
+
+    @classmethod
+    def from_config(cls, config=None):
+      del config
+      return cls()
+
+    @classmethod
+    def load_config(cls, path):
+      del path
+      return {}
+
+    def save_config(self, path):
+      from pathlib import Path
+
+      Path(path).mkdir(parents=True, exist_ok=True)
+      (Path(path) / "config.json").write_text("{}", encoding="utf-8")
+
+  component_dir = tmp_path / "component"
+  component_dir.mkdir()
+  save_file(
+    {
+      "proj.weight": torch.ones(16, 16, dtype=torch.bfloat16),
+      "proj.bias": torch.ones(16, dtype=torch.bfloat16),
+    },
+    str(component_dir / "model.safetensors"),
+  )
+  (component_dir / "config.json").write_text("{}", encoding="utf-8")
+  config = QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False)
+
+  with pytest.raises(ValueError) as excinfo:
+    runner_module._prepare_component(name="transformer",
+                                     cls=_ConcreteToy,
+                                     component_dir=component_dir,
+                                     config=config)
+  message = str(excinfo.value)
+  assert "freqs" in message
+  assert "rope_bands" not in message and "cpu_bands" not in message
+
+  for concrete in ("rope_bands", "cpu_bands"):
+    with pytest.raises(ValueError, match="do not match any meta"):
+      runner_module._prepare_component(name="transformer",
+                                       cls=_ConcreteToy,
+                                       component_dir=component_dir,
+                                       config=config,
+                                       allow_non_persistent_buffers=(concrete, ))
+
+  info = runner_module._prepare_component(name="transformer",
+                                          cls=_ConcreteToy,
+                                          component_dir=component_dir,
+                                          config=config,
+                                          allow_non_persistent_buffers=("freqs", ))
+  assert set(info["nonpersistent_buffers"]) == {"freqs"}
+  assert info["tensor_attributes"] == {}
+  assert runner_module._save_tensor_attributes(component_dir, info["tensor_attributes"]
+                                               or None) is None
+  assert not (component_dir / "attributes.safetensors").exists()
+
+
+def test_streaming_magi2_base_concrete_bands_default_preflight(tmp_path, monkeypatch):
+  import dataclasses
+  import json
+
+  import torch
+  from safetensors.torch import save_file
+
+  from cache_dit.models.pipelines.magi2.base_configuration import Magi2BaseConfig, \
+      Magi2BaseMoEConfig
+  from cache_dit.models.pipelines.magi2.base_transformer import Magi2BaseTransformer
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.streaming import runner as runner_module
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *a, **k: True))
+  moe = dataclasses.replace(Magi2BaseMoEConfig(), layers=(0, ))
+  component_config = dataclasses.replace(Magi2BaseConfig(),
+                                         num_layers=1,
+                                         multimodal_layers=(),
+                                         moe=moe,
+                                         packed_experts=True)
+  component_dir = tmp_path / "transformer"
+  component_dir.mkdir()
+  (component_dir / "config.json").write_text(json.dumps(component_config.to_dict()),
+                                             encoding="utf-8")
+  save_file({"dummy": torch.zeros(1, dtype=torch.bfloat16)},
+            str(component_dir / "model.safetensors"))
+  config = QuantizeConfig(backend="cache_dit", quant_type="nvfp4", regional_quantize=False)
+
+  info = runner_module._prepare_component(name="transformer",
+                                          cls=Magi2BaseTransformer,
+                                          component_dir=component_dir,
+                                          config=config)
+  bands = info["shell"].pre_adapter.rope.bands
+  assert not bands.is_meta and bands.device.type == "cpu"
+  assert info["nonpersistent_buffers"] == {}
+  assert info["tensor_attributes"] == {}
+  with pytest.raises(ValueError) as excinfo:
+    runner_module._prepare_component(name="transformer",
+                                     cls=Magi2BaseTransformer,
+                                     component_dir=component_dir,
+                                     config=config,
+                                     allow_non_persistent_buffers=("pre_adapter.rope.bands", ))
+  assert "do not match any meta non-persistent buffer or tensor attribute" in str(excinfo.value)
+  assert not (component_dir / "attributes.safetensors").exists()

@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import tempfile
 import time
 from typing import Any, Mapping, Sequence
 
@@ -56,6 +57,7 @@ from .magi2 import (
 )
 from .support import (
   SUPPORTED_STREAMING_DESCRIPTION,
+  meta_non_persistent_state_candidates,
   normalize_non_persistent_buffer_names,
   resolve_non_persistent_state_allowlist,
   streaming_dtype_error,
@@ -1402,7 +1404,7 @@ def _component_manifest(
   colwise_spans_sha256: str | None = None,
   sidecar_sha256: str | None = None,
   quantize_device: str = "cuda",
-  nonpersistent_buffers: Mapping[str, torch.Tensor] | None = None,
+  nonpersistent_buffers: Mapping[str, Any] | None = None,
   tensor_attributes: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
   files = journal.files
@@ -1452,10 +1454,7 @@ def _component_manifest(
   if getattr(binding, "auto_precision", None) is not None:
     manifest["auto_precision"] = dict(binding.auto_precision)
   if nonpersistent_buffers:
-    manifest["nonpersistent_buffers"] = {
-      "weights": _NONPERSISTENT_BUFFERS_FILENAME,
-      "tensors": sorted(nonpersistent_buffers),
-    }
+    manifest["nonpersistent_buffers"] = copy.deepcopy(dict(nonpersistent_buffers))
   if tensor_attributes:
     manifest["tensor_attributes"] = copy.deepcopy(dict(tensor_attributes))
   return manifest
@@ -1481,7 +1480,7 @@ def _write_component_artifacts(
   files = journal.files
   write_index(component_dir, files)
   _save_component_config_value(shell, component_config, component_dir)
-  _save_nonpersistent_buffers(component_dir, nonpersistent_buffers)
+  buffer_spec = _save_nonpersistent_buffers(component_dir, nonpersistent_buffers)
   attribute_spec = _save_tensor_attributes(component_dir, tensor_attributes)
   manifest = _component_manifest(
     component=component,
@@ -1493,7 +1492,7 @@ def _write_component_artifacts(
     colwise_spans_sha256=colwise_spans_sha256,
     sidecar_sha256=sidecar_sha256,
     quantize_device=quantize_device,
-    nonpersistent_buffers=nonpersistent_buffers,
+    nonpersistent_buffers=buffer_spec,
     tensor_attributes=attribute_spec,
   )
   write_json_atomic(component_dir / _COMPONENT_MANIFEST, manifest)
@@ -1758,7 +1757,10 @@ def _convert_one_component(
 
 @contextlib.contextmanager
 def _meta_parameter_context():
-  """Construct module parameters on meta while constructor-computed buffers stay concrete."""
+  """Construct module parameters on meta while constructor-computed buffers stay concrete.
+
+  Not thread-safe; component construction is process-serial in streaming conversion.
+  """
 
   original = torch.nn.Module.register_parameter
 
@@ -1869,8 +1871,12 @@ def _materialize_constructor_state(
       raise ValueError(f"Tensor attribute {name!r} is missing from the component meta shell.")
     expected_kind, expected_value = expected_entry
     actual_entry = shell_attributes.get(name)
-    if actual_entry is None or actual_entry[0] != expected_kind:
+    if actual_entry is None:
       raise ValueError(f"Tensor attribute {name!r} is missing from the constructor shell.")
+    actual_kind = actual_entry[0]
+    if actual_kind != expected_kind:
+      raise ValueError(f"Tensor attribute {name!r} kind mismatch: constructor shell has "
+                       f"{actual_kind}, expected {expected_kind}.")
     actual_value = actual_entry[1]
     expected_values = [expected_value] if expected_kind == "tensor" else list(expected_value)
     actual_values = [actual_value] if expected_kind == "tensor" else list(actual_value)
@@ -1904,6 +1910,30 @@ def _materialize_constructor_buffers(
   return buffers
 
 
+def _save_safetensors_atomic(
+  component_dir: Path,
+  filename: str,
+  state: Mapping[str, torch.Tensor],
+) -> None:
+  """Write one component safetensors file through a same-directory temporary file.
+
+  :param component_dir: Component checkpoint directory.
+  :param filename: Final file name inside ``component_dir``.
+  :param state: Tensors to serialize.
+  """
+
+  from safetensors.torch import save_file
+
+  handle, temp_name = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=component_dir)
+  os.close(handle)
+  try:
+    save_file(dict(state), temp_name)
+    os.replace(temp_name, component_dir / filename)
+  finally:
+    if os.path.exists(temp_name):
+      os.unlink(temp_name)
+
+
 def _save_nonpersistent_buffers(
   component_dir: Path,
   buffers: Mapping[str, torch.Tensor] | None,
@@ -1917,13 +1947,11 @@ def _save_nonpersistent_buffers(
 
   if not buffers:
     return None
-  from safetensors.torch import save_file
-
   state = {
     name: tensor.detach().to("cpu").contiguous().clone()
     for name, tensor in sorted(buffers.items())
   }
-  save_file(state, str(component_dir / _NONPERSISTENT_BUFFERS_FILENAME))
+  _save_safetensors_atomic(component_dir, _NONPERSISTENT_BUFFERS_FILENAME, state)
   return {"weights": _NONPERSISTENT_BUFFERS_FILENAME, "tensors": sorted(state)}
 
 
@@ -1940,8 +1968,6 @@ def _save_tensor_attributes(
 
   if not attributes:
     return None
-  from safetensors.torch import save_file
-
   state: dict[str, torch.Tensor] = {}
   entries = []
   complex_tensors: dict[str, str] = {}
@@ -1957,7 +1983,7 @@ def _save_tensor_attributes(
         complex_tensors[key] = str(tensor.dtype)
         tensor = torch.view_as_real(tensor)
       state[key] = tensor.detach().to("cpu").contiguous().clone()
-  save_file(state, str(component_dir / _NONPERSISTENT_ATTRIBUTES_FILENAME))
+  _save_safetensors_atomic(component_dir, _NONPERSISTENT_ATTRIBUTES_FILENAME, state)
   return {
     "weights": _NONPERSISTENT_ATTRIBUTES_FILENAME,
     "entries": entries,
@@ -1994,10 +2020,7 @@ def _prepare_component(
   if not base:
     shell = shell.to(dtype=torch.bfloat16)
   declare_repeated_blocks(shell)
-  persistent = set(shell.state_dict())
-  non_persistent = sorted(name for name, _ in shell.named_buffers() if name not in persistent)
-  from ..serialization import _iter_tensor_attributes
-  tensor_attribute_paths = sorted(path for path, _kind, _value in _iter_tensor_attributes(shell))
+  non_persistent, tensor_attribute_paths = meta_non_persistent_state_candidates(shell)
   allowed_non_persistent, allowed_tensor_attributes = resolve_non_persistent_state_allowlist(
     non_persistent, tensor_attribute_paths, allow_non_persistent_buffers)
   nonpersistent_buffers: dict[str, torch.Tensor] = {}

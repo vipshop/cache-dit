@@ -84,6 +84,43 @@ class _NonFiniteToy(_ConstantBufferToy):
     self.register_buffer("bad_buf", torch.tensor([float("inf")]), persistent=False)
 
 
+class _ConcreteOnlyStateToy(nn.Module):
+  """Concrete CPU constructor state is already materialized and needs no opt-in."""
+
+  def __init__(self, dim: int = 16) -> None:
+    super().__init__()
+    self.proj = nn.Linear(dim, dim, bias=True)
+    self.rope_bands = torch.arange(8, dtype=torch.float32, device="cpu")
+    self.register_buffer("cpu_bands",
+                         torch.arange(4, dtype=torch.float32, device="cpu"),
+                         persistent=False)
+
+  @classmethod
+  def from_config(cls, config=None):
+    del config
+    return cls()
+
+  @classmethod
+  def load_config(cls, path):
+    del path
+    return {}
+
+  def save_config(self, path):
+    Path(path).mkdir(parents=True, exist_ok=True)
+    (Path(path) / "config.json").write_text("{}", encoding="utf-8")
+
+
+class _MixedMetaConcreteToy(_ConstantBufferToy):
+  """Meta constructor buffers plus concrete CPU constructor state."""
+
+  def __init__(self, dim: int = 16) -> None:
+    super().__init__(dim)
+    self.rope_bands = torch.arange(8, dtype=torch.float32, device="cpu")
+    self.register_buffer("cpu_bands",
+                         torch.arange(4, dtype=torch.float32, device="cpu"),
+                         persistent=False)
+
+
 def _write_component_source(component_dir: Path, dim: int = 16) -> None:
   from safetensors.torch import save_file
 
@@ -315,7 +352,7 @@ def test_manifest_loader_roundtrip_for_allowed_buffers(tmp_path, allow_quant_bac
     binding=binding,
     journal=journal,
     shard_size_bytes=1024,
-    nonpersistent_buffers=buffers,
+    nonpersistent_buffers=spec,
   )
   assert manifest["nonpersistent_buffers"] == spec
   default_manifest = runner_module._component_manifest(
@@ -364,7 +401,7 @@ def test_resolve_state_allowlist_handles_buffers_and_attributes() -> None:
   assert "missing" in message
   assert "Non-persistent buffers" in message and "tensor attributes" in message
   assert "freqs" in message and "rope" in message
-  with pytest.raises(ValueError, match="ambiguous"):
+  with pytest.raises(ValueError, match="non-persistent buffer"):
     resolve(["same"], ["same"], None)
   with pytest.raises(ValueError, match="ambiguous"):
     resolve(["same"], ["same"], ["same"])
@@ -461,7 +498,7 @@ def test_mixed_manifest_loader_roundtrip_passes_assert_materialized(
                                                binding=binding,
                                                journal=journal,
                                                shard_size_bytes=1024,
-                                               nonpersistent_buffers=buffers,
+                                               nonpersistent_buffers=buffer_spec,
                                                tensor_attributes=attribute_spec)
   assert manifest["nonpersistent_buffers"] == buffer_spec
   assert manifest["tensor_attributes"] == attribute_spec
@@ -496,3 +533,195 @@ def test_constructor_state_rejects_meta_and_nonfinite_values(allow_quant_backend
     runner_module._materialize_constructor_state(_NonFiniteToy, {}, attribute_names=("bad_attr", ))
   with pytest.raises(ValueError, match="non-finite"):
     runner_module._materialize_constructor_state(_NonFiniteToy, {}, buffer_names=("bad_buf", ))
+
+
+def test_meta_candidates_exclude_concrete_cpu_state() -> None:
+  candidates = support_module.meta_non_persistent_state_candidates
+  shell = _meta_shell(_MixedMetaConcreteToy)
+  assert shell.rope_bands.device.type == "cpu" and not shell.rope_bands.is_meta
+  assert shell.cpu_bands.device.type == "cpu" and not shell.cpu_bands.is_meta
+  assert candidates(shell) == (["extra_rope", "freqs"], [])
+  assert candidates(_ConcreteOnlyStateToy()) == ([], [])
+
+  buffers, attributes = candidates(shell)
+  with pytest.raises(ValueError) as excinfo:
+    support_module.resolve_non_persistent_state_allowlist(buffers, attributes, None)
+  message = str(excinfo.value)
+  assert "freqs" in message and "extra_rope" in message
+  assert "rope_bands" not in message and "cpu_bands" not in message
+
+  for bad in (("freqs", "extra_rope", "rope_bands"), ("rope_bands", ), ("cpu_bands", )):
+    with pytest.raises(ValueError) as excinfo:
+      support_module.resolve_non_persistent_state_allowlist(buffers, attributes, bad)
+    message = str(excinfo.value)
+    assert "do not match any meta non-persistent buffer or tensor attribute" in message
+    assert bad[-1] in message
+    assert ("Non-persistent buffers (2): ['extra_rope', 'freqs']; tensor attributes (0): []"
+            in message)
+
+
+def test_prepare_component_concrete_state_needs_no_allowlist(tmp_path,
+                                                             allow_quant_backends) -> None:
+  component_dir = tmp_path / "component"
+  _write_component_source(component_dir)
+  config = _toy_config()
+
+  info = runner_module._prepare_component(name="transformer",
+                                          cls=_ConcreteOnlyStateToy,
+                                          component_dir=component_dir,
+                                          config=config)
+  assert info["nonpersistent_buffers"] == {}
+  assert info["tensor_attributes"] == {}
+  shell = info["shell"]
+  assert not shell.rope_bands.is_meta and shell.rope_bands.device.type == "cpu"
+  assert not shell.cpu_bands.is_meta and shell.cpu_bands.device.type == "cpu"
+  for concrete in ("rope_bands", "cpu_bands"):
+    with pytest.raises(ValueError, match="do not match any meta"):
+      runner_module._prepare_component(name="transformer",
+                                       cls=_ConcreteOnlyStateToy,
+                                       component_dir=component_dir,
+                                       config=config,
+                                       allow_non_persistent_buffers=(concrete, ))
+
+  with pytest.raises(ValueError) as excinfo:
+    runner_module._prepare_component(name="transformer",
+                                     cls=_MixedMetaConcreteToy,
+                                     component_dir=component_dir,
+                                     config=config)
+  message = str(excinfo.value)
+  assert "freqs" in message and "extra_rope" in message
+  assert "rope_bands" not in message and "cpu_bands" not in message
+
+  mixed = runner_module._prepare_component(name="transformer",
+                                           cls=_MixedMetaConcreteToy,
+                                           component_dir=component_dir,
+                                           config=config,
+                                           allow_non_persistent_buffers=("freqs", "extra_rope"))
+  assert set(mixed["nonpersistent_buffers"]) == {"freqs", "extra_rope"}
+  assert mixed["tensor_attributes"] == {}
+  assert "cpu_bands" not in mixed["nonpersistent_buffers"]
+  assert runner_module._save_tensor_attributes(component_dir, mixed["tensor_attributes"]
+                                               or None) is None
+  assert not (component_dir / "attributes.safetensors").exists()
+
+  binding = SimpleNamespace(jobs=(),
+                            native_layers={},
+                            storage_dtypes={},
+                            tp_plan=None,
+                            auto_precision=None)
+  journal = SimpleNamespace(files=[], output_bytes=0, digests={})
+  default_manifest = runner_module._component_manifest(component="transformer",
+                                                       class_ref="tests:MixedMetaConcreteToy",
+                                                       config=config,
+                                                       binding=binding,
+                                                       journal=journal,
+                                                       shard_size_bytes=1024)
+  buffer_spec = runner_module._save_nonpersistent_buffers(component_dir,
+                                                          mixed["nonpersistent_buffers"])
+  manifest = runner_module._component_manifest(component="transformer",
+                                               class_ref="tests:MixedMetaConcreteToy",
+                                               config=config,
+                                               binding=binding,
+                                               journal=journal,
+                                               shard_size_bytes=1024,
+                                               nonpersistent_buffers=buffer_spec,
+                                               tensor_attributes=None)
+  assert "tensor_attributes" not in manifest
+  assert manifest["nonpersistent_buffers"] == buffer_spec
+  assert set(manifest) - set(default_manifest) == {"nonpersistent_buffers"}
+
+
+def test_build_binding_candidates_ignore_concrete_state(tmp_path, allow_quant_backends) -> None:
+  component_dir = tmp_path / "component"
+  _write_component_source(component_dir)
+  shell = _meta_shell(_MixedMetaConcreteToy)
+  index = binding_module.SourceWeightIndex.load(component_dir)
+  config = _toy_config()
+
+  with pytest.raises(ValueError) as excinfo:
+    binding_module.build_binding(component="transformer",
+                                 shell=shell,
+                                 config=config,
+                                 source_index=index)
+  message = str(excinfo.value)
+  assert "non-persistent buffer" in message
+  assert "freqs" in message and "extra_rope" in message
+  assert "rope_bands" not in message and "cpu_bands" not in message
+
+  with pytest.raises(ValueError, match="do not match any meta"):
+    binding_module.build_binding(component="transformer",
+                                 shell=shell,
+                                 config=config,
+                                 source_index=index,
+                                 allow_non_persistent_buffers=("freqs", "extra_rope", "rope_bands"))
+  binding = binding_module.build_binding(component="transformer",
+                                         shell=shell,
+                                         config=config,
+                                         source_index=index,
+                                         allow_non_persistent_buffers=("freqs", "extra_rope"))
+  assert binding.allowed_non_persistent_buffers == ("freqs", "extra_rope")
+  assert binding.allowed_tensor_attributes == ()
+  assert not any("freqs" in key or "extra_rope" in key or "rope_bands" in key
+                 for key in binding.target_specs)
+
+
+def test_prepare_component_magi2_base_concrete_bands_default(tmp_path,
+                                                             allow_quant_backends) -> None:
+  import dataclasses
+  import json
+
+  from safetensors.torch import save_file
+
+  from cache_dit.models.pipelines.magi2.base_configuration import Magi2BaseConfig, \
+      Magi2BaseMoEConfig
+  from cache_dit.models.pipelines.magi2.base_transformer import Magi2BaseTransformer
+
+  moe = dataclasses.replace(Magi2BaseMoEConfig(), layers=(0, ))
+  component_config = dataclasses.replace(Magi2BaseConfig(),
+                                         num_layers=1,
+                                         multimodal_layers=(),
+                                         moe=moe,
+                                         packed_experts=True)
+  component_dir = tmp_path / "transformer"
+  component_dir.mkdir()
+  (component_dir / "config.json").write_text(json.dumps(component_config.to_dict()),
+                                             encoding="utf-8")
+  save_file({"dummy": torch.zeros(1, dtype=torch.bfloat16)},
+            str(component_dir / "model.safetensors"))
+  config = QuantizeConfig(backend="cache_dit", quant_type="nvfp4", regional_quantize=False)
+
+  info = runner_module._prepare_component(name="transformer",
+                                          cls=Magi2BaseTransformer,
+                                          component_dir=component_dir,
+                                          config=config)
+  shell = info["shell"]
+  bands = shell.pre_adapter.rope.bands
+  assert not bands.is_meta and bands.device.type == "cpu" and bands.dtype == torch.float32
+  assert info["nonpersistent_buffers"] == {}
+  assert info["tensor_attributes"] == {}
+  with pytest.raises(ValueError) as excinfo:
+    runner_module._prepare_component(name="transformer",
+                                     cls=Magi2BaseTransformer,
+                                     component_dir=component_dir,
+                                     config=config,
+                                     allow_non_persistent_buffers=("pre_adapter.rope.bands", ))
+  message = str(excinfo.value)
+  assert "pre_adapter.rope.bands" in message
+  assert "do not match any meta non-persistent buffer or tensor attribute" in message
+  assert "Non-persistent buffers (0): []; tensor attributes (0): []" in message
+
+  binding = SimpleNamespace(jobs=(),
+                            native_layers={},
+                            storage_dtypes={},
+                            tp_plan=None,
+                            auto_precision=None)
+  journal = SimpleNamespace(files=[], output_bytes=0, digests={})
+  manifest = runner_module._component_manifest(component="transformer",
+                                               class_ref="cache_dit:Magi2BaseTransformer",
+                                               config=config,
+                                               binding=binding,
+                                               journal=journal,
+                                               shard_size_bytes=1024)
+  assert "tensor_attributes" not in manifest
+  assert "nonpersistent_buffers" not in manifest
+  assert not (component_dir / "attributes.safetensors").exists()
