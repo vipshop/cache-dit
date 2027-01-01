@@ -650,8 +650,8 @@ def _resolve_auto_precision(auto_precision: Optional[Dict[str, Any]],
     value = auto_precision["budget_ratio"]
     if isinstance(value, bool) or not isinstance(value, (int, float)):
       raise TypeError(f"auto_precision['budget_ratio'] must be a float, got {type(value)}.")
-    if not 0.0 < float(value) <= 1.0:
-      raise ValueError(f"auto_precision['budget_ratio'] must be in (0, 1], got {value!r}.")
+    if not 0.0 <= float(value) <= 1.0:
+      raise ValueError(f"auto_precision['budget_ratio'] must be in [0, 1], got {value!r}.")
     resolved["budget_ratio"] = float(value)
   if "calibration_fn" in auto_precision:
     value = auto_precision["calibration_fn"]

@@ -374,12 +374,34 @@ def run_group(module: nn.Module, config: QuantizeConfig, quant_type: str,
 def set_mixed_metadata(module: nn.Module, config: QuantizeConfig, fp8_layers: list[str],
                        fp8_skipped: dict[str, str], fp4_layers: list[str],
                        fp4_skipped: dict[str, str]) -> None:
-  """Attach root quantization metadata for a mixed-family module."""
+  """Attach root quantization metadata for a mixed-family module.
 
-  module._is_quantized = True
-  module._quantize_config = config
-  module._quantize_type = config.quant_type
-  module._exclude_layers = list(config.exclude_layers or [])
+  ``_is_quantized`` reflects whether the module actually has at least one native FP8 or NVFP4
+  replacement layer. A plan that keeps every layer in BF16 (zero native quantized layers) sets
+  ``_is_quantized`` to ``False`` and clears stale ``_quantize_config``/``_quantize_type``/
+  ``_exclude_layers`` root attributes, leaving the module indistinguishable from a plain BF16
+  module for cache, adapter, Ray transfer and tensor-parallel paths; auto-precision provenance is
+  still recorded separately by the caller on ``_auto_precision_plan``/``_auto_precision_result``.
+  With at least one native quantized layer the config/type/exclude provenance is recorded as
+  before.
+
+  :param module: Root module whose metadata is recorded.
+  :param config: Effective quantization config retained as provenance for native layers.
+  :param fp8_layers: Names of layers actually replaced by native FP8 modules.
+  :param fp8_skipped: FP8 skip reasons keyed by layer name.
+  :param fp4_layers: Names of layers actually replaced by native NVFP4 modules.
+  :param fp4_skipped: FP4 skip reasons keyed by layer name.
+  """
+
+  module._is_quantized = bool(fp8_layers or fp4_layers)
+  if module._is_quantized:
+    module._quantize_config = config
+    module._quantize_type = config.quant_type
+    module._exclude_layers = list(config.exclude_layers or [])
+  else:
+    for attr in ("_quantize_config", "_quantize_type", "_exclude_layers"):
+      if hasattr(module, attr):
+        delattr(module, attr)
   if fp8_layers:
     module._fp8_quantized_layers = tuple(fp8_layers)
     module._fp8_skipped_layers = dict(fp8_skipped)

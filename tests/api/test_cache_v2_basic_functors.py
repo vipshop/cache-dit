@@ -494,3 +494,386 @@ def test_cosmos3_v2_decision_follows_the_generation_stream():
   assert _total(cached, "compute_blocks") < _total(cached, "dispatch_blocks")
   _assert_outputs_close(cached_pass, computed)
   cache_dit.disable_cache(adapter)
+
+
+def test_evaluate_auto_precision_plans_oracle_baselines_and_rng(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """The plan evaluator matches an independent hand oracle and leaves state untouched."""
+  import json
+
+  import cache_dit.quantization.auto_precision_eval as evaluation
+  from cache_dit.quantization import evaluate_auto_precision_plans
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.config import QuantizeConfig
+
+  class _Linear(torch.nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      values = torch.arange(16, dtype=torch.float32).reshape(4, 4) * 0.05 + 0.1
+      self.weight = torch.nn.Parameter(values)
+
+    def forward(self, hidden_states: torch.Tensor, scale: float = 1.0):
+      return torch.nn.functional.linear(hidden_states, self.weight) * float(scale)
+
+  factors = {"exact_plan": 0.8, "fixed_role": 0.7, "all_low": 0.6}
+
+  def _fake_execute(module, spec, context):
+    del context
+    factor = factors[spec["kind"]]
+    with torch.no_grad():
+      module.weight.mul_(factor)
+    module._eval_meta = {
+      "selected_params": {
+        "exact_plan": 16,
+        "fixed_role": 8,
+        "all_low": 0
+      }[spec["kind"]],
+      "budget_params": {
+        "exact_plan": 8,
+        "fixed_role": 4,
+        "all_low": 0
+      }[spec["kind"]],
+      "selected_layer_count": 1 if spec["kind"] != "all_low" else 0,
+      "estimated_weight_bytes": 16,
+      "budget_ratio": spec.get("budget_ratio"),
+      "low_quant_type": spec.get("low_quant_type"),
+      "high_quant_type": spec.get("high_quant_type"),
+      "plan_policy": spec["kind"],
+      "plan_hash": None,
+    }
+    return module
+
+  monkeypatch.setattr(evaluation, "_execute_candidate", _fake_execute)
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *a, **kw: True))
+  torch.manual_seed(11)
+  model = _Linear()
+  original_weight = model.weight.detach().clone()
+  inputs = [
+    {
+      "hidden_states": torch.randn(2, 4),
+      "scale": 0.5
+    },
+    {
+      "hidden_states": torch.randn(2, 4),
+      "scale": 1.5
+    },
+  ]
+  input_copies = copy.deepcopy(inputs)
+  plan = {
+    "format_version": 1,
+    "match": "exact",
+    "model": {
+      "class": "tests.toy:_Linear",
+      "candidate_fingerprint": "0" * 64
+    },
+    "low_quant_type": "nvfp4",
+    "high_layers": {
+      "weight": "float8_per_row"
+    },
+    "low_layers": {},
+    "candidate_layers": ["weight"],
+    "supported_low_layers": ["weight"],
+    "layer_metadata": {
+      "weight": {
+        "candidate_names": ["weight"],
+        "num_params": 16,
+        "weight_shape": [4, 4],
+        "low_reason": None,
+        "high_reason": None,
+        "shard_mode": None,
+        "tp_size": 1,
+        "has_bias": False
+      }
+    },
+    "fp4_kwargs": {
+      "weight_scale_search": "rtn"
+    },
+    "topology": {
+      "world_size": 1
+    },
+    "report": {
+      "policy": "observer",
+      "budget_ratio": 0.5,
+      "budget_params": 8,
+      "eligible_params": 16,
+      "high_quant_type": "float8_per_row"
+    },
+  }
+  cpu_rng = torch.get_rng_state().clone()
+  report = evaluate_auto_precision_plans(
+    model,
+    candidates=[
+      {
+        "name": "exact_c",
+        "kind": "exact_plan",
+        "plan": plan
+      },
+      {
+        "name": "fixed_c",
+        "kind": "fixed_role",
+        "budget_ratio": 0.25,
+        "high_quant_type": "float8_per_row"
+      },
+      {
+        "name": "low_c",
+        "kind": "all_low"
+      },
+    ],
+    inputs=inputs,
+    quant_type="nvfp4",
+    include_baselines=True,
+  )
+  assert torch.equal(torch.get_rng_state(), cpu_rng)
+  assert [row["name"] for row in report["rows"]
+          ] == ["exact_c", "fixed_c", "low_c", "all_low", "fixed_role_baseline"]
+  assert [row["kind"] for row in report["rows"]
+          ] == ["exact_plan", "fixed_role", "all_low", "all_low", "fixed_role"]
+  assert report["rows"][4]["budget_ratio"] == 0.5
+  assert report["rows"][4]["high_quant_type"] == "float8_per_row"
+  assert report["metric"] == "velocity_rel_l2"
+  assert report["num_inputs"] == 2
+  assert report["velocity_shapes"] == [[2, 4], [2, 4]]
+  json.dumps(report, allow_nan=False)
+  assert torch.equal(model.weight, original_weight)
+  for original, snapshot in zip(inputs, input_copies):
+    assert torch.equal(original["hidden_states"], snapshot["hidden_states"])
+  with torch.no_grad():
+    reference = [
+      torch.nn.functional.linear(item["hidden_states"], original_weight) * item["scale"]
+      for item in inputs
+    ]
+  for row in report["rows"]:
+    factor = factors[row["kind"]]
+    expected = [
+      float(
+        torch.linalg.vector_norm(
+          (factor - 1.0) * ref.double(), ord=2) / torch.linalg.vector_norm(ref.double(), ord=2))
+      for ref in reference
+    ]
+    for got, want in zip(row["rel_l2"]["per_sample"], expected):
+      assert abs(got - want) <= 1e-6
+    assert abs(row["rel_l2"]["mean"] - sum(expected) / len(expected)) <= 1e-6
+    assert row["is_finite"] is True
+
+  repeat = evaluate_auto_precision_plans(
+    model,
+    candidates=[
+      {
+        "name": "exact_c",
+        "kind": "exact_plan",
+        "plan": plan
+      },
+      {
+        "name": "fixed_c",
+        "kind": "fixed_role",
+        "budget_ratio": 0.25,
+        "high_quant_type": "float8_per_row"
+      },
+      {
+        "name": "low_c",
+        "kind": "all_low"
+      },
+    ],
+    inputs=inputs,
+    quant_type="nvfp4",
+    include_baselines=True,
+  )
+  assert repeat == report
+
+  fixed_config = QuantizeConfig(backend="cache_dit",
+                                quant_type="nvfp4",
+                                regional_quantize=False,
+                                auto_precision={
+                                  "policy": "fixed_role",
+                                  "high_quant_type": "float8_per_row",
+                                  "budget_ratio": 0.25,
+                                })
+  configured = evaluate_auto_precision_plans(
+    model,
+    candidates=[{
+      "name": "configured_fixed",
+      "kind": "fixed_role"
+    }],
+    inputs=inputs,
+    fixed_role_config=fixed_config,
+    include_baselines=False,
+  )
+  assert [row["name"] for row in configured["rows"]] == ["configured_fixed"]
+  assert configured["rows"][0]["budget_ratio"] == 0.25
+
+
+def test_evaluate_auto_precision_plans_baselines_nonfinite_and_errors(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """Multiple derived baselines, non-finite JSON safety and fail-closed validation."""
+  import json
+
+  import cache_dit.quantization.auto_precision_eval as evaluation
+  from cache_dit.quantization import evaluate_auto_precision_plans
+
+  class _Linear(torch.nn.Module):
+
+    def __init__(self, weight: torch.Tensor) -> None:
+      super().__init__()
+      self.weight = torch.nn.Parameter(weight.clone())
+
+    def forward(self, hidden_states: torch.Tensor):
+      return torch.nn.functional.linear(hidden_states, self.weight)
+
+  def _plan(ratio: float, name: str) -> dict:
+    return {
+      "format_version": 1,
+      "match": "exact",
+      "model": {
+        "class": name,
+        "candidate_fingerprint": "1" * 64
+      },
+      "low_quant_type": "nvfp4",
+      "high_layers": {
+        "weight": "float8_per_row"
+      },
+      "low_layers": {},
+      "candidate_layers": ["weight"],
+      "supported_low_layers": ["weight"],
+      "layer_metadata": {
+        "weight": {
+          "candidate_names": ["weight"],
+          "num_params": 16,
+          "weight_shape": [4, 4],
+          "low_reason": None,
+          "high_reason": None,
+          "shard_mode": None,
+          "tp_size": 1,
+          "has_bias": False
+        }
+      },
+      "fp4_kwargs": {
+        "weight_scale_search": "rtn"
+      },
+      "topology": {
+        "world_size": 1
+      },
+      "report": {
+        "policy": "observer",
+        "budget_ratio": ratio,
+        "high_quant_type": "float8_per_row"
+      },
+    }
+
+  def _fake_execute(module, spec, context):
+    del context
+    if spec["name"] == "ones_candidate":
+      return _Linear(torch.ones_like(module.weight))
+    module._eval_meta = {
+      "selected_params": 16,
+      "budget_params": 8,
+      "selected_layer_count": 1,
+      "estimated_weight_bytes": 16,
+      "budget_ratio": spec.get("budget_ratio"),
+      "low_quant_type": spec.get("low_quant_type"),
+      "high_quant_type": spec.get("high_quant_type"),
+      "plan_policy": spec["kind"],
+      "plan_hash": None,
+    }
+    return module
+
+  monkeypatch.setattr(evaluation, "_execute_candidate", _fake_execute)
+  model = _Linear(torch.zeros(4, 4))
+  inputs = [{"hidden_states": torch.ones(2, 4)}]
+  report = evaluate_auto_precision_plans(
+    model,
+    candidates=[
+      {
+        "name": "plan_a",
+        "kind": "exact_plan",
+        "plan": _plan(0.2, "a")
+      },
+      {
+        "name": "plan_b",
+        "kind": "exact_plan",
+        "plan": _plan(0.5, "b")
+      },
+    ],
+    inputs=inputs,
+    quant_type="nvfp4",
+    include_baselines=True,
+  )
+  names = [row["name"] for row in report["rows"]]
+  assert names == [
+    "plan_a", "plan_b", "all_low", "fixed_role_baseline_for:plan_a",
+    "fixed_role_baseline_for:plan_b"
+  ]
+  assert report["rows"][3]["budget_ratio"] == 0.2
+  assert report["rows"][4]["budget_ratio"] == 0.5
+  json.dumps(report, allow_nan=False)
+
+  without_baselines = evaluate_auto_precision_plans(
+    model,
+    candidates=[{
+      "name": "plan_a",
+      "kind": "exact_plan",
+      "plan": _plan(0.2, "a")
+    }],
+    inputs=inputs,
+    quant_type="nvfp4",
+    include_baselines=False,
+  )
+  assert [row["name"] for row in without_baselines["rows"]] == ["plan_a"]
+
+  non_finite = evaluate_auto_precision_plans(
+    model,
+    candidates=[{
+      "name": "ones_candidate",
+      "kind": "all_low"
+    }],
+    inputs=inputs,
+    quant_type="nvfp4",
+    include_baselines=False,
+  )
+  row = non_finite["rows"][0]
+  assert row["is_finite"] is False
+  assert row["rel_l2"]["per_sample"] == [None]
+  assert row["rel_l2"]["mean"] is None
+  json.dumps(non_finite, allow_nan=False)
+
+  with pytest.raises(ValueError, match="at least one candidate"):
+    evaluate_auto_precision_plans(model, [], inputs, quant_type="nvfp4")
+  with pytest.raises(ValueError, match="at least one keyword"):
+    evaluate_auto_precision_plans(model, [{
+      "name": "low",
+      "kind": "all_low"
+    }], [],
+                                  quant_type="nvfp4")
+  with pytest.raises(ValueError, match="unsupported kind"):
+    evaluate_auto_precision_plans(model, [{
+      "name": "bad",
+      "kind": "custom"
+    }],
+                                  inputs,
+                                  quant_type="nvfp4")
+  with pytest.raises(ValueError, match="invalid exact plan"):
+    evaluate_auto_precision_plans(model, [{
+      "name": "bad_plan",
+      "kind": "exact_plan",
+      "plan": {
+        "format_version": 1
+      }
+    }],
+                                  inputs,
+                                  quant_type="nvfp4")
+  with pytest.raises(TypeError, match="builder must return an nn.Module"):
+    evaluate_auto_precision_plans(lambda: 1, [{
+      "name": "low",
+      "kind": "all_low"
+    }],
+                                  inputs,
+                                  quant_type="nvfp4")
+  quantized = _Linear(torch.zeros(4, 4))
+  quantized._is_quantized = True
+  with pytest.raises(ValueError, match="unquantized module"):
+    evaluate_auto_precision_plans(quantized, [{
+      "name": "low",
+      "kind": "all_low"
+    }],
+                                  inputs,
+                                  quant_type="nvfp4")

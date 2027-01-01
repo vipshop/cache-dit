@@ -1760,3 +1760,125 @@ def test_flux2_klein_kv_rejects_context_parallelism():
     parallelism_config=ParallelismConfig(ulysses_size=2),
   )
   assert isinstance(plan, dict) and "" in plan and "proj_out" in plan
+
+
+def test_set_mixed_metadata_zero_native_layers_clears_quantized_state(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """Zero native layers means `_is_quantized=False` and no stale quantize metadata."""
+  from cache_dit.caching.block_adapters import BlockAdapter
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.precision_plan import set_mixed_metadata
+  from cache_dit.utils import check_quantized, has_quantized_modules
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *a, **kw: True))
+  config = QuantizeConfig(backend="cache_dit", quant_type="nvfp4", regional_quantize=False)
+  module = torch.nn.Module()
+  module.fc = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+  set_mixed_metadata(module, config, [], {}, [], {})
+  assert module._is_quantized is False
+  for attr in ("_quantize_config", "_quantize_type", "_exclude_layers", "_fp8_quantized_layers",
+               "_fp8_skipped_layers", "_fp4_quantized_layers", "_fp4_skipped_layers"):
+    assert not hasattr(module, attr), attr
+  assert BlockAdapter.is_quantized(module) is False
+  assert check_quantized(module) is False
+  assert has_quantized_modules(module) is False
+
+  module._quantize_config = object()
+  module._quantize_type = "nvfp4"
+  module._exclude_layers = ["stale"]
+  module._fp8_quantized_layers = ("stale", )
+  module._fp8_skipped_layers = {"stale": "reason"}
+  module._fp4_quantized_layers = ("stale", )
+  module._fp4_skipped_layers = {"stale": "reason"}
+  module._is_quantized = True
+  set_mixed_metadata(module, config, [], {}, [], {})
+  assert type(module._is_quantized) is bool and module._is_quantized is False
+  for attr in ("_quantize_config", "_quantize_type", "_exclude_layers", "_fp8_quantized_layers",
+               "_fp8_skipped_layers", "_fp4_quantized_layers", "_fp4_skipped_layers"):
+    assert not hasattr(module, attr), attr
+
+  fp8 = torch.nn.Module()
+  fp8.fc = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+  set_mixed_metadata(fp8, config, ["fc"], {}, [], {})
+  assert fp8._is_quantized is True
+  assert fp8._quantize_config is config
+  assert fp8._quantize_type == "nvfp4"
+  assert fp8._exclude_layers == list(config.exclude_layers or [])
+  assert fp8._fp8_quantized_layers == ("fc", )
+
+  fp4 = torch.nn.Module()
+  fp4.fc = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+  set_mixed_metadata(fp4, config, [], {}, ["fc"], {})
+  assert fp4._is_quantized is True
+  assert fp4._fp4_quantized_layers == ("fc", )
+  assert BlockAdapter.is_quantized(fp4) is True
+  assert check_quantized(fp4) is True
+
+
+def test_execute_all_bf16_plan_keeps_module_unquantized(monkeypatch: pytest.MonkeyPatch) -> None:
+  """Executing a 0-native-layer exact plan preserves provenance without quantized flags."""
+  from cache_dit.caching.block_adapters import BlockAdapter
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization.auto_precision_replay import execute_auto_precision_plan
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.utils import check_quantized, has_quantized_modules
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *a, **kw: True))
+  model = torch.nn.Module()
+  model.fc = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+  original_weight = model.fc.weight.detach().clone()
+  plan = {
+    "format_version": 1,
+    "match": "exact",
+    "model": {
+      "class": "tests.toy:_Linear",
+      "candidate_fingerprint": "0" * 64,
+    },
+    "low_quant_type": "nvfp4",
+    "high_layers": {
+      "fc": "bf16"
+    },
+    "low_layers": {},
+    "candidate_layers": ["fc"],
+    "supported_low_layers": ["fc"],
+    "layer_metadata": {
+      "fc": {
+        "candidate_names": ["fc"],
+        "num_params": 16,
+        "weight_shape": [4, 4],
+        "low_reason": None,
+        "high_reason": None,
+        "shard_mode": None,
+        "tp_size": 1,
+        "has_bias": False,
+      }
+    },
+    "fp4_kwargs": {
+      "weight_scale_search": "rtn"
+    },
+    "topology": {
+      "world_size": 1
+    },
+    "report": {
+      "policy": "fixed_role",
+      "budget_ratio": 1.0,
+      "budget_params": 16,
+      "eligible_params": 16,
+      "high_quant_type": "bf16",
+    },
+  }
+  config = QuantizeConfig(backend="cache_dit", quant_type="nvfp4", regional_quantize=False)
+  execute_auto_precision_plan(model, config, plan)
+  assert type(model.fc) is torch.nn.Linear
+  assert torch.equal(model.fc.weight, original_weight)
+  assert model._is_quantized is False
+  for attr in ("_quantize_config", "_quantize_type", "_exclude_layers", "_fp8_quantized_layers",
+               "_fp4_quantized_layers"):
+    assert not hasattr(model, attr), attr
+  assert BlockAdapter.is_quantized(model) is False
+  assert check_quantized(model) is False
+  assert has_quantized_modules(model) is False
+  assert model._auto_precision_plan == plan
+  assert model._auto_precision_result["low_layers"] == {}
+  assert model._auto_precision_result["high_layers"] == {"fc": "bf16"}
