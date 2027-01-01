@@ -1453,6 +1453,81 @@ memory, image quality or latency, and is distinct both from metadata-only checks
 and from full-scale (482B-class TP8) payload conversion and pipeline inference
 acceptance.
 
+## Comparing AutoPrecision Plans by Velocity Error
+
+`evaluate_auto_precision_plans` is a read-only offline diagnostic that compares candidate
+AutoPrecision plans on fixed inputs by their velocity relative L2 error against the unquantized
+float model. **Honesty boundary:** fixed-input velocity rel-L2 is only a proxy screening metric
+for candidate plans. It measures velocity tensor deviation on the supplied inputs and **cannot
+replace RGB image three-layer visual acceptance (PSNR/SSIM plus local no-ROI heatmap review)**,
+nor can it guarantee the absence of visual or semantic structural artifacts; the AP-9 and C05
+evaluations showed plans with higher global PSNR/SSIM that still drifted local object structure.
+Always validate the chosen plan with the full visual acceptance gates. The function does not
+enter any default quantization path, does not change the exact plan schema and makes no quality
+superiority recommendation.
+
+```python
+from cache_dit.quantization import evaluate_auto_precision_plans
+
+report = evaluate_auto_precision_plans(
+  transformer,  # unquantized nn.Module, or a zero-argument builder returning fresh ones
+  candidates=[
+    {
+      "name": "fixed_role_0.1",
+      "kind": "fixed_role",
+      "budget_ratio": 0.1,
+      "high_quant_type": "float8_per_row",
+    },
+    {"name": "observer_plan", "kind": "exact_plan", "plan": saved_exact_plan},
+  ],
+  inputs=[
+    {
+      "hidden_states": hidden_states,
+      "timestep": timestep,
+      "encoder_hidden_states": encoder_hidden_states,
+      "pooled_projections": pooled_projections,
+      "txt_ids": txt_ids,
+      "img_ids": img_ids,
+      "guidance": guidance,
+    },
+  ],
+  quant_type="nvfp4",
+)
+```
+
+- **Candidate kinds.** `exact_plan` takes a schema-validated exact plan (`"plan"`) and executes it
+  in memory with the production replay path (no plan file is written or read). `fixed_role`
+  builds a deterministic `policy="fixed_role"` plan/execution from `budget_ratio` and
+  `high_quant_type` (item values, top-level `budget_ratio`, or `fixed_role_config`). `all_low`
+  runs the plain production quantization for the base low type (no `auto_precision`; defaults
+  match the CLI `nvfp4,cache_dit` configuration).
+- **Inputs and outputs.** Each input is a keyword-argument mapping passed as `model(**kwargs)`;
+  tensors are cloned to the temporary model's device and floating dtype without mutating the
+  caller's tensors. The velocity output may be a `torch.Tensor`, an object with a `.sample`
+  tensor (for example a diffusers model output), or a tuple/list whose first element is a Tensor;
+  shapes must match the float reference. Each row reports
+  `rel_l2 = ||v_cand - v_ref||_2 / ||v_ref||_2` (float64 `torch.linalg.vector_norm`) as
+  `rel_l2.mean`/`min`/`max`/`per_sample. Non-finite values are emitted as `None` with
+  `is_finite=False` so `json.dumps(report, allow_nan=False)` always succeeds.
+- **Automatic baselines.** With `include_baselines=True` (default) the report always appends an
+  `all_low` baseline row and same-budget `fixed_role` baseline row(s) for exact-plan candidates.
+  The budget is derived from the plan report (`budget_ratio`, then `fixed_role_config`, then
+  `budget_params / eligible_params` or layer parameter ratios), deduplicated by budget and high
+  type, and named `fixed_role_baseline` or `fixed_role_baseline_for:<first candidate>` when
+  multiple budgets exist. Pass `include_baselines=False` to evaluate only the caller's
+  candidates.
+- **Accounting.** Rows include `selected_params`, `budget_params`, `selected_layer_count` and an
+  approximate `estimated_weight_bytes` (weight storage only: `bf16` 16 bit, `float8_*` 8 bit,
+  `nvfp4*`/`mxfp4*` 4 bit; scales, metadata and activations are excluded), plus plan provenance
+  (`plan_policy`, `plan_hash`, `budget_ratio`, quant types and a config summary).
+- **Isolation.** The evaluator never mutates the caller's module (`nn.Module` inputs are
+  deep-copied per temporary run; a zero-argument `builder` is called for every temporary model),
+  clones every input tensor, restores the global CPU and CUDA RNG state in a `finally` block
+  (the evaluator consumes no RNG; `seed` is recorded in report metadata only) and fails closed
+  with explicit `TypeError`/`ValueError` for invalid arguments, quantized inputs, invalid plans
+  or mismatched velocity shapes. It is exported from `cache_dit.quantization`
+  (`evaluate_auto_precision_plans`), not from the `cache_dit` top-level namespace.
+
 ## Explain a Quantization Plan (read-only)
 
 `explain_quantize_plan(module, config, *, include_layers=True)` returns a JSON-safe audit report
