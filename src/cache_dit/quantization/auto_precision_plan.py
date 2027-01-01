@@ -13,12 +13,15 @@ from typing import Any, Mapping
 import torch
 from torch import nn
 
+from ..logger import init_logger
 from .precision_plan import _global_weight_num_params
 from .precision_plan import _global_weight_shape
 from .precision_plan import _layer_shard_metadata
 from .precision_plan import collect_auto_meta
 from .precision_plan import layer_support_reason
 from .precision_plan import native_family
+
+logger = init_logger(__name__)
 
 AUTO_PRECISION_PLAN_FORMAT_VERSION = 1
 _AUTO_PLAN_KEYS = {
@@ -453,10 +456,12 @@ def validate_auto_precision_plan_snapshot(
   """Validate recorded layer geometry without reconstructing transient selection callbacks.
 
   Component checkpoints intentionally do not serialize ``filter_fn``. This validator binds every
-  recorded candidate to the current shell and checks high-precision support directly; the native
-  layer map is checked separately by the checkpoint loader. It does not recompute the candidate
-  fingerprint. Meta shells may have the default FP32 dtype, and an unsharded TP shell is compared
-  using global geometry before ``tp_plan`` localization.
+  recorded candidate to the current shell and checks candidate names, high-precision support and
+  geometry; the native layer map is checked separately by the checkpoint loader. It does not
+  recompute the candidate fingerprint. Meta shells may have the default FP32 dtype, and an
+  unsharded TP shell is compared using global geometry before ``tp_plan`` localization. Extra
+  shell candidate linears outside the recorded ``candidate_layers`` are reported with a warning
+  only, so checkpoints built with a transient ``filter_fn`` or a candidate subset still load.
 
   :param module: Pristine float shell targeted by the checkpoint.
   :param config: Restored quantization config without transient callbacks.
@@ -482,6 +487,12 @@ def validate_auto_precision_plan_snapshot(
     return reason
 
   resolved = _validate_plan_binding(module, config, plan, topology)
+  recorded_high_type = _recorded_high_type(resolved)
+  if recorded_high_type is None:
+    native_high_types = set(resolved["high_layers"].values()) - {"bf16"}
+    recorded_high_type = (next(iter(native_high_types)) if len(native_high_types) == 1 else None)
+  elif recorded_high_type != "bf16" and native_family(recorded_high_type) is None:
+    recorded_high_type = None
   for name, expected in resolved["layer_metadata"].items():
     try:
       target = module.get_submodule(name)
@@ -490,11 +501,23 @@ def validate_auto_precision_plan_snapshot(
         f"Auto-precision checkpoint layer {name!r} is missing from the shell.") from exc
     inner = target.linear if isinstance(target, TensorParallelLinear) else target
     low_reason = support_reason(target, inner, resolved["low_quant_type"], expected["low_reason"])
+    if isinstance(target, TensorParallelLinear):
+      candidate_names = [name, *target._source_layer_names]
+    else:
+      candidate_names = [name]
+    high_reason = expected["high_reason"]
+    if recorded_high_type not in (None, "bf16"):
+      current_high_reason = support_reason(target, inner, recorded_high_type,
+                                           expected["high_reason"])
+      if (current_high_reason is None) != (expected["high_reason"] is None):
+        high_reason = current_high_reason
     shard_mode, tp_size, has_bias = _layer_shard_metadata(target, inner)
     actual = {
+      "candidate_names": candidate_names,
       "num_params": _global_weight_num_params(target, inner, name),
       "weight_shape": list(_global_weight_shape(target, inner, name)),
       "low_reason": low_reason,
+      "high_reason": high_reason,
       "shard_mode": shard_mode,
       "tp_size": tp_size,
       "has_bias": has_bias,
@@ -554,6 +577,34 @@ def validate_auto_precision_plan_snapshot(
     if high_reason is not None:
       raise ValueError(f"Auto-precision checkpoint cannot restore {name!r} to {high_type!r}: "
                        f"{high_reason}.")
+  from .precision_plan import _is_excluded
+  from .shard import iter_quantizable_linears
+
+  repeated_blocks = (getattr(module, "_repeated_blocks", None)
+                     or getattr(config, "repeated_blocks", None))
+  if getattr(config, "regional_quantize", False) and repeated_blocks:
+    regions = [(region_name, submodule) for region_name, submodule in module.named_modules()
+               if submodule.__class__.__name__ in repeated_blocks]
+  else:
+    regions = [("", module)]
+  excluded = list(getattr(config, "exclude_layers", None) or [])
+  filter_fn = getattr(config, "filter_fn", None)
+  seen: set[int] = set()
+  shell_candidates: set[str] = set()
+  for prefix, region in regions:
+    for _local_name, full_name, _child, inner, candidate_names in iter_quantizable_linears(
+        region, prefix, seen):
+      if _is_excluded(candidate_names, excluded):
+        continue
+      if filter_fn is not None and not filter_fn(inner, full_name):
+        continue
+      shell_candidates.add(full_name)
+  extra = sorted(shell_candidates - set(resolved["candidate_layers"]))
+  if extra:
+    logger.warning(
+      "Auto-precision checkpoint plan covers %d candidate layer(s); %d extra shell candidate "
+      "linear layer(s) are not in the plan candidate_layers and keep their current precision: %s.",
+      len(resolved["candidate_layers"]), len(extra), extra[:8])
   return resolved
 
 
