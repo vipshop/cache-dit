@@ -101,6 +101,11 @@ class BasePlatform(ABC):
     return cls.device_type == "cuda"
 
   @classmethod
+  def supports_mixed_dtype_mm(cls) -> bool:
+    """Whether ``torch.mm`` accepts mixed input dtypes with ``out_dtype``."""
+    return cls.device_type == "cuda"
+
+  @classmethod
   def supports_packed_nvfp4(cls) -> bool:
     """Whether the packed NVFP4/FlashInfer path is available."""
     return cls.device_type == "cuda"
