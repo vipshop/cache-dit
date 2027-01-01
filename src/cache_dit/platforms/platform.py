@@ -97,7 +97,7 @@ class BasePlatform(ABC):
 
   @classmethod
   def supports_flash_attention(cls) -> bool:
-    """Whether the CUDA FlashAttention provider is available on this platform."""
+    """Whether a CUDA-alike FlashAttention provider is available."""
     return cls.device_type == "cuda"
 
   @classmethod
