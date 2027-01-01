@@ -31,7 +31,11 @@ def resolve_current_platform_cls_qualname() -> str:
     return "cache_dit.platforms.platform.CudaPlatform"
   if (hasattr(torch.version, "musa") and torch.version.musa is not None
       and torch.musa.is_available()):
-    if torchada is None:
+    # Re-import through the normal import hook so embedders and tests that
+    # intentionally hide torchada receive the safe CPU fallback.
+    try:
+      import torchada as _torchada  # noqa: F401
+    except ImportError:
       return "cache_dit.platforms.platform.CpuPlatform"
 
     return "cache_dit.platforms.platform.MusaPlatform"
