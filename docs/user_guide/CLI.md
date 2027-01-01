@@ -541,6 +541,13 @@ locally disables Inductor coordinate-descent tuning.
 Legacy `cache_config` / `parallelism_config` / `quantize_config` sections are rejected. The Python
 `cache_dit.load_configs()` schema is separate and is not accepted by `--launch-config`.
 
+A relative `quantize.auto_precision.plan_path` is resolved from the current working directory
+first; when that file does not exist there but does exist next to the launch YAML, the path is
+rewritten to the sibling file (absolute paths, in-memory mappings, and paths resolvable from the
+working directory are never rewritten). A `plan_path` containing `,` or `+` cannot be written in
+the `--quantize-config` string, so pass it through the launch YAML mapping instead
+(`quantize.auto_precision.plan_path`).
+
 ## `cache_dit.serve`
 
 ```bash

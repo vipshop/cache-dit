@@ -749,6 +749,12 @@ cache_dit.quantize(transformer, config)
   and every gradient-only key, as well as unknown keys, duplicated options, null/empty
   values and boolean or unparsable `budget_ratio` values with `ValueError`
   during option parsing.
+  For a launch YAML file, a relative `quantize.auto_precision.plan_path` is tried from
+  the current working directory first and rewritten to the sibling file next to the YAML
+  when only that one exists; absolute paths and in-memory mappings are kept as written.
+  Pass any path containing `,` or `+` through the YAML mapping
+  (`quantize.auto_precision.plan_path`): the `--quantize-config` string splits entries on
+  `,` and `+`, and the parse error now points to that mapping form.
 
 - Role groups are atomic allocation units: QKV projections (`to_q/to_k/to_v`,
   `add_q/k/v_proj`, `q_proj/k_proj/v_proj`), MLP blocks (`FeedForward` / SwiGLU /

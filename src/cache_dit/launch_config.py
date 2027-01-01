@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import os
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -172,6 +173,28 @@ def _yaml_mapping(value: Any, section: str) -> dict[str, Any]:
   if not isinstance(value, Mapping):
     raise TypeError(f"Launch section '{section}' must be a mapping, got {type(value).__name__}.")
   return dict(value)
+
+
+def _resolve_plan_path_against_dir(value: Any, base_dir: Optional[Path]) -> Any:
+  """Resolve a relative ``plan_path`` against the launch YAML directory.
+
+  A path that already resolves from the current working directory keeps its original text, as do
+  absolute paths and in-memory mappings. Only a relative path that is missing from the working
+  directory but exists next to the launch file is rewritten to the absolute path beside that file.
+
+  :param value: Parsed ``plan_path`` value from the launch config.
+  :param base_dir: Directory holding the launch file, or ``None`` for an in-memory mapping.
+  :returns: The path to use, unchanged unless the sibling-directory fallback applies.
+  """
+  if base_dir is None or not isinstance(value, str) or not value.strip():
+    return value
+  candidate = Path(value).expanduser()
+  if candidate.is_absolute() or candidate.is_file():
+    return value
+  sibling = base_dir / candidate
+  if sibling.is_file():
+    return str(sibling.resolve())
+  return value
 
 
 @dataclasses.dataclass
@@ -421,11 +444,13 @@ def load_launch_config(path_or_dict: str | Path | Mapping[str, Any]) -> LaunchCo
   :param path_or_dict: YAML path or an already decoded launch mapping.
   :returns: A fully validated `LaunchConfig` with all sections preserved.
   """
-  if isinstance(path_or_dict, (str, Path)):
+  if isinstance(path_or_dict, (str, os.PathLike)):
     with open(path_or_dict, "r", encoding="utf-8") as handle:
       source = yaml.safe_load(handle)
+    yaml_dir: Optional[Path] = Path(path_or_dict).expanduser().resolve().parent
   elif isinstance(path_or_dict, Mapping):
     source = copy.deepcopy(dict(path_or_dict))
+    yaml_dir = None
   else:
     raise TypeError("load_launch_config expects a YAML path or a mapping.")
   if source is None:
@@ -456,13 +481,16 @@ def load_launch_config(path_or_dict: str | Path | Mapping[str, Any]) -> LaunchCo
     QUANTIZE_PARAM_SPECS,
     "--quantize-config",
   )
+  auto_precision = quantize.get("auto_precision")
+  if isinstance(auto_precision, Mapping) and "plan_path" in auto_precision:
+    auto_precision["plan_path"] = _resolve_plan_path_against_dir(auto_precision["plan_path"],
+                                                                 yaml_dir)
   svdq = resolve_param_pairs(
     _raw_mapping(_yaml_mapping(source.get("svdq"), "svdq")),
     SVDQ_PARAM_SPECS,
     "--svdq-config",
   )
   quant_type = quantize.get("quant_type")
-  auto_precision = quantize.get("auto_precision")
   disabled_auto_only = (auto_precision is not None and auto_precision.get("enabled") is False
                         and set(quantize) == {"auto_precision"})
   if auto_precision is not None and quant_type is None and not disabled_auto_only:
