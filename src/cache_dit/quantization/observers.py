@@ -70,8 +70,10 @@ class QuantizationObserverConfig:
   :param json_path: Where :meth:`QuantizeObserver.dump` writes the aggregated
       statistics; defaults to ``./quant_observer.json`` in the current working
       directory.
-  :param max_steps: Number of transformer forward passes to observe before the
-      JSON is refreshed; ``<=0`` only dumps at interpreter exit.
+  :param max_steps: Refresh the JSON every ``max_steps`` observed root
+      transformer forward passes; ``<=0`` only dumps at interpreter exit. A
+      final refresh is written at interpreter exit when new samples arrived
+      after the last refresh.
   :param keep_refs_on_gpu: Keep the bf16 reference weights on the device
       instead of streaming them per call (faster, but roughly doubles the
       resident weight memory of the observed model).
@@ -228,6 +230,7 @@ class QuantizeObserver:
     self._hooks: List = []
     self._sentinel = ""
     self._steps = 0
+    self._last_dump_step = 0
     self._dumped = False
     self._closed = False
 
@@ -383,7 +386,7 @@ class QuantizeObserver:
         })
     if key == self._sentinel and self.config.max_steps > 0:
       self._steps += 1
-      if self._steps >= self.config.max_steps:
+      if self._steps - self._last_dump_step >= self.config.max_steps:
         self.dump()
 
   def _make_hook(self, key: str, ref_weight, ref_bias):
@@ -498,7 +501,7 @@ class QuantizeObserver:
 
     In multi-rank runs (``torch.distributed`` initialized with world size > 1) each rank
     writes ``<stem>.rank<rank><ext>`` so ranks never overwrite one another. The write is
-    atomic (temp file + ``os.replace``).
+    atomic (temp file + ``os.replace``) and missing parent directories are created.
 
     :param path: Target file; defaults to the config path, else
         ``./quant_observer.json``.
@@ -515,6 +518,7 @@ class QuantizeObserver:
       target = f"{root}.rank{torch.distributed.get_rank()}{ext or '.json'}"
     abs_target = os.path.abspath(target)
     parent_dir = os.path.dirname(abs_target)
+    os.makedirs(parent_dir, exist_ok=True)
     tmp_name = None
     try:
       with tempfile.NamedTemporaryFile(mode="w",
@@ -530,6 +534,7 @@ class QuantizeObserver:
       if tmp_name is not None and os.path.exists(tmp_name):
         os.remove(tmp_name)
     self._dumped = True
+    self._last_dump_step = self._steps
     logger.info(f"[observer] wrote {len(rows)} layer stats to {abs_target}")
     return abs_target
 
@@ -569,9 +574,20 @@ _INSTANCES: List[QuantizeObserver] = []
 
 
 def _atexit_dump() -> None:
-  for observer in _INSTANCES:
-    if (not observer._closed and not observer._dumped and observer.has_samples()):  # pylint: disable=protected-access
+  """Dump observers that still have samples newer than their last write."""
+  for observer in list(_INSTANCES):
+    # pylint: disable=protected-access
+    if observer._closed or not observer.has_samples():
+      continue
+    if observer._dumped and observer._steps <= observer._last_dump_step:
+      continue
+    try:
       observer.dump()
+    except Exception as exc:
+      # Exit handlers must log failures instead of printing raw tracebacks or
+      # skipping the remaining observers.
+      logger.error(f"[observer] failed to dump layer stats at exit for "
+                   f"{observer.model_name or 'observer'}: {exc}")
 
 
 atexit.register(_atexit_dump)
