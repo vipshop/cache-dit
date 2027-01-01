@@ -485,3 +485,207 @@ def test_parse_text_encoder_shared_heuristic_and_cli_wrapper():
   assert getattr(te2, "_actual_module_name", None) == "text_encoder_2"
   parsed_skip = parse_extra_modules(flux, ["text_encoder"], skip_text_encoder_override=True)
   assert len(parsed_skip) == 1 and parsed_skip[0] is te1
+
+
+def test_auto_precision_plan_snapshot_binding_guards(monkeypatch, caplog):
+  """Snapshot validation binds candidate names and high support, and only warns on extra layers."""
+  import copy
+  import logging
+
+  from cache_dit.quantization import QuantizeConfig, precision_plan, quantize
+  from cache_dit.quantization.auto_precision_plan import build_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import validate_auto_precision_plan_snapshot
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+  from cache_dit.quantization.precision_plan import collect_auto_meta
+
+  monkeypatch.setattr(precision_plan, "_check_cuda_gate", lambda _types: None)
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a: (12, 0))
+  monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+  class _FakeLinear(torch.nn.Module):
+
+    def __init__(self, linear, tag):
+      super().__init__()
+      self.in_features = linear.in_features
+      self.out_features = linear.out_features
+      self.weight = torch.nn.Parameter(linear.weight.detach().clone() * 0.97, requires_grad=False)
+      self.bias = (None if linear.bias is None else torch.nn.Parameter(linear.bias.detach().clone(),
+                                                                       requires_grad=False))
+
+    def forward(self, hidden, activation=None):
+      del activation
+      return torch.nn.functional.linear(hidden, self.weight, self.bias)
+
+  @classmethod
+  def _fp4_hook(cls, linear, *, quantize_device=None, weight_scale_search="rtn"):
+    del cls, quantize_device, weight_scale_search
+    return _FakeLinear(linear, "fp4")
+
+  @classmethod
+  def _fp8_hook(cls, linear, mode, *, quantize_device=None):
+    del cls, quantize_device
+    return _FakeLinear(linear, "fp8:" + mode)
+
+  monkeypatch.setattr(NVFP4Linear, "from_linear", _fp4_hook)
+  monkeypatch.setattr(QW8A8Linear, "from_linear", _fp8_hook)
+
+  class _OfflineFeedForward(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.net = torch.nn.ModuleList([
+        torch.nn.GELU(approximate="tanh"),
+        torch.nn.Identity(),
+        torch.nn.Linear(16, 8),
+      ])
+      self.net[0].proj = torch.nn.Linear(8, 16)
+
+    def forward(self, hidden):
+      return self.net[2](self.net[0](self.net[0].proj(hidden)))
+
+  class _OfflineBlock(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.attn = torch.nn.Module()
+      for name in ("to_q", "to_k", "to_v", "to_out"):
+        setattr(self.attn, name, torch.nn.Linear(8, 8, bias=(name == "to_q")))
+      self.ff = _OfflineFeedForward()
+
+    def forward(self, hidden):
+      attn = self.attn.to_q(hidden) + self.attn.to_k(hidden) + self.attn.to_v(hidden)
+      return hidden + self.attn.to_out(attn) + self.ff(hidden)
+
+  class _OfflineModel(torch.nn.Module):
+
+    def __init__(self, blocks=2):
+      super().__init__()
+      self.blocks = torch.nn.ModuleList([_OfflineBlock() for _ in range(blocks)])
+      self.proj_out = torch.nn.Linear(8, 8, bias=False)
+
+    def forward(self, hidden):
+      for block in self.blocks:
+        hidden = block(hidden)
+      return self.proj_out(hidden)
+
+  def _shell(seed=91, blocks=2):
+    torch.manual_seed(seed)
+    return _OfflineModel(blocks=blocks).to(torch.bfloat16).eval()
+
+  def _meta_shell(blocks=2):
+    with torch.device("meta"):
+      model = _OfflineModel(blocks=blocks)
+    return model.eval()
+
+  def _restored_config():
+    return QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          regional_quantize=False,
+                          exclude_layers=[])
+
+  def _auto_config(high="float8_per_row"):
+    return QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          regional_quantize=False,
+                          exclude_layers=[],
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": high,
+                            "budget_ratio": 0.5,
+                          })
+
+  # Legal fixed_role plans (native and bf16 high) pass on real and meta fp32 shells.
+  for seed, high in ((91, "float8_per_row"), (92, "bf16")):
+    model, config = _shell(seed), _auto_config(high)
+    quantize(model, config)
+    plan = model._auto_precision_plan
+    assert plan["high_layers"]
+    assert all(qtype == high for qtype in plan["high_layers"].values())
+    assert plan["report"]["high_quant_type"] == high
+    assert validate_auto_precision_plan_snapshot(_shell(seed), _restored_config(),
+                                                 plan)["layer_metadata"] == plan["layer_metadata"]
+    meta = _meta_shell()
+    assert meta.blocks[0].attn.to_q.weight.is_meta
+    validate_auto_precision_plan_snapshot(meta, _restored_config(), plan)
+
+  # Legal observer plan also passes on real and meta shells.
+  torch.manual_seed(93)
+  observer_model = _OfflineModel().to(torch.bfloat16).eval()
+  torch.manual_seed(94)
+  inputs = torch.randn(4, 8, dtype=torch.bfloat16)
+
+  def _calibration(module=None, model=None, **kwargs):
+    del model, kwargs
+    with torch.no_grad():
+      module(inputs)
+
+  observer_config = QuantizeConfig(backend="cache_dit",
+                                   quant_type="nvfp4",
+                                   regional_quantize=False,
+                                   exclude_layers=[],
+                                   auto_precision={
+                                     "policy": "observer",
+                                     "high_quant_type": "float8_per_row",
+                                     "budget_ratio": 0.5,
+                                     "calibration_fn": _calibration,
+                                   })
+  quantize(observer_model, observer_config)
+  observer_plan = observer_model._auto_precision_plan
+  assert observer_plan["report"]["policy"] == "observer"
+  validate_auto_precision_plan_snapshot(_shell(), _restored_config(), observer_plan)
+  validate_auto_precision_plan_snapshot(_meta_shell(), _restored_config(), observer_plan)
+
+  # Reportless plans without a unique high type skip the high_reason comparison.
+  source = _shell(95)
+  config = _restored_config()
+  metas = collect_auto_meta(source, config, "nvfp4", "float8_per_row")
+  high = {"blocks.1.attn.to_q": "float8_per_row", "blocks.1.attn.to_k": "bf16"}
+  low = {name: "nvfp4" for name in metas if name not in high}
+  reportless = build_auto_precision_plan(source,
+                                         metas,
+                                         "nvfp4",
+                                         high,
+                                         low,
+                                         report={"exclude_layers": []})
+  validate_auto_precision_plan_snapshot(_shell(95), config, reportless)
+  all_low = build_auto_precision_plan(source,
+                                      metas,
+                                      "nvfp4", {}, {name: "nvfp4"
+                                                    for name in metas},
+                                      report={})
+  all_low["layer_metadata"]["blocks.0.attn.to_q"]["high_reason"] = "ambiguous high type"
+  validate_auto_precision_plan_snapshot(_shell(95), config, all_low)
+
+  # Tampered candidate_names and high_reason are rejected on any candidate layer.
+  model, config = _shell(96), _auto_config()
+  quantize(model, config)
+  plan = model._auto_precision_plan
+  tampered = copy.deepcopy(plan)
+  tampered["layer_metadata"]["blocks.0.attn.to_q"]["candidate_names"] = ["fake"]
+  with pytest.raises(ValueError, match="geometry/support changed") as exc:
+    validate_auto_precision_plan_snapshot(_shell(96), _restored_config(), tampered)
+  assert "candidate_names" in str(exc.value)
+  for name in (next(iter(plan["high_layers"])), next(iter(plan["low_layers"]))):
+    tampered = copy.deepcopy(plan)
+    tampered["layer_metadata"][name]["high_reason"] = "TAMPERED high reason"
+    with pytest.raises(ValueError, match="geometry/support changed") as exc:
+      validate_auto_precision_plan_snapshot(_shell(96), _restored_config(), tampered)
+    assert name in str(exc.value) and "high_reason" in str(exc.value)
+
+  # Extra shell candidates only emit a warning and never fail the snapshot binding.
+  logger = logging.getLogger("cache_dit.quantization.auto_precision_plan")
+  logger.addHandler(caplog.handler)
+  try:
+    caplog.clear()
+    validated = validate_auto_precision_plan_snapshot(_shell(96, blocks=3), _restored_config(),
+                                                      plan)
+    messages = [record.getMessage() for record in caplog.records]
+  finally:
+    logger.removeHandler(caplog.handler)
+  assert validated["candidate_layers"] == plan["candidate_layers"]
+  assert any("extra shell candidate" in message and "blocks.2." in message
+             for message in messages), messages

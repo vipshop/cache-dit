@@ -858,9 +858,10 @@ cache_dit.quantize(transformer, config)
   (`high_reason` is stored in `layer_metadata` but not hashed). Online
   `validate_auto_precision_plan` checks candidate/support sets, topology,
   fingerprint and recorded `layer_metadata` fields against the target module;
-  component checkpoint restore (`validate_auto_precision_plan_snapshot`) binds
-  geometry and high-layer support to the float shell without recomputing the
-  fingerprint, and the checkpoint loader separately checks the native layer map.
+  component checkpoint restore (`validate_auto_precision_plan_snapshot`) binds geometry,
+  `candidate_names` and `high_reason` support agreement (boolean, not wording) to the
+  float shell without recomputing the fingerprint, warns on extra shell candidates, and
+  the checkpoint loader separately checks the native layer map.
 - `fp4_kwargs` normalizes to `{"weight_scale_search": "rtn"}` (or `"4o6"`) when the
   plan contains NVFP4 layers and to `{}` when it contains none (a non-empty recipe
   with no NVFP4 layer in the plan is rejected). Public helpers exported from both
