@@ -352,8 +352,13 @@ class BlockCoordinator:
 
     Idempotent; safe to call when no pass is open. Physical cumulative scheduling counters
     (`total_*`) are intentionally left untouched. When a pass was actually open (or
-    `rollback_committed=True` after a sibling stack's `finish()` failed), its uncommitted
-    inferred CFG cadence tracking state is also reset and the next run treated as post-gap.
+    `rollback_committed=True` after a sibling stack's `finish()` failed), its pass-start KV,
+    geometry and skip-signature bookkeeping is restored and its uncommitted inferred CFG cadence
+    tracking state is reset so the next run is treated as post-gap.
+
+    :param rollback_committed: Also roll back stacks whose `finish()` already completed in the
+        current multi-stack pass.
+    :returns: None.
     """
     was_open = self.cursor.active
     token = self._pass_snapshot
@@ -365,8 +370,11 @@ class BlockCoordinator:
       self._cfg_cadence_state = None
       self._cfg_cadence_after_gap = True
       if coordinator_state is not None:
-        (self._kv_extracted, self._kv_cache_ref,
-         self._kv_needs_refresh, self._last_kv_mode) = coordinator_state
+        (self._kv_extracted, self._kv_cache_ref, self._kv_needs_refresh, self._last_kv_mode,
+         geometry_markers, skip_signatures, skip_decision_index) = coordinator_state
+        self._geometry_markers = geometry_markers
+        self._skip_signatures = skip_signatures
+        self._skip_decision_index = skip_decision_index
       rollback_token_quietly(token)
 
   def begin(self, inputs: dict) -> None:
@@ -464,6 +472,9 @@ class BlockCoordinator:
           self._kv_cache_ref,
           self._kv_needs_refresh,
           self._last_kv_mode,
+          dict(self._geometry_markers),
+          dict(self._skip_signatures),
+          self._skip_decision_index,
         )
       if reasons and not preserve_history:
         self._clear_residual_history()
