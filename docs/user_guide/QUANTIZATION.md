@@ -1513,6 +1513,16 @@ cache-dit-generate flux \
   --explain-quant-plan --save-path out.png
 ```
 
+Limitations:
+
+- The report audits linear layer selection and type assignment only; it does not model
+  `fp8_fused_mlp` / `fp4_fused_mlp` post-passes or the module changes an `observer` attaches after
+  quantization.
+- It is computed on the local primary transformer before `enable_cache` / TP wrapping, so
+  TP-wrapper `candidate_names` aliases are not expanded, and it assumes `filter_fn` is pure (the
+  production path may call `filter_fn` more than once per layer).
+- In multi-rank runs only rank 0 atomically writes `quant_plan_report.json`.
+
 ## Per-Layer Accuracy Observers (diagnostics, OFF by default)
 
 When a quantized model loses precision and you need to know *which* layers are

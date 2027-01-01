@@ -541,3 +541,96 @@ def test_gpu_toy_prediction_matches_real_quantize_mixed_and_single():
   for name, qtype in predicted_types.items():
     assert type(model.get_submodule(name)).__name__ == expected_classes[qtype], name
   assert predicted["hardware_notes"]["meets_device_gate"] is True
+
+
+def test_cli_helper_writes_report_only_on_rank_zero_atomically(allow_native, tmp_path, monkeypatch):
+  model = _toy()
+  pipe = SimpleNamespace(transformer=model)
+  parser = get_base_args(parse=False)
+  config_text = ("nvfp4,cache_dit,regional_quantize=false,"
+                 "precision_plan=attn.to_q:float8_per_row")
+
+  def args_for(path):
+    return maybe_postprocess_args(
+      parser.parse_args(
+        ["--quantize-config", config_text, "--explain-quant-plan", "--save-path",
+         str(path)]))
+
+  monkeypatch.setenv("RANK", "1")
+  monkeypatch.delenv("LOCAL_RANK", raising=False)
+  non_zero = tmp_path / "rank1"
+  cli_quantize._maybe_explain_quant_plan(args_for(non_zero / "out.png"), pipe)
+  assert not non_zero.exists()
+
+  monkeypatch.delenv("RANK", raising=False)
+  monkeypatch.setenv("LOCAL_RANK", "1")
+  local_non_zero = tmp_path / "local1"
+  cli_quantize._maybe_explain_quant_plan(args_for(local_non_zero / "out.png"), pipe)
+  assert not local_non_zero.exists()
+
+  monkeypatch.setenv("RANK", "0")
+  monkeypatch.delenv("LOCAL_RANK", raising=False)
+  zero = tmp_path / "rank0"
+  args = args_for(zero / "out.png")
+  cli_quantize._maybe_explain_quant_plan(args, pipe)
+  report_path = zero / "quant_plan_report.json"
+  assert report_path.is_file()
+  assert list(zero.iterdir()) == [report_path]
+  assert json.loads(report_path.read_text(encoding="utf-8")) == explain_quantize_plan(
+    model, cli_quantize.build_quantize_config(args))
+
+
+def test_single_family_explain_uses_backend_label_for_missing_blocks_warning(
+    allow_native, monkeypatch):
+  import cache_dit.quantization.native_select as native_select
+
+  warnings = []
+  monkeypatch.setattr(
+    native_select, "logger",
+    SimpleNamespace(
+      warning=lambda message, *args: warnings.append(message % args if args else message)))
+  model = _toy()
+  assert not getattr(model, "_repeated_blocks", None)
+  config = QuantizeConfig(
+    backend="cache_dit",
+    quant_type="float8_per_row",
+    regional_quantize=True,
+    precision_plan={"attn.to_q": "float8_weight_only"},
+  )
+  report = explain_quantize_plan(model, config)
+  assert report["scope"] == "native"
+  assert report["quantized_by_type"]["float8_per_row"]["count"] > 0
+  assert warnings
+  assert all("mixed precision" not in warning for warning in warnings), warnings
+  assert any("cache-dit FP8" in warning for warning in warnings), warnings
+
+
+def test_cli_explain_rejects_auto_precision_and_non_native_early(allow_native):
+  parser = get_base_args(parse=False)
+
+  def resolve(config):
+    return maybe_postprocess_args(
+      parser.parse_args(["--quantize-config", config, "--explain-quant-plan"]))
+
+  cases = (
+    ("nvfp4,cache_dit,auto_precision=policy=fixed_role+high_quant_type=bf16+budget_ratio=0.25",
+     "does not support auto_precision"),
+    ("float8_per_row,backend=torchao", "native cache_dit FP8/NVFP4"),
+    ("svdq_int4_r32_dq", "native cache_dit FP8/NVFP4"),
+    ("fp6_weight_only", "native cache_dit FP8/NVFP4"),
+    ("mxfp4_weight_only", "native cache_dit FP8/NVFP4"),
+    ("w8a8_npu,backend=mindiesd", "native cache_dit FP8/NVFP4"),
+  )
+  for config, match in cases:
+    with pytest.raises(ValueError, match=match):
+      resolve(config)
+
+  for config in (
+      "nvfp4,cache_dit",
+      "float8_per_row,backend=cache_dit",
+      "nvfp4",
+      "float8_per_row,cache_dit,precision_plan=attn.to_q:float8_weight_only",
+  ):
+    args = resolve(config)
+    assert args.explain_quant_plan is True
+    assert args.quantize is True

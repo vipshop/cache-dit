@@ -2,6 +2,7 @@
 
 import json
 import os
+import tempfile
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -193,7 +194,12 @@ def _resolve_cli_quantization(args) -> None:
     if not args.quantize:
       raise ValueError("--explain-quant-plan requires --quantize-config with transformer "
                        "quantization (e.g. 'nvfp4,cache_dit').")
-    if args.quantize_type in ("bitsandbytes_4bit", "bnb_4bit", "w8a8_npu"):
+    if fields.get("auto_precision") is not None:
+      raise ValueError("--explain-quant-plan audits explicit precision_plan/quant_type "
+                       "configurations; it does not support auto_precision.")
+    if (args.quantize_type in ("bitsandbytes_4bit", "bnb_4bit", "w8a8_npu")
+        or fields.get("backend") in ("torchao", "mindiesd") or str(args.quantize_type).startswith(
+          ("svdq", "fp6_", "mxfp6_", "w6a6", "mxfp4"))):
       raise ValueError("--explain-quant-plan supports only native cache_dit FP8/NVFP4 "
                        "quantization.")
   if fields.get("text_encoder") is True:
@@ -368,8 +374,43 @@ def _quant_plan_report_path(args) -> str:
   return os.path.join(directory, "quant_plan_report.json")
 
 
+def _is_rank_zero() -> bool:
+  """Return whether the current process writes the shared rank-0 report."""
+
+  return int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", "0"))) == 0
+
+
+def _write_json_report(path: str, payload: Any) -> None:
+  """Atomically write a JSON document next to its destination directory.
+
+  :param path: Destination path.
+  :param payload: JSON-serializable report object.
+  """
+
+  directory = os.path.dirname(path)
+  os.makedirs(directory, exist_ok=True)
+  tmp_name = None
+  try:
+    with tempfile.NamedTemporaryFile(mode="w",
+                                     encoding="utf-8",
+                                     dir=directory,
+                                     prefix=".quant_plan_report_",
+                                     suffix=".tmp",
+                                     delete=False) as handle:
+      tmp_name = handle.name
+      json.dump(payload, handle, indent=2, sort_keys=True)
+      handle.write("\n")
+    os.replace(tmp_name, path)
+  finally:
+    if tmp_name is not None and os.path.exists(tmp_name):
+      os.remove(tmp_name)
+
+
 def _maybe_explain_quant_plan(args, pipe_or_adapter) -> None:
   """Write the read-only quantization plan report before any quantization happens.
+
+  Every rank validates and computes the report so failures stay symmetric; only rank 0 writes
+  ``quant_plan_report.json`` (atomically) and logs the summary.
 
   :param args: Parsed CLI namespace.
   :param pipe_or_adapter: Pipeline or block adapter whose primary transformer is audited.
@@ -387,12 +428,10 @@ def _maybe_explain_quant_plan(args, pipe_or_adapter) -> None:
   from ..quantization.plan_report import explain_quantize_plan
 
   report = explain_quantize_plan(transformer, build_quantize_config(args))
+  if not _is_rank_zero():
+    return
   path = _quant_plan_report_path(args)
-  directory = os.path.dirname(path)
-  os.makedirs(directory, exist_ok=True)
-  with open(path, "w", encoding="utf-8") as handle:
-    json.dump(report, handle, indent=2, sort_keys=True)
-    handle.write("\n")
+  _write_json_report(path, report)
   counts = {qtype: entry["count"] for qtype, entry in report["quantized_by_type"].items()}
   logger.info("Quantization plan report written to %s", path)
   logger.info(

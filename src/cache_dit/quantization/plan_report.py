@@ -106,7 +106,13 @@ def _single_family_selection(module: nn.Module, config: QuantizeConfig,
                              plan: dict[str, str]) -> dict[str, Any]:
   """Prediction for one native family through the production target selector."""
 
-  from .native_select import NATIVE_FP8_TYPES, NATIVE_NVFP4_TYPES, select_native_targets
+  from .native_select import (
+    NATIVE_FP8_TYPES,
+    NATIVE_NVFP4_TYPES,
+    resolve_native_regions,
+    select_native_targets,
+  )
+  from .shard import iter_quantizable_linears
 
   is_fp4 = config.quant_type in NATIVE_NVFP4_TYPES
   allowed_types = NATIVE_NVFP4_TYPES if is_fp4 else NATIVE_FP8_TYPES
@@ -129,7 +135,12 @@ def _single_family_selection(module: nn.Module, config: QuantizeConfig,
   excluded_count = 0
   filtered_count = 0
   linears: dict[str, tuple[nn.Module, nn.Module]] = {}
-  for _, full_name, child, inner, candidate_names in iter_region_linears(module, config):
+  seen_linears: set[int] = set()
+  candidates = [
+    item for prefix, region in resolve_native_regions(module, config, label=label)
+    for item in iter_quantizable_linears(region, prefix, seen_linears)
+  ]
+  for _, full_name, child, inner, candidate_names in candidates:
     total += 1
     linears[full_name] = (child, inner)
     qtype, matched, _conflicts = resolve_quant_type(candidate_names, config.quant_type, plan)
