@@ -189,7 +189,7 @@ transformer type means `float8_per_row`. A `vae:` component is rejected.
 | `backend` | `auto` (default), `torchao`, `cache_dit` |
 | `regional_quantize` | Per-region quantization switch |
 | `per_tensor_fallback` | Fallback unsupported layers to FP8 per-tensor |
-| `exclude_layers` | `+`-separated substrings to skip |
+| `exclude_layers` | `+`-separated substrings to skip; omit = defaults (`embedder,embed,modulation,mod`), empty (`exclude_layers=`) = no user exclusions, non-empty = defaults + extras; replay without it inherits the plan report's exact list; model-specific hooks still apply |
 | `text`, `text_encoder` | `true` (reuse the transformer type) or a separate text-encoder quant type |
 | `verbose` | Per-layer logging |
 | `fp8_fused_mlp`, `fp4_fused_mlp` | Fused MLP epilogues |

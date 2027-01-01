@@ -8,6 +8,7 @@ from diffusers import DiffusionPipeline
 from diffusers.quantizers import PipelineQuantizationConfig
 
 from ..caching import BlockAdapter
+from ..launch_config import _normalize_exclude_layers, _replay_plan_exclude_layers
 from ..logger import init_logger
 from ..quantization import quantize, QuantizeConfig
 from ..quantization.backend import QuantizeBackend
@@ -166,6 +167,7 @@ def _resolve_cli_quantization(args) -> None:
     args.quantize = False
     args.quantize_type = None
     args.quantize_exclude_layers = None
+    args._quantize_exclude_layers_inherited = None
     args.quantize_fields = {}
     args.svdq_kwargs = None
     return
@@ -194,6 +196,15 @@ def _resolve_cli_quantization(args) -> None:
     fields["text_encoder"] = args.quantize_type
 
   args.quantize_exclude_layers = fields.get("exclude_layers")
+  args._quantize_exclude_layers_inherited = None
+  if args.quantize_exclude_layers is None:
+    # Resolve replay inheritance before any model factory injects its own exclusions: the
+    # inherited exact list must reach `build_quantize_config` untouched by the additive merge,
+    # and a non-empty inherited list also keeps a model hook from overwriting it.
+    inherited = _replay_plan_exclude_layers(auto_precision)
+    if inherited is not None:
+      args.quantize_exclude_layers = list(inherited)
+      args._quantize_exclude_layers_inherited = list(inherited)
   args.quantize_fields = fields
 
   # The converter sets `_allow_svdq_ptq_quantize` and applies its own streaming sidecar gate.
@@ -251,22 +262,23 @@ def _register_deferred_few_shot_pipeline_move_callbacks(args, pipe) -> bool:
 
 
 def _resolve_cli_quantize_exclude_layers(args) -> Optional[List[str]]:
-  """Merge `--quantize-config exclude_layers` with the default exclusion table.
+  """Resolve `--quantize-config exclude_layers` for `QuantizeConfig`.
 
-  The flag adds patterns instead of replacing the table: the defaults guard embeddings and
-  modulation tables, which cost far more accuracy than the memory they save, and a model-specific
-  list (MiniMax-H3 keeps its float32 projections and per-token AdaLN tables out) must not silently
-  drop them.
+  A ``policy="replay"`` plan without an explicit user ``exclude_layers`` inherits the exact
+  patterns recorded in its report; those were written to ``args`` before model-specific exclusion
+  hooks ran and are returned verbatim (no additive default merge) unless a hook replaced them.
+  Explicit values keep the additive CLI semantics: unset (``None``) lets ``QuantizeConfig`` apply
+  its built-in default table, an explicit empty value requests no user-level exclusions, and a
+  non-empty list appends to the default table.
 
   :param args: CLI arguments.
-  :returns: The merged patterns, or None when the flag is absent.
+  :returns: The resolved patterns, or None when the flag is absent.
   """
   extra = getattr(args, "quantize_exclude_layers", None)
-  if not extra:
-    return None
-  merged = list(DEFAULT_EXCLUDE_LAYERS)
-  merged.extend(name for name in extra if name not in merged)
-  return merged
+  inherited = getattr(args, "_quantize_exclude_layers_inherited", None)
+  if inherited is not None and extra == inherited:
+    return list(inherited)
+  return _normalize_exclude_layers(extra)
 
 
 def _quantize_fields(args) -> Dict[str, Any]:
