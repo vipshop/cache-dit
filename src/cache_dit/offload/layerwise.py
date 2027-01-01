@@ -1163,6 +1163,7 @@ class LayerwiseOffloadHandle:
 
   def _init_runtime_bookkeeping(self) -> None:
     """Initialize per-step bookkeeping (pending/ready sets, byte counters, return-device stack)."""
+    self._targets_by_index = {target.index: target for target in self.targets}
     self._pending_onload_targets: set[int] = set()
     self._ready_onload_targets: set[int] = set()
     self._pending_offload_targets: set[int] = set()
@@ -1306,10 +1307,15 @@ class LayerwiseOffloadHandle:
     self._clear_pending_offload(target)
 
   def _reap_completed_transfers(self) -> None:
-    """Run :meth:`_reap_completed_onload` / ``_offload`` on every target."""
-    for target in self.targets:
-      self._reap_completed_onload(target)
-      self._reap_completed_offload(target)
+    """Reap completed transfers for targets that currently have a pending event."""
+    for index in tuple(self._pending_onload_targets):
+      target = self._targets_by_index.get(index)
+      if target is not None:
+        self._reap_completed_onload(target)
+    for index in tuple(self._pending_offload_targets):
+      target = self._targets_by_index.get(index)
+      if target is not None:
+        self._reap_completed_offload(target)
 
   def _drain_target_transfers(self, target: _LayerwiseTarget) -> None:
     """Block until both the pending onload and pending offload of ``target`` are complete."""

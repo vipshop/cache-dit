@@ -50,6 +50,8 @@ metrics = [
     "scikit-image",
     "image-reward",
     "lpips==0.1.4",
+    # File-path image metrics (PSNR/SSIM/MSE) decode inputs through `cv2.imread`.
+    "opencv-python-headless",
     # Audio metrics: `soundfile` reads wav/flac, `torchaudio` builds the log-mel spectrogram.
     "soundfile",
     "torchaudio",

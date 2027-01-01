@@ -316,3 +316,127 @@ def test_params_modifiers_matching_the_transformer_list_is_accepted():
 
   normalized = BlockAdapter.normalize(adapter)
   assert len(normalized.params_modifiers) == 2
+
+
+def _enable_transformer_cache(transformer, cache_config: DBCacheConfig):
+  adapter = BlockAdapter(
+    transformer=transformer,
+    blocks=transformer.transformer_blocks,
+    forward_pattern=ForwardPattern.Pattern_0,
+  )
+  cache_dit.enable_cache(adapter, cache_config=cache_config)
+  return adapter
+
+
+def _run_fresh_transformer(transformer, steps: int = STEPS):
+  for _ in range(steps):
+    transformer(
+      hidden_states=torch.randn(1, 4, 8, 8),
+      encoder_hidden_states=torch.randn(1, 4, 8, 8),
+      return_dict=False,
+    )
+
+
+def _zero_hit_cache_config(**overrides) -> DBCacheConfig:
+  config = dict(
+    max_warmup_steps=1,
+    residual_diff_threshold=0.1,
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=1,
+    num_inference_steps=STEPS,
+  )
+  config.update(overrides)
+  return DBCacheConfig(**config)
+
+
+def _single_context(transformer):
+  context, = transformer._context_manager._cached_context_manager.values()
+  return context
+
+
+def test_quantized_zero_hit_hints_residual_diffs_above_the_threshold(caplog):
+  """A quantized context whose residuals never reach the threshold gets a concrete hint."""
+
+  import statistics
+
+  torch.manual_seed(0)
+  transformer = RandTransformer2DModel_Pattern_0_1_2(num_blocks=NUM_BLOCKS)
+  transformer._is_quantized = True
+  adapter = _enable_transformer_cache(transformer, _zero_hit_cache_config())
+
+  with caplog.at_level("WARNING"):
+    _run_fresh_transformer(transformer)
+
+  context = _single_context(transformer)
+  diffs = sorted(float(value) for value in context.residual_diffs.values())
+  assert diffs and min(diffs) >= 0.1, diffs
+  warnings = _zero_hit_warnings(caplog)
+  assert len(warnings) == 1, warnings
+  message = warnings[0]
+  assert "Quantized residuals" in message, message
+  assert f"min={min(diffs):.3f}" in message, message
+  assert f"P50={statistics.median(diffs):.3f}" in message, message
+  assert "residual_diff_threshold=0.1" in message, message
+  assert f"around {round(statistics.median(diffs), 3)}" in message, message
+  assert "PSNR/SSIM" in message, message
+
+  caplog.clear()
+  with caplog.at_level("WARNING"):
+    _run_fresh_transformer(transformer)
+  assert not _zero_hit_warnings(caplog), _zero_hit_warnings(caplog)
+  cache_dit.disable_cache(adapter)
+
+
+def test_unquantized_zero_hit_keeps_the_original_threshold_warning(caplog):
+  """The quantized hint must not leak into a regular float transformer's warning."""
+
+  torch.manual_seed(0)
+  transformer = RandTransformer2DModel_Pattern_0_1_2(num_blocks=NUM_BLOCKS)
+  adapter = _enable_transformer_cache(transformer, _zero_hit_cache_config())
+
+  with caplog.at_level("WARNING"):
+    _run_fresh_transformer(transformer)
+
+  context = _single_context(transformer)
+  warnings = _zero_hit_warnings(caplog)
+  expected = (
+    f"Cache context '{context.name}' ran {STEPS} step(s) and hit the cache 0 times "
+    f"(residual_diff_threshold=0.1, max_cached_steps={context.cache_config.max_cached_steps}). "
+    "The threshold may be too strict, or steps_computation_mask may mark every step as compute.")
+  assert warnings == [expected], warnings
+  cache_dit.disable_cache(adapter)
+
+
+def test_quantized_hitting_context_does_not_warn(caplog):
+  """A quantized cache that actually engages must stay silent."""
+
+  torch.manual_seed(0)
+  transformer = RandTransformer2DModel_Pattern_0_1_2(num_blocks=NUM_BLOCKS)
+  transformer._is_quantized = True
+  adapter = _enable_transformer_cache(transformer,
+                                      _zero_hit_cache_config(residual_diff_threshold=1e9))
+
+  with caplog.at_level("WARNING"):
+    _run_fresh_transformer(transformer)
+
+  assert not _zero_hit_warnings(caplog), _zero_hit_warnings(caplog)
+  cache_dit.disable_cache(adapter)
+
+
+def test_quantized_warmup_zero_hit_does_not_blame_residual_diffs(caplog):
+  """A warmup-only zero-hit context blames the warmup window, not the residual threshold."""
+
+  torch.manual_seed(0)
+  transformer = RandTransformer2DModel_Pattern_0_1_2(num_blocks=NUM_BLOCKS)
+  transformer._is_quantized = True
+  adapter = _enable_transformer_cache(transformer,
+                                      _zero_hit_cache_config(max_warmup_steps=LONG_WARMUP))
+
+  with caplog.at_level("WARNING"):
+    _run_fresh_transformer(transformer)
+
+  warnings = _zero_hit_warnings(caplog)
+  assert warnings, "a warmup-only zero-hit context did not warn"
+  assert all("max_warmup_steps" in message for message in warnings), warnings
+  assert all("Quantized residuals" not in message for message in warnings), warnings
+  cache_dit.disable_cache(adapter)

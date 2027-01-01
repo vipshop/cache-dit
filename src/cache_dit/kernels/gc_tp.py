@@ -955,8 +955,9 @@ def _validate_gc_tp_spec(
     return f"Unsupported gc_tp collective {collective!r}"
   if n_pad <= 0 or k_pad <= 0 or n_pad % spec.n_align or k_pad % spec.k_align:
     return f"Invalid physical N or K (Npad={n_pad}, Kpad={k_pad}) for mode {mode!r}"
-  if mode == "nvfp4" and tp_size not in (2, 8):
-    return f"Unsupported gc_tp mode {mode!r} for TP{tp_size} overlap (supports TP2/TP8 AllReduce)"
+  if mode == "nvfp4" and tp_size not in (2, 4, 8):
+    return (f"Unsupported gc_tp mode {mode!r} for TP{tp_size} overlap "
+            "(supports TP2/TP4/TP8 AllReduce)")
   if tp_size == 8 and collective == "all_reduce" and mode not in _TP8_CE_MODES:
     return f"Unsupported gc_tp mode {mode!r} for TP8 AllReduce overlap"
   if collective in ("reduce_scatter", "all_gather"):
@@ -989,7 +990,8 @@ def open_gc_tp_session(
   """Open a group-scoped dynamic gc_tp session for TP AR/RS/AG FP8, NVFP4, SVDQ W8A8, and BF16
   layers.
 
-  TP8 dynamic sessions support AllReduce overlap for ``bf16``, scaled FP8 modes, and ``nvfp4``.
+  TP4 and TP8 dynamic sessions support AllReduce overlap for ``bf16``, scaled FP8 modes, and
+  ``nvfp4``; TP4 sessions also overlap ``svdq_w8a8``.
 
   :param group: TP2, TP4, or TP8 process group.
   :param layer_specs: Per-layer ``(Npad, Kpad, mode[, collective])`` tuples in module order.
@@ -1125,9 +1127,9 @@ def gc_tp_plans(
   """Share GEMM + PCIe AR/RS/AG gc_tp plans and one IPC mapping across a TP group.
 
   Each request is ``((M, Npad, Kpad), mode, row_counts[, collective[, batch_size]])``. Native FP8
-  scale modes (``per_row``, ``per_tensor``, ``per_block``), ``bf16``, ``nvfp4`` (AllReduce on TP2/TP8),
-  and ``svdq_w8a8`` produce BF16; ``mode=None`` selects unit-scale E4M3. TP8 CE plans use 128-aligned
-  non-last row segments sized to the 27-slot staging ring.
+  scale modes (``per_row``, ``per_tensor``, ``per_block``), ``bf16``, ``nvfp4`` (AllReduce on
+  TP2/TP4/TP8), and ``svdq_w8a8`` produce BF16; ``mode=None`` selects unit-scale E4M3. TP8 CE
+  plans use 128-aligned non-last row segments sized to the 27-slot staging ring.
 
   :param group: Tensor-parallel process group (TP2, TP4, or TP8).
   :param requests: Sequence of static plan requests per rank.

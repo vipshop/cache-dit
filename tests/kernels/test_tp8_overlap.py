@@ -84,7 +84,10 @@ def test_tp8_config_and_spec_gates() -> None:
   assert gc_tp_mod._validate_gc_tp_spec(3072, 512, "nvfp4", "all_reduce", 2,
                                         allow_unit=False) is None
   assert gc_tp_mod._validate_gc_tp_spec(3072, 512, "nvfp4", "all_reduce", 4,
-                                        allow_unit=False) is not None
+                                        allow_unit=False) is None
+  for collective in ("reduce_scatter", "all_gather"):
+    assert gc_tp_mod._validate_gc_tp_spec(3072, 512, "nvfp4", collective, 4,
+                                          allow_unit=False) is not None
   assert gc_tp_mod._validate_gc_tp_spec(3072, 384, "nvfp4", "all_reduce", 8,
                                         allow_unit=False) is not None
   assert gc_tp_mod._validate_gc_tp_spec(3100, 512, "nvfp4", "all_reduce", 8,

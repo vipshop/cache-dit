@@ -589,12 +589,29 @@ def test_ray_quantize_config_cloudpickle_preflight(monkeypatch, tmp_path):
 
   def _make_bad():
     lock = threading.Lock()
-    return SimpleNamespace(calibrate_fn=lambda m: lock.acquire(), filter_fn=None)
+    return SimpleNamespace(
+      calibrate_fn=lambda m: lock.acquire(),
+      filter_fn=None,
+      get_auto_precision=lambda: {},
+    )
 
   with pytest.raises(ValueError, match="cloudpickle"):
     _enable_cache_with_ray_impl(torch.nn.Module(), quantize_config=_make_bad())
   assert calls == []
 
-  good = SimpleNamespace(calibrate_fn=lambda m: None, filter_fn=None)
+  missing_plan = SimpleNamespace(
+    calibrate_fn=lambda m: None,
+    filter_fn=None,
+    get_auto_precision=lambda: {"plan_path": str(tmp_path / "missing_plan.json")},
+  )
+  with pytest.raises(ValueError, match="plan_path is not readable"):
+    _enable_cache_with_ray_impl(torch.nn.Module(), quantize_config=missing_plan)
+  assert calls == []
+
+  good = SimpleNamespace(
+    calibrate_fn=lambda m: None,
+    filter_fn=None,
+    get_auto_precision=lambda: {},
+  )
   out = _enable_cache_with_ray_impl(torch.nn.Module(), quantize_config=good)
   assert out == "ray_ok" and len(calls) == 1
