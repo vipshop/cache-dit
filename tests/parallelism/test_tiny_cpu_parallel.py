@@ -1292,3 +1292,149 @@ def test_flux2_tp2_enable_remove_restores_mixed_shard_layouts(tmp_path: Path) ->
     nprocs=2,
     join=True,
   )
+
+
+def _ap_tp_allow_native_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+
+
+def _ap_tp_quantized_transformer(*, with_plan: bool = True, with_result: bool = True):
+  from cache_dit.quantization import QuantizeConfig
+
+  transformer = torch.nn.Module()
+  transformer.proj = torch.nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+  transformer._is_quantized = True
+  transformer._quantize_config = QuantizeConfig(backend="cache_dit",
+                                                quant_type="nvfp4",
+                                                regional_quantize=False,
+                                                exclude_layers=[])
+  transformer._fp8_quantized_layers = ("proj", )
+  if with_plan:
+    transformer._auto_precision_plan = {"format_version": 1, "topology": {"world_size": 1}}
+  if with_result:
+    transformer._auto_precision_result = {"policy": "fixed_role"}
+  return transformer
+
+
+def _ap_tp_identity_planner():
+  from cache_dit.distributed.transformers.register import TensorParallelismPlanner
+
+  class _IdentityPlanner(TensorParallelismPlanner):
+
+    def _apply(self, transformer, parallelism_config, **kwargs):
+      del parallelism_config, kwargs
+      return transformer, []
+
+  return _IdentityPlanner()
+
+
+def _ap_tp_spy_register_info(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+  import cache_dit.distributed.transformers.register as register_mod
+
+  messages: list[str] = []
+
+  def _spy(msg, *args, **kwargs):
+    del kwargs
+    messages.append(msg % args if args else str(msg))
+
+  monkeypatch.setattr(register_mod.logger, "info", _spy)
+  return messages
+
+
+def test_tp_reshard_drops_stale_auto_precision_plan_native_runtime(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """Native runtime TP re-sharding invalidates auto-precision provenance and logs once."""
+  import cache_dit.quantization.shard as shard_mod
+  from cache_dit.distributed.config import force_native_tp_runtime
+
+  calls: list[str] = []
+  replayed = 1
+
+  def _dequantize(module):
+    del module
+    calls.append("dequantize")
+    return replayed
+
+  def _requantize(module):
+    calls.append("requantize")
+    module._is_quantized = True
+    return 1
+
+  monkeypatch.setattr(shard_mod, "dequantize_native_weights", _dequantize)
+  monkeypatch.setattr(shard_mod, "requantize_native_shards", _requantize)
+  _ap_tp_allow_native_backend(monkeypatch)
+  messages = _ap_tp_spy_register_info(monkeypatch)
+  transformer = _ap_tp_quantized_transformer()
+  config = transformer._quantize_config
+  with force_native_tp_runtime():
+    _ap_tp_identity_planner().apply(transformer, ParallelismConfig(tp_size=_TP_SIZE))
+  assert calls == ["dequantize", "requantize"]
+  assert not hasattr(transformer, "_auto_precision_plan")
+  assert not hasattr(transformer, "_auto_precision_result")
+  assert transformer._is_quantized is True
+  assert transformer._quantize_config is config
+  assert transformer._fp8_quantized_layers == ("proj", )
+  assert len(messages) == 1
+  assert "_auto_precision_plan" in messages[0]
+  assert "_auto_precision_result" in messages[0]
+
+  calls.clear()
+  messages.clear()
+  plain = _ap_tp_quantized_transformer(with_plan=False, with_result=False)
+  with force_native_tp_runtime():
+    _ap_tp_identity_planner().apply(plain, ParallelismConfig(tp_size=_TP_SIZE))
+  assert calls == ["dequantize", "requantize"]
+  assert not hasattr(plain, "_auto_precision_plan")
+  assert not hasattr(plain, "_auto_precision_result")
+  assert messages == []
+
+  result_only = _ap_tp_quantized_transformer(with_plan=False, with_result=True)
+  with force_native_tp_runtime():
+    _ap_tp_identity_planner().apply(result_only, ParallelismConfig(tp_size=_TP_SIZE))
+  assert not hasattr(result_only, "_auto_precision_result")
+  assert len(messages) == 1
+  assert "_auto_precision_result" in messages[0]
+
+  messages.clear()
+  calls.clear()
+  replayed = 0
+  unsharded = _ap_tp_quantized_transformer()
+  with force_native_tp_runtime():
+    _ap_tp_identity_planner().apply(unsharded, ParallelismConfig(tp_size=_TP_SIZE))
+  assert calls == ["dequantize"]
+  assert unsharded._auto_precision_plan is not None
+  assert unsharded._auto_precision_result is not None
+  assert messages == []
+
+
+def test_tp_reshard_drops_stale_auto_precision_plan_legacy_runtime(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """Legacy DTensor runtime TP re-sharding drops stale auto-precision provenance."""
+  import cache_dit.quantization.native_shard as native_shard_mod
+
+  calls: list[str] = []
+
+  def _dequantize(module):
+    del module
+    calls.append("dequantize")
+    return 1
+
+  def _requantize(module):
+    calls.append("requantize")
+    module._is_quantized = True
+    return 1
+
+  monkeypatch.setattr(native_shard_mod, "dequantize_native_weights", _dequantize)
+  monkeypatch.setattr(native_shard_mod, "requantize_native_shards", _requantize)
+  _ap_tp_allow_native_backend(monkeypatch)
+  messages = _ap_tp_spy_register_info(monkeypatch)
+  transformer = _ap_tp_quantized_transformer()
+  _ap_tp_identity_planner().apply(transformer, ParallelismConfig(tp_size=_TP_SIZE))
+  assert calls == ["dequantize", "requantize"]
+  assert not hasattr(transformer, "_auto_precision_plan")
+  assert not hasattr(transformer, "_auto_precision_result")
+  assert transformer._is_quantized is True
+  assert len(messages) == 1
+  assert "_auto_precision_plan" in messages[0]
