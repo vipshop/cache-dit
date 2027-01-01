@@ -199,7 +199,7 @@ python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
 |---|---|---|
 | 缓存 | `--cache-config` | `type=DBCache|SeaCache|SoftCache`、`mode=v1|stacks|v2|block`、`Fn`、`Bn`、`rdt`、`ws`、`wi`、`mc`、`mcc`、`scm`、`steps_mask`、`seacache_*`、`softcache_*`、`auto` |
 | 校准器 | `--calibrator-config` | `type=taylorseer|dmd|foca|svd|hicache|brace|bezicast|residual_motion` + 各自键 |
-| 量化 | `--quantize-config` | 首个裸项或 `quant_type` 选 transformer 类型，`text:<type>` 选主 text encoder；`backend`、`exclude_layers`、`regional_quantize`、`per_tensor_fallback`、`precision_plan`（`p1:t1+p2:t2`，不用 `,`）、`observer`（`true` 或 `k=v+...`）、`verbose`、`fp8_fused_mlp`、`fp4_fused_mlp`；不支持 VAE |
+| 量化 | `--quantize-config` | 首个裸项或 `quant_type` 选 transformer 类型，`text:<type>` 选主 text encoder；`backend`、`exclude_layers`、`regional_quantize`、`per_tensor_fallback`、`precision_plan`（`p1:t1+p2:t2`，不用 `,`）、`observer`（`true` 或 `k=v+...`）、`fp4_kwargs`、`verbose`、`fp8_fused_mlp`、`fp4_fused_mlp`、`auto_precision`（`policy=fixed_role` 或 `policy=replay+plan_path=...`，需同组显式 `quant_type` + `backend=cache_dit` + native FP8/NVFP4；observer/gradient/calibration_fn 仅 Python；与 `precision_plan`/`observer` 互斥）；不支持 VAE |
 | SVDQuant | `--svdq-config` | `runtime_kernel`、`lora_layout`、`smooth_strategy`、`few_shot_*`、`fused_mlp`、`packed_a4_*`；offload/placement 走 `--offload-config svdq` |
 | 注意力 | `--attn-config` | `type=native|flash|flash_varlen|sage|sage3|ffpa[,bits=16|8|4]|sol_attn|...` + 后端专属键 |
 | 并行 | `--parallel-config` | `ulysses`、`ring`、`tp`、`vae`、`text`、`controlnet`、`tp_overlap`、`ulysses_anything`、`ulysses_async`、`ring_rotate_method`、`ring_convert_to_fp32` |

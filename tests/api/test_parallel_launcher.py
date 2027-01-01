@@ -286,3 +286,63 @@ def test_run_local_and_ray_share_cuda_visible_devices_when_requested(monkeypatch
   ]
   assert seen_devices == [torch.device("cuda", 0), torch.device("cuda", 1)]
   assert seen_ranks == [0, 1]
+
+
+# Regression guards for auto_precision CLI help and the streaming replay rejection message.
+# Pure CPU: argparse help text plus a config-level validation with is_supported monkeypatched.
+
+
+def test_quantize_help_lists_auto_precision_and_core_keys():
+  help_text = parser.format_help()
+  core_keys = (
+    "quant_type",
+    "backend",
+    "exclude_layers",
+    "regional_quantize",
+    "per_tensor_fallback",
+    "fp8_fused_mlp",
+    "fp4_fused_mlp",
+    "precision_plan",
+    "observer",
+    "fp4_kwargs",
+    "auto_precision",
+  )
+  for key in core_keys:
+    assert key in help_text, f"missing {key} in --quantize-config help"
+  for phrase in ("fixed_role", "replay", "plan_path", "budget_ratio", "high_quant_type",
+                 "budget_scope", "Python-only", "--launch-config"):
+    assert phrase in help_text, f"missing {phrase} in --quantize-config help"
+
+
+def test_streaming_replay_auto_precision_error_points_to_auto_precision_plan(monkeypatch):
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.streaming.runner import _validate_streaming_config
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+
+  def build(auto_precision):
+    return QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          regional_quantize=False,
+                          exclude_layers=[],
+                          auto_precision=auto_precision)
+
+  with pytest.raises(ValueError) as replay:
+    _validate_streaming_config(build({"policy": "replay", "plan_path": "plan.json"}))
+  replay_message = str(replay.value)
+  assert "does not replay a plan from --quantize-config" in replay_message
+  assert "--auto-precision-plan" in replay_message
+  assert "--quantize-config" in replay_message
+
+  with pytest.raises(ValueError) as fixed:
+    _validate_streaming_config(
+      build({
+        "policy": "fixed_role",
+        "high_quant_type": "bf16",
+        "budget_ratio": 0.25
+      }))
+  fixed_message = str(fixed.value)
+  assert "does not run live auto_precision calibration" in fixed_message
+  assert "--auto-precision-plan" in fixed_message
+  assert "non-streaming" in fixed_message

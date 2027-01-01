@@ -300,6 +300,7 @@ The `SVDQ,rank=N` shorthand is CLI-only; in launch YAML write the full `quant_ty
 | `fp4_fused_mlp` | Fuse native NVFP4 MLP epilogues | Boolean; default False; requires `backend=cache_dit` and `quant_type=nvfp4` |
 | `mxfp4_quantize_device` | Device for one-time MXFP4 packing | `auto`, `cpu`, `cuda`; default `auto` |
 | `precision_plan` | Per-pattern quant type overrides; applies even when `regional_quantize=false` | `pattern1:type1+pattern2:type2` (or a YAML mapping); types from `float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`, `nvfp4`, `nvfp4_weight_only`, `int8_per_row`, `int8_per_tensor`, `int8_weight_only`, `int4_weight_only` (and aliases such as `float8`, `fp8`); `bf16` is rejected (use `exclude_layers`); default None |
+| `auto_precision` | Automatic mixed-precision planner (single GPU, native FP8/NVFP4 only; CLI/YAML support `policy=fixed_role` and `policy=replay` only); mutually exclusive with `precision_plan` and `observer` | `+`-separated `key=value`: `policy=fixed_role\|replay` (`replay` is implied by `plan_path`), `high_quant_type=bf16\|float8_per_row\|float8_per_tensor\|float8_per_block\|float8_weight_only\|nvfp4\|nvfp4_weight_only`, `budget_ratio=0.2`, `budget_scope=eligible\|total`, `plan_path=<file>`; `enabled=false` may appear alone; needs an explicit `quant_type` in the same group, `backend=cache_dit` and a native FP8/NVFP4 type; `policy=observer`, `policy=gradient`, `calibration_fn`, `allocator`, `score_aggregation` and gradient-only keys are Python-only; a path containing `,` or `+` must use a launch YAML mapping; default None |
 | `fp4_kwargs` | Offline native NVFP4 weight-packing options | `key=value` pairs (`+`-separated); `weight_scale_search=rtn\|4o6` (default `rtn`); only valid with `backend=cache_dit` and a native NVFP4 type |
 | `observer` | Per-layer accuracy observer options | `true` / `false`, or `+`-separated `key=value` with keys `enabled`, `json_path`, `max_steps`, `keep_refs_on_gpu` (e.g. `observer=enabled=true+json_path=./obs.json+max_steps=4`); default None |
 
@@ -314,6 +315,27 @@ patterns recorded in the plan report are inherited without the additive default 
 mismatch fails before quantization. Model-specific CLI exclusions (MiniMax-H3, MiniMax-H3-Image,
 P-Image-OSS, FastH3, Pika-H3-Flex, plus the MiniMax-H3 convert path) run after option parsing and
 keep their protection patterns, so `exclude_layers=` does not strip those model defaults.
+
+```bash
+# Fixed-role plan: late-block groups go to high precision under the parameter budget.
+cache-dit-generate flux --quantize-config \
+  'nvfp4,cache_dit,auto_precision=policy=fixed_role+high_quant_type=float8_per_row+budget_ratio=0.1'
+
+# Replay an exported exact plan; omit exclude_layers to inherit the plan report's exact list.
+cache-dit-generate flux --quantize-config \
+  'nvfp4,cache_dit,auto_precision=policy=replay+plan_path=auto_precision.json'
+```
+
+`auto_precision` requires `backend=cache_dit`, a native FP8/NVFP4 `quant_type`, and an explicit
+`quant_type` in the same `--quantize-config` group (only `auto_precision=enabled=false` may stand
+alone). `policy=observer` and `policy=gradient` need a Python `calibration_fn`; `calibration_fn`,
+`allocator`, `score_aggregation` and the gradient-only keys are Python-only. A `plan_path`
+containing `,` or `+` cannot be written in the `--quantize-config` string, so put it in a launch
+YAML mapping (`quantize.auto_precision.plan_path`). Omitting `exclude_layers` on a replay inherits
+the plan's recorded list; an explicit `exclude_layers` (including an explicit empty value) must
+match it. Replay also checks the plan's structural identity (`model.class` plus the candidate
+fingerprint over layer geometry/support): a sibling denoiser with the same class and geometry can
+reuse a plan, while a different class or geometry is rejected.
 
 `--svdq-config` requires an `svdq_*` transformer type:
 
