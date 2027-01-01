@@ -1,4 +1,6 @@
 import copy
+import math
+import statistics
 import torch
 import inspect
 import unittest
@@ -20,6 +22,7 @@ from ..cache_contexts import CalibratorConfig
 from ..cache_contexts.cache_config import normalize_cache_mode
 from ..cache_contexts.calibrators import validate_calibrator_config
 from ..cache_blocks import UnifiedBlocks
+from ...utils import has_quantized_modules
 from ...utils import is_pipeline
 from ...utils import iter_transformer_modules
 from ...utils import resolve_pipe
@@ -41,6 +44,52 @@ _KEPT_CONTEXT_HINT = ("The cache context of this pipeline is kept with the confi
 # The context providers read a scheduler that is an argument of the enable call rather than part
 # of the stored configuration.
 PROVIDER_SCHEDULERS = ("seacache_scheduler", "residual_motion_scheduler")
+
+
+def _comparable_residual_diffs(residual_diffs: Any) -> List[float]:
+  """Collect finite, non-negative residual diff scalars from a context record.
+
+  Threshold sentinels recorded in place of a real diff (`-1.0` for always-similar and `-2.0` for a
+  shape/device mismatch) and non-finite values are skipped, matching the rule the summary quantiles
+  use.
+
+  :param residual_diffs: Mapping of step index to a residual diff float or list of floats.
+  :returns: The comparable residual diff values, possibly empty.
+  """
+  if not residual_diffs:
+    return []
+  values: List[float] = []
+  for entry in residual_diffs.values():
+    items = entry if isinstance(entry, (list, tuple)) else [entry]
+    for item in items:
+      if isinstance(item, (int, float)) and math.isfinite(item) and item >= 0.0:
+        values.append(float(item))
+  return values
+
+
+def _quantized_residual_hint(transformer: Optional[torch.nn.Module], context: Any) -> str:
+  """Explain a zero-hit quantized context whose residual diffs never reach the threshold.
+
+  :param transformer: Transformer that owns the cache context, when known.
+  :param context: Cache context that ran its steps without a single cache hit.
+  :returns: A sentence to append to the zero-hit warning, or an empty string when the context is not
+    quantized or its comparable residual diffs are not all above the threshold.
+  """
+  if transformer is None or not has_quantized_modules(transformer):
+    return ""
+  diffs = _comparable_residual_diffs(getattr(context, "residual_diffs", None))
+  diffs += _comparable_residual_diffs(getattr(context, "cfg_residual_diffs", None))
+  if not diffs:
+    return ""
+  threshold = context.get_residual_diff_threshold()
+  min_diff = min(diffs)
+  if min_diff < threshold:
+    return ""
+  median_diff = statistics.median(diffs)
+  return (f" Quantized residuals (min={min_diff:.3f}, P50={median_diff:.3f}) are all >= "
+          f"residual_diff_threshold={threshold:g}: consider a higher residual_diff_threshold "
+          f"(e.g. around {round(median_diff, 3)}) or a calibrator, and verify output quality "
+          "with PSNR/SSIM.")
 
 
 def _is_sync_call_wrapper(call: Any) -> bool:
@@ -955,6 +1004,14 @@ class CachedAdapter:
       installer = getattr(transformer, "_cache_dit_v2_installer", None)
       if installer is not None:
         coordinators.update({item.context_name: item for item in installer.coordinators})
+    transformer_by_context = {}
+    for transformer in transformers:
+      context_names = getattr(transformer, "_context_names", None)
+      if not isinstance(context_names, (list, tuple)):
+        continue
+      for context_name in BlockAdapter.flatten(list(context_names)):
+        transformer_by_context.setdefault(context_name, transformer)
+    single_transformer = transformers[0] if len(transformers) == 1 else None
 
     for name in BlockAdapter.flatten(block_adapter.unique_blocks_name):
       if name in warned:
@@ -988,10 +1045,13 @@ class CachedAdapter:
                        "this transformer its own ParamsModifier when it runs only part of the "
                        "schedule.")
       else:
+        hint = _quantized_residual_hint(transformer_by_context.get(name, single_transformer),
+                                        context)
         logger.warning(f"Cache context '{name}' ran {executed} step(s) and hit the cache 0 times "
                        f"(residual_diff_threshold={cache_config.residual_diff_threshold}, "
                        f"max_cached_steps={cache_config.max_cached_steps}). The threshold may be "
-                       "too strict, or steps_computation_mask may mark every step as compute.")
+                       "too strict, or steps_computation_mask may mark every step as compute."
+                       f"{hint}")
 
   @staticmethod
   def _is_explicit_separate_cfg_fragment(fragment: BasicCacheConfig) -> bool:
