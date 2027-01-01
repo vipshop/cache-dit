@@ -218,3 +218,45 @@ def test_direct_activation_op_matches_wrapper_and_rejects_bad_id() -> None:
   assert torch.equal(out, wrapped)
   with pytest.raises(RuntimeError, match="GELU or GELU tanh"):
     _fp4_ops_module().fp4_gemm_activation(qa, qw, sa, sw, ga, gw, bias, out, 99)
+
+
+@pytest.mark.parametrize("shape,input_scale", [
+  ((32, 256, 512), 0.05),
+  ((129, 256, 512), 0.10),
+])
+def test_activation_epilogue_discriminates_gelu_from_gelu_tanh(shape, input_scale: float) -> None:
+  """Small-amplitude logits must separate the exact and tanh GELU epilogues.
+
+  At unit activation scale the pre-activation magnitudes saturate both GELU
+  variants so swapping their activation ids is invisible (<1e-5 difference).
+  Scaling the activation input keeps logits in the transition region where the
+  two formulas diverge: measured on SM120, rel-L2(ref_erf, ref_tanh) is about
+  9.65e-4 / 7.21e-4 for the two cases, fused gelu matches the unfused exact
+  GELU bit-for-bit (0.0), fused gelu_tanh matches the unfused tanh GELU at
+  about 6.9e-5 / 3.1e-5, and each variant stays >5e-4 away from the other
+  formula. A swapped gelu/gelu_tanh id mapping therefore fails the self bound
+  (>5e-4 instead of <5e-5) while the healthy path passes.
+  """
+
+  m, n, k = shape
+  torch.manual_seed(m + k)
+  a = (torch.randn(m, k, dtype=torch.bfloat16, device="cuda") * input_scale).to(torch.bfloat16)
+  w = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+  qa, sa, ga = fp4_quantize(a, level1=True)
+  qw, sw, gw = fp4_quantize(w, level1=True)
+  logits = fp4_gemm(qa, qw, sa, sw, ga, gw)
+  ref_erf = F.gelu(logits, approximate="none")
+  ref_tanh = F.gelu(logits, approximate="tanh")
+  out_erf = fp4_gemm(qa, qw, sa, sw, ga, gw, activation="gelu")
+  out_tanh = fp4_gemm(qa, qw, sa, sw, ga, gw, activation="gelu_tanh")
+  gap = _relative_l2(ref_erf, ref_tanh)
+  assert gap > 5.0e-4
+  erf_self = _relative_l2(out_erf, ref_erf)
+  erf_cross = _relative_l2(out_erf, ref_tanh)
+  assert erf_self < 5.0e-5
+  assert erf_cross > max(5.0e-4, 10.0 * erf_self)
+  tanh_self = _relative_l2(out_tanh, ref_tanh)
+  tanh_cross = _relative_l2(out_tanh, ref_erf)
+  assert tanh_self < 1.5e-4
+  assert tanh_cross > max(5.0e-4, 5.0 * tanh_self)
+  assert _relative_l2(out_erf, out_tanh) > 5.0e-4
