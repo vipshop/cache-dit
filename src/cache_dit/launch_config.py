@@ -107,6 +107,65 @@ def _raw_sampling(values: Mapping[str, Any], extras: Mapping[str, Any]) -> dict[
   return raw
 
 
+def _normalize_exclude_layers(extra: Optional[list[str]]) -> Optional[list[str]]:
+  """Normalize a CLI/YAML ``exclude_layers`` value for ``QuantizeConfig``.
+
+  ``None`` (unset) stays ``None`` so ``QuantizeConfig`` applies its built-in default table. An
+  explicit empty list stays empty, which removes every user-level exclusion. A non-empty list keeps
+  the additive CLI/YAML semantics: the default table followed by the extra patterns in their
+  original order, without duplicates.
+
+  :param extra: Raw ``exclude_layers`` value: ``None``, an empty list, or a list of patterns.
+  :returns: The normalized patterns, or ``None`` when the value is unset.
+  """
+  if extra is None:
+    return None
+  if not extra:
+    return []
+  merged = list(DEFAULT_EXCLUDE_LAYERS)
+  merged.extend(name for name in extra if name not in merged)
+  return merged
+
+
+def _replay_plan_exclude_layers(auto_precision: Any) -> Optional[list[str]]:
+  """Read the exact exclude patterns recorded by a replay plan, when available.
+
+  Only an enabled ``policy="replay"`` planner contributes (an omitted policy resolves to
+  ``replay`` when ``plan_path`` is present). A plan without a report, or a report without an
+  ``exclude_layers`` key, records nothing and leaves the value unset. A plan file that cannot be
+  read at config-build time (``OSError``) also leaves the value unset so replay execution reports
+  the load error where it always did; malformed JSON or an invalid plan schema still fails here.
+
+  :param auto_precision: Resolved ``auto_precision`` mapping, or ``None``.
+  :returns: The exact recorded exclude list, or ``None`` when nothing is inherited.
+  """
+  if not isinstance(auto_precision, Mapping) or auto_precision.get("enabled") is False:
+    return None
+  policy = auto_precision.get("policy")
+  if policy is None:
+    policy = "replay" if auto_precision.get("plan_path") else None
+  if not isinstance(policy, str) or policy.strip().lower() != "replay":
+    return None
+  plan_path = auto_precision.get("plan_path")
+  if not isinstance(plan_path, str) or not plan_path.strip():
+    return None
+  from .quantization.auto_precision_plan import load_auto_precision_plan
+
+  try:
+    plan = load_auto_precision_plan(plan_path)
+  except OSError:
+    return None
+  report = plan.get("report")
+  if not isinstance(report, Mapping) or "exclude_layers" not in report:
+    return None
+  recorded = report.get("exclude_layers")
+  if recorded is None:
+    return []
+  if not isinstance(recorded, list) or any(not isinstance(item, str) for item in recorded):
+    return None
+  return list(recorded)
+
+
 def _yaml_mapping(value: Any, section: str) -> dict[str, Any]:
   if value is None:
     return {}
@@ -281,10 +340,11 @@ class LaunchConfig:
       return None
     quant_type = fields.get("quant_type", "float8_per_row")
     exclude_layers = fields.get("exclude_layers")
-    if exclude_layers:
-      exclude_layers = list(DEFAULT_EXCLUDE_LAYERS) + [
-        name for name in exclude_layers if name not in DEFAULT_EXCLUDE_LAYERS
-      ]
+    if exclude_layers is None:
+      # A replay plan with no explicit exclude reproduces the exact recorded patterns.
+      exclude_layers = _replay_plan_exclude_layers(auto_precision)
+    else:
+      exclude_layers = _normalize_exclude_layers(exclude_layers)
     return QuantizeConfig(
       backend=fields.get("backend", "auto"),
       quant_type=quant_type,

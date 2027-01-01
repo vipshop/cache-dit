@@ -293,7 +293,7 @@ The `SVDQ,rank=N` shorthand is CLI-only; in launch YAML write the full `quant_ty
 | `backend` | Quantization backend | `auto`, `torchao`, `cache_dit`; default `auto` |
 | `regional_quantize` | Quantize only repeated regions | Boolean; default True |
 | `per_tensor_fallback` | Fall back unsupported DTensor TP layers to FP8 per-tensor (legacy PyTorch DTensor TP path; native zero-DTensor TP quantizes all local layers directly) | Boolean; default True |
-| `exclude_layers` | Substrings appended to the built-in exclusion list | `+`-separated strings; default built-ins `embedder`, `embed`, `modulation`, `mod` |
+| `exclude_layers` | Substrings appended to the built-in exclusion list; omit to keep the defaults, pass an empty value (`exclude_layers=`) for no user-level exclusions | `+`-separated strings; default built-ins `embedder`, `embed`, `modulation`, `mod` |
 | `text`, `text_encoder` | Quantize the primary text encoder | Boolean, or a text-encoder type; default absent (no TE quantization) |
 | `verbose` | Per-layer quantization logging | Boolean; default False |
 | `fp8_fused_mlp` | Fuse native FP8 MLP epilogues | Boolean; default False; requires `backend=cache_dit` and an FP8 `quant_type`; under TP only supported by the explicit native zero-DTensor runtime (`tp_overlap=true` / `tp_sequence_parallel=true`) |
@@ -302,6 +302,18 @@ The `SVDQ,rank=N` shorthand is CLI-only; in launch YAML write the full `quant_ty
 | `precision_plan` | Per-pattern quant type overrides; applies even when `regional_quantize=false` | `pattern1:type1+pattern2:type2` (or a YAML mapping); types from `float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`, `nvfp4`, `nvfp4_weight_only`, `int8_per_row`, `int8_per_tensor`, `int8_weight_only`, `int4_weight_only` (and aliases such as `float8`, `fp8`); `bf16` is rejected (use `exclude_layers`); default None |
 | `fp4_kwargs` | Offline native NVFP4 weight-packing options | `key=value` pairs (`+`-separated); `weight_scale_search=rtn\|4o6` (default `rtn`); only valid with `backend=cache_dit` and a native NVFP4 type |
 | `observer` | Per-layer accuracy observer options | `true` / `false`, or `+`-separated `key=value` with keys `enabled`, `json_path`, `max_steps`, `keep_refs_on_gpu` (e.g. `observer=enabled=true+json_path=./obs.json+max_steps=4`); default None |
+
+A non-empty `exclude_layers` is additive: the built-in defaults stay ahead of the entered patterns.
+Omitting the key keeps those defaults, while an explicit empty value (`exclude_layers=` on the CLI,
+`exclude_layers: []` in YAML) selects the empty set and requests no user-level exclusions. The same
+normalization is used by the generate/serve CLI arguments and by `LaunchConfig.cache_kwargs()`, so
+one launch YAML produces the same exclusion list on both paths. When `auto_precision` replays a plan
+(`policy=replay`, or `plan_path=...` without a policy) and `exclude_layers` is omitted, the exact
+patterns recorded in the plan report are inherited without the additive default merge; an explicit
+`exclude_layers` (including an explicit empty value) is still validated against the plan and a
+mismatch fails before quantization. Model-specific CLI exclusions (MiniMax-H3, MiniMax-H3-Image,
+P-Image-OSS, FastH3, Pika-H3-Flex, plus the MiniMax-H3 convert path) run after option parsing and
+keep their protection patterns, so `exclude_layers=` does not strip those model defaults.
 
 `--svdq-config` requires an `svdq_*` transformer type:
 

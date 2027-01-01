@@ -253,6 +253,16 @@ cache_dit.enable_cache(
 ```
 By default, <span style="color:green;">quant_type="float8_per_row"</span> for better precision. Users can set it to "float8_per_tensor" to use per-tensor quantization for better performance on some hardware.
 
+`QuantizeConfig.exclude_layers` replaces the list (an empty list excludes nothing). The CLI/YAML
+`exclude_layers` option is additive instead: a non-empty value keeps the default table
+(`embedder`, `embed`, `modulation`, `mod`) and appends the entered patterns in order without
+duplicates. Omit the key to keep the defaults, or pass an explicit empty value
+(`--quantize-config ... exclude_layers=`, YAML `exclude_layers: []`) for the empty set. The CLI
+arguments and `LaunchConfig.cache_kwargs()` share this normalization. Model-specific CLI exclusion
+hooks (MiniMax-H3, MiniMax-H3-Image, P-Image-OSS, FastH3, Pika-H3-Flex, and the MiniMax-H3 convert
+path) still apply after option parsing and keep their protection patterns, so an explicit empty
+`exclude_layers=` does not remove those model defaults.
+
 ## NVFP4 Quantization
 
 Cache-DiT provides an online NVFP4 W4A4 path on SM120 through
@@ -823,7 +833,9 @@ cache_dit.quantize(transformer, config)
   resulting `_quantize_config`, so replay with the generating config works for every
   budget. `exclude_layers` is recorded in the plan report and replay must pass the same
   patterns (order does not matter), so `4o6` and `rtn` or two exclude sets cannot be
-  silently interchanged. Native component manifests retain
+  silently interchanged. On the CLI/YAML, omitting `exclude_layers` while replaying
+  inherits the exact recorded patterns; an explicit value (including an explicit empty
+  value) is still compared against the plan and fails before any layer is replaced. Native component manifests retain
   this optional `auto_precision` block at manifest version 1 and validate the recorded
   layers against the float shell and actual native layer types without requiring the
   original `filter_fn`. The block is provenance metadata: removing it does not change
