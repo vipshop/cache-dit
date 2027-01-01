@@ -310,3 +310,43 @@ class TestCalibratorCLI:
     args = _cli(["--cache-params", "type=DBCache", "--calibrator-params", "type=svd,tau=1.5"])
     with pytest.raises(ValueError, match="tau must be in"):
       build_calibrator_config(args)
+
+
+def test_svdq_nvfp4_residual_scale_search_defaults_to_the_legacy_pack_path():
+  """The SVDQ residual scale search stays on `default` unless the caller opts into `4o6`."""
+  from cache_dit.quantization.config import _resolve_svdq_kwargs
+  from cache_dit.quantization.config import _SVDQ_KWARGS_DEFAULTS
+
+  assert _SVDQ_KWARGS_DEFAULTS["nvfp4_residual_scale_search"] == "default"
+  resolved = _resolve_svdq_kwargs(None)
+  assert resolved["nvfp4_residual_scale_search"] == "default"
+  opted = _resolve_svdq_kwargs({"nvfp4_residual_scale_search": "4o6"})
+  assert opted["nvfp4_residual_scale_search"] == "4o6"
+
+
+@pytest.mark.parametrize("bad, error", [
+  ("", ValueError),
+  ("foo", ValueError),
+  ("rtn", ValueError),
+  (1, TypeError),
+  (None, TypeError),
+])
+def test_svdq_nvfp4_residual_scale_search_rejects_invalid_values(bad, error):
+  """Unknown values and wrong types fail during SVDQ kwargs resolution."""
+  from cache_dit.quantization.config import _resolve_svdq_kwargs
+
+  with pytest.raises(error, match="nvfp4_residual_scale_search"):
+    _resolve_svdq_kwargs({"nvfp4_residual_scale_search": bad})
+
+
+def test_svdq_nvfp4_residual_scale_search_specs_and_cli_parsing():
+  """`--svdq-config` declares the new key and rejects values outside its enum."""
+  from cache_dit.config_specs import SVDQ_PARAM_SPECS
+  from cache_dit.config_specs import parse_param_pairs
+  from cache_dit.config_specs import resolve_param_pairs
+
+  raw = parse_param_pairs("nvfp4_residual_scale_search=4o6", "--svdq-config", "'k=v'")
+  resolved = resolve_param_pairs(raw, SVDQ_PARAM_SPECS, "--svdq-config")
+  assert resolved == {"nvfp4_residual_scale_search": "4o6"}
+  with pytest.raises(ValueError, match="nvfp4_residual_scale_search"):
+    resolve_param_pairs({"nvfp4_residual_scale_search": "foo"}, SVDQ_PARAM_SPECS, "--svdq-config")
