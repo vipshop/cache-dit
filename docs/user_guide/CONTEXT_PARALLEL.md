@@ -419,3 +419,25 @@ From the below table (FLUX.1-dev), it’s clear that Ulysses provides better thr
 |Ring-4 w/ allgather| Ring-4 w/ batched p2p| Ulysses-4 | <span style="color:#c77dff;">USP-2-2</span> |
 |:---:|:---:|:---:|:---:|
 |9.82s|9.16s|8.22s|8.55s|
+
+## CPU Offload with Context Parallelism
+
+Context parallelism composes with both cache-dit's layerwise CPU offload and diffusers' model CPU
+offload. The combinations below were verified on FLUX.1-dev (`1024x1024`, 28 steps, bf16,
+`seed=0`, pure Ulysses on 2x RTX PRO 5000 72GB):
+
+| Parallel config | Offload config | Verified result |
+|---|---|---|
+| `ulysses=2` | `--offload-config 'layerwise,async_transfer=true'` | Output is pixel-identical to `ulysses=2` without offload; layerwise hooks stream the transformer, text encoders and VAE (`FluxTransformer2DModel` 656 targets, `T5EncoderModel` 220, `AutoencoderKL` 122, `CLIPTextModel` 99). |
+| `ulysses=2` | `--offload-config 'cpu_offload'` | Output is pixel-identical to `ulysses=2` without offload. Turns on diffusers `enable_model_cpu_offload`; its hook wraps the context-parallel `forward` wrapper. |
+| `ulysses=2` + `--cache-config 'DBCache,rdt=0.12'` | `--offload-config 'layerwise,async_transfer=true'` | Works with `Cache Steps=12`; output is pixel-identical to the same CP + DBCache run without offload. |
+
+Offload saves device memory at the cost of host-device transfers: on the measured FLUX.1-dev
+`1024x1024` / 28-step run, CP2 inference took 8.21s without offload versus 20.53s (layerwise) and
+20.83s (model CPU offload) (mean of 2 timed runs after 1 warmup, single prompt, seed 0); combine it
+with caching for speed-sensitive low-memory runs.
+
+Only the Ulysses + offload combinations above are verified. Hybrid context + tensor parallelism is
+still rejected for `--offload-config 'cpu_offload'` by diffusers' tensor-parallel guard (cache-dit
+records the active tensor-parallel config on its context-parallel config for that check); Ring
+attention with offload was not verified.

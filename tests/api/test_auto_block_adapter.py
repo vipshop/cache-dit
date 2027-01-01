@@ -4491,3 +4491,221 @@ def test_synthesized_probe_inputs_feed_real_fp8_linear():
   assert inputs["hidden_states"].device.type == "cuda"
   out = model(**inputs)
   assert torch.isfinite(out).all()
+
+
+def test_eager_probe_fn_restores_an_explicit_generator():
+  """`probe_fn` runs the pipeline front half, which advances an explicit caller generator.
+
+  `fork_rng` only covers the global RNG, so an eager probe left the caller's generator advanced
+  and every later same-seed generation differed from a run without auto. `probe_generators`
+  restores the state before the real inference, and a `max_cached_steps=0` cache then reproduces
+  the stock output bit for bit. The baseline is a plain run driven by an identically seeded
+  generator.
+  """
+  import cache_dit
+
+  class GeneratorPipe:
+
+    def __init__(self):
+      self.transformer = _SimpleTransformer()
+
+    def __call__(self, generator, steps: int = 3):
+      latent = torch.randn(4, generator=generator)
+      outputs = []
+      for _ in range(steps):
+        outputs.append(self.transformer(hidden_states=torch.randn(1, 8, 16, generator=generator)))
+      return latent, outputs
+
+  plain = GeneratorPipe()
+  expected = plain(torch.Generator().manual_seed(1234))
+
+  probed = GeneratorPipe()
+  gen = torch.Generator().manual_seed(1234)
+  saved = gen.get_state()
+  adapter = AutoBlockAdapter(
+    pipe=probed,
+    probe_fn=lambda: probed(generator=gen),
+    probe_generators=[gen],
+    probe_fake=False,
+  )
+  assert torch.equal(gen.get_state(), saved), "the probe advanced the caller's explicit generator"
+
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=0,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1,
+                                                              max_cached_steps=0))
+  try:
+    actual = probed(torch.Generator().manual_seed(1234))
+    assert torch.equal(expected[0], actual[0]), "the probe advanced the caller's generator"
+    for expected_out, actual_out in zip(expected[1], actual[1]):
+      assert torch.equal(expected_out, actual_out), "mc=0 output differs from the stock run"
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_eager_callable_probe_inputs_restore_an_explicit_generator():
+  """A callable `probe_inputs` may sample tensors from a caller generator; restore it too.
+
+  The callable runs outside `fork_rng`'s reach for explicit generators, so the same snapshot
+  applies to the callable branch as to `probe_fn`.
+  """
+  gen = torch.Generator().manual_seed(1234)
+  saved = gen.get_state()
+  transformer = _DeterministicTransformer(ForwardPattern.Pattern_3, num_blocks=3)
+  AutoBlockAdapter(
+    transformer=transformer,
+    probe_inputs=lambda: dict(hidden_states=torch.randn(1, 8, 16, generator=gen), return_dict=False
+                              ),
+    probe_generators=[gen],
+  )
+  assert torch.equal(gen.get_state(), saved), "the probe advanced the caller's explicit generator"
+
+
+def test_eager_probe_without_probe_generators_keeps_the_legacy_behavior():
+  """Without `probe_generators` an eager probe still advances a caller generator.
+
+  The parameter is opt-in: the default must keep the pre-`probe_generators` behavior instead of
+  silently restoring generators the caller never handed over.
+  """
+  gen = torch.Generator().manual_seed(1234)
+  saved = gen.get_state()
+  transformer = _DeterministicTransformer(ForwardPattern.Pattern_3, num_blocks=2)
+  AutoBlockAdapter(
+    transformer=transformer,
+    probe_inputs=lambda: dict(hidden_states=torch.randn(1, 8, 16, generator=gen), return_dict=False
+                              ),
+  )
+  assert not torch.equal(gen.get_state(), saved), "the default behavior silently changed"
+
+
+def test_eager_probe_generators_do_not_block_cache_hits():
+  """Passing `probe_generators` must not disable the cache: a cached step skips blocks."""
+  import cache_dit
+
+  calls = []
+
+  class CountingBlock(torch.nn.Module):
+
+    def forward(self, hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+      calls.append(1)
+      return hidden_states * 0.9
+
+  class GeneratorStepPipe:
+
+    def __init__(self):
+      self.transformer = _SimpleTransformer()
+      self.transformer.transformer_blocks = torch.nn.ModuleList([CountingBlock() for _ in range(4)])
+      self.per_step = []
+
+    def __call__(self, generator, steps: int = 3):
+      torch.randn(4, generator=generator)
+      for _ in range(steps):
+        before = len(calls)
+        self.transformer(hidden_states=torch.zeros(1, 8, 16))
+        self.per_step.append(len(calls) - before)
+
+  gen = torch.Generator().manual_seed(1234)
+  pipe = GeneratorStepPipe()
+  adapter = AutoBlockAdapter(
+    pipe=pipe,
+    probe_fn=lambda: pipe(generator=gen),
+    probe_generators=[gen],
+    probe_fake=False,
+  )
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=0,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+  try:
+    pipe(generator=torch.Generator().manual_seed(1234))
+  finally:
+    cache_dit.disable_cache(adapter)
+  # Warmup computes the whole stack; a cached step computes Fn + Bn blocks only.
+  assert pipe.per_step == [4, 1, 1], f"unexpected per-step trace: {pipe.per_step}"
+
+
+def test_probe_inputs_generator_is_only_restored_when_opted_in():
+  """A generator passed inside `probe_inputs` follows the same opt-in rule.
+
+  With the default `probe_generators=None` the probe keeps the pre-`probe_generators` behavior:
+  a generator a block draws from stays advanced. Only an explicit `probe_generators` restores it,
+  and the snapshot then also covers generators found in the probe inputs themselves; a
+  `max_cached_steps=0` cache still reproduces the stock output bit for bit.
+  """
+
+  class GeneratorDrawingBlock(torch.nn.Module):
+
+    def forward(self, hidden_states: torch.Tensor, generator=None, **kwargs) -> torch.Tensor:
+      if generator is not None:
+        torch.randn(2, generator=generator)
+      return hidden_states * 0.9
+
+  class GeneratorDrawingTransformer(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.transformer_blocks = torch.nn.ModuleList([GeneratorDrawingBlock() for _ in range(2)])
+
+    def forward(self, hidden_states: torch.Tensor, generator=None, return_dict: bool = False):
+      for block in self.transformer_blocks:
+        hidden_states = block(hidden_states, generator=generator)
+      return hidden_states
+
+  # Default: no `probe_generators`, so the probe leaves a generator the transformer draws from
+  # advanced, exactly as before the parameter existed.
+  gen = torch.Generator().manual_seed(1234)
+  saved = gen.get_state()
+  AutoBlockAdapter(
+    transformer=GeneratorDrawingTransformer(),
+    probe_inputs=dict(hidden_states=torch.randn(1, 8, 16), generator=gen, return_dict=False),
+    probe_fake=False,
+  )
+  assert not torch.equal(gen.get_state(), saved), "the default behavior silently changed"
+
+  # Opted in: the generator handed over through `probe_inputs` is restored...
+  gen = torch.Generator().manual_seed(1234)
+  inputs = dict(hidden_states=torch.randn(1, 8, 16, generator=gen),
+                generator=gen,
+                return_dict=False)
+  saved = gen.get_state()
+  transformer = GeneratorDrawingTransformer()
+  adapter = AutoBlockAdapter(
+    transformer=transformer,
+    probe_inputs=inputs,
+    probe_generators=[gen],
+    probe_fake=False,
+  )
+  assert torch.equal(gen.get_state(), saved), "the probe advanced the caller's explicit generator"
+
+  # ...and a `max_cached_steps=0` cache reproduces the stock output bit for bit.
+  import cache_dit
+
+  stock = GeneratorDrawingTransformer()
+  stock_gen = torch.Generator().manual_seed(1234)
+  with torch.no_grad():
+    expected = stock(hidden_states=torch.randn(1, 8, 16, generator=stock_gen),
+                     generator=stock_gen,
+                     return_dict=False)
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(mode="v2",
+                                                              Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=0,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1,
+                                                              max_cached_steps=0))
+  try:
+    with torch.no_grad():
+      # The output depends on the input tensor only, so the real run samples its input from a
+      # fresh identically seeded generator to match the stock run's input.
+      actual = transformer(hidden_states=torch.randn(1,
+                                                     8,
+                                                     16,
+                                                     generator=torch.Generator().manual_seed(1234)),
+                           generator=gen,
+                           return_dict=False)
+    assert torch.equal(expected, actual), "mc=0 output differs from the stock run"
+  finally:
+    cache_dit.disable_cache(adapter)

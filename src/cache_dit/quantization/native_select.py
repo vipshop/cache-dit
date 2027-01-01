@@ -9,9 +9,12 @@ Public contract:
 - :func:`select_native_targets` returns :class:`NativeSelection` with ``targets`` (in scan
   order), ``skipped_layers`` (support-rejection reasons), ``num_linear`` (candidates after
   ``only_layers`` filtering) and ``regions``. It preserves the online skip/log/error
-  semantics: excluded/filtered layers are silently skipped, unsupported layers are recorded
-  in ``skipped_layers`` with a ``log_tag`` warning, and an unsupported resolved type raises
-  unless ``skip_unsupported_types`` is set (the FP4 backend historically skipped it).
+  semantics: equal-length conflicting ``precision_plan`` matches raise ``ValueError`` before
+  exclusions or any layer replacement; non-conflicting excluded/filtered layers are skipped,
+  with one aggregated warning when explicit plan patterns matched only excluded/filtered
+  layers; unsupported layers are recorded in ``skipped_layers`` with a ``log_tag`` warning;
+  and an unsupported resolved type raises unless ``skip_unsupported_types`` is set (the FP4
+  backend historically skipped it).
 - :func:`native_layer_support` returns ``(skip_reason, mode, weight_only)`` and runs the
   per-backend TP-SP guards, so streaming binding and online quantization share one rule set.
 """
@@ -131,7 +134,8 @@ def select_native_targets(
   :param label: Backend label used in regional error and warning messages.
   :param log_tag: Log prefix used for skipped layers.
   :param only_layers: Optional exact full-name allowlist.
-  :param resolve_conflicts: Reject equal-length conflicting precision_plan matches.
+  :param resolve_conflicts: Retained for signature backward compatibility; equal-length
+    conflicting precision_plan matches are always rejected before exclusions.
   :param skip_unsupported_types: Silently skip a resolved type outside ``allowed_types``
     (preserves the legacy FP4 behavior) instead of raising.
   :param plan_error_label: Backend label used in precision_plan validation errors; defaults
@@ -151,32 +155,38 @@ def select_native_targets(
   from torch.distributed.tensor import DTensor
 
   from ..distributed.tensor_parallel.layers import TensorParallelLinear
-  from .shard import iter_quantizable_linears, resolve_layer_quant_type
+  from .shard import _resolve_plan_type_for_names, iter_quantizable_linears
 
   targets: list[NativeTarget] = []
   skipped_layers: dict[str, str] = {}
   seen_linears: set[int] = set()
   num_linear = 0
+  effective_patterns: set[str] = set()
+  blocked_by_exclude: dict[str, int] = {}
+  blocked_by_filter: dict[str, int] = {}
   for prefix, region in regions:
     for local_name, full_name, child, inner, candidate_names in iter_quantizable_linears(
         region, prefix, seen_linears):
+      quant_type, matched, conflicts = _resolve_plan_type_for_names(candidate_names,
+                                                                    config.quant_type, plan)
+      if conflicts:
+        raise ValueError(f"Conflicting precision_plan patterns for layer {full_name!r}: "
+                         f"{conflicts}; use different pattern lengths to set priority.")
       if only_layers is not None and full_name not in only_layers:
         continue
       num_linear += 1
-      if resolve_conflicts:
-        from .precision_plan import resolve_quant_type
-
-        quant_type, _matched, conflicts = resolve_quant_type(candidate_names, config.quant_type,
-                                                             plan)
-        if conflicts:
-          raise ValueError(f"Conflicting precision_plan patterns for layer {full_name!r}: "
-                           f"{conflicts}; use different pattern lengths to set priority.")
-      if any(pattern in name for pattern in excluded for name in candidate_names):
+      excluded_hit = any(pattern in name for pattern in excluded for name in candidate_names)
+      filtered_hit = (not excluded_hit and filter_fn is not None
+                      and not filter_fn(inner, full_name))
+      if matched:
+        if excluded_hit or filtered_hit:
+          blocked = blocked_by_exclude if excluded_hit else blocked_by_filter
+          for pattern in matched:
+            blocked[pattern] = blocked.get(pattern, 0) + 1
+        else:
+          effective_patterns.update(matched)
+      if excluded_hit or filtered_hit:
         continue
-      if filter_fn is not None and not filter_fn(inner, full_name):
-        continue
-      if not resolve_conflicts:
-        quant_type = resolve_layer_quant_type(candidate_names, config.quant_type, plan)
       if quant_type not in allowed_types:
         if skip_unsupported_types:
           continue
@@ -204,7 +214,102 @@ def select_native_targets(
           is_dtensor=is_dtensor,
           is_sharded_dtensor=is_sharded_dtensor,
         ))
+  swallowed = sorted(pattern for pattern in plan if pattern not in effective_patterns and (
+    blocked_by_exclude.get(pattern) or blocked_by_filter.get(pattern)))
+  if swallowed:
+    details = ", ".join(f"{pattern!r} ({blocked_by_exclude.get(pattern, 0)} excluded, "
+                        f"{blocked_by_filter.get(pattern, 0)} filtered)"
+                        for pattern in swallowed[:8])
+    if len(swallowed) > 8:
+      details = f"{details}, +{len(swallowed) - 8} more"
+    logger.warning(
+      "[%s] precision_plan pattern(s) %s matched only layers removed by exclude_layers/filter_fn; "
+      "no layer used them. Check exclude_layers (default substrings include 'mod'/'embed') or "
+      "filter_fn.", log_tag, details)
   return NativeSelection(targets=tuple(targets),
                          skipped_layers=skipped_layers,
                          num_linear=num_linear,
                          regions=tuple(regions))
+
+
+def svdq_candidate_regions(module: nn.Module, config) -> list[tuple[str, nn.Module]]:
+  """Return the ``(prefix, region)`` pairs an SVDQ run scans.
+
+  Online SVDQ quantization keeps the legacy scope rule, which differs from
+  :func:`resolve_native_regions`: the root module is never treated as a repeated block and a
+  missing ``repeated_blocks`` declaration falls back to whole-module quantization. A declared
+  ``repeated_blocks`` class that matches nothing fails closed with the same error online
+  quantization raises, so an offline run never silently widens to the whole model.
+
+  :param module: Module to scan.
+  :param config: SVDQ quantization config providing ``repeated_blocks``.
+  :returns: Non-empty list of ``(prefix, region)`` pairs.
+  :raises ValueError: If ``regional_quantize`` names block classes the module does not contain.
+  """
+
+  repeated_blocks = getattr(module, "_repeated_blocks",
+                            config.repeated_blocks if config.repeated_blocks else None)
+  if config.regional_quantize and not repeated_blocks:
+    logger.warning(
+      "%s declares no repeated blocks, so regional quantization cannot scope the denoising "
+      "stack. Falling back to whole-module quantization; check the layer allow/deny lists if "
+      "that is unintended.", module.__class__.__name__)
+  if config.regional_quantize and repeated_blocks:
+    regions = [(name, submodule) for name, submodule in module.named_modules()
+               if name and submodule.__class__.__name__ in repeated_blocks]
+    if not regions:
+      raise ValueError(f"Regional SVDQ PTQ failed because repeated block classes {repeated_blocks} "
+                       "were not found in the target module.")
+    return regions
+  return [("", module)]
+
+
+def select_svdq_targets(module: nn.Module, config) -> list[str]:
+  """Return the SVDQ candidate layer names of one module or meta shell.
+
+  Selection runs the same :func:`~cache_dit.quantization.svdquant.quantizer.
+  svdq_layer_candidate_reason` predicate that :class:`~cache_dit.quantization.svdquant.ptq.
+  SVDQPTQContext` uses online, so an offline streaming conversion selects exactly the layers
+  online quantization would repack.
+
+  :param module: Module or ``device="meta"`` shell to scan.
+  :param config: SVDQ quantization config.
+  :returns: Candidate full module names in scan order.
+  :raises ValueError: If the declared repeated blocks are missing, or if no candidate survives
+    the filter, exclude and geometry rules.
+  """
+
+  from .shard import iter_quantizable_linears
+  from .svdquant.quantizer import svdq_layer_candidate_reason
+
+  rank = config.get_svdq_rank()
+  precision = config.get_svdq_precision()
+  excluded = tuple(config.exclude_layers or ())
+  filter_fn = config.filter_fn
+  names: list[str] = []
+  skipped: list[str] = []
+  seen_names: set[str] = set()
+  seen_linears: set[int] = set()
+  for prefix, region in svdq_candidate_regions(module, config):
+    for _, layer_name, _, inner, candidate_names in iter_quantizable_linears(
+        region, prefix, seen_linears):
+      if layer_name in seen_names:
+        continue
+      seen_names.add(layer_name)
+      reason = svdq_layer_candidate_reason(
+        layer_name,
+        inner,
+        rank=rank,
+        precision=precision,
+        exclude_layers=excluded,
+        filter_fn=filter_fn,
+        candidate_names=candidate_names,
+      )
+      if reason is not None:
+        skipped.append(f"{layer_name} -> {reason}")
+        continue
+      names.append(layer_name)
+  if not names:
+    raise ValueError("SVDQ found no quantizable Linear layers in the target module. "
+                     f"Skipped layers: {skipped}.")
+  return names

@@ -33,6 +33,10 @@ _BYTE_SIZE_UNITS = {
   "tib": 2 ** 40,
 }
 
+_PLAN_PATH_SYNTAX_HINT = (
+  " If a plan_path contains ',' or '+', pass it through a launch YAML mapping: "
+  "quantize.auto_precision.plan_path.")
+
 
 def parse_param_pairs(
   value: str,
@@ -73,8 +77,9 @@ def parse_param_pairs(
         continue
     key, sep, raw = item.partition("=")
     if sep == "" or key.strip() == "":
+      hint = _PLAN_PATH_SYNTAX_HINT if flag == "--quantize-config" else ""
       raise argparse.ArgumentTypeError(
-        f"Invalid {flag} entry '{item}'. Expected 'key=value' pairs, e.g. {example}.")
+        f"Invalid {flag} entry '{item}'. Expected 'key=value' pairs, e.g. {example}.{hint}")
     params[key.strip().lower()] = raw.strip()
   return params
 
@@ -377,7 +382,8 @@ def _auto_precision(value: Any) -> Dict[str, Any]:
       for item in text.split("+"):
         key, sep, raw = item.partition("=")
         if not sep:
-          raise ValueError(f"expected 'key=value' in auto_precision, got '{item}'.")
+          raise ValueError(f"expected 'key=value' in auto_precision, got '{item}'." +
+                           _PLAN_PATH_SYNTAX_HINT)
         pairs.append((key, raw))
   else:
     raise ValueError(f"expects key=value options separated by '+' or a mapping, got {value!r}.")
@@ -466,6 +472,7 @@ SVDQ_PARAM_SPECS: Dict[str, Caster] = {
   "svd_refine_iters": int,
   "packed_a4_stages": int,
   "packed_a4_inner_group": int,
+  "calibration_spans_path": _optional(str),
 }
 
 # `--attn-config` keys per attention backend. Every key maps onto one process-wide setter of its

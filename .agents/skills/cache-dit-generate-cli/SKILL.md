@@ -109,6 +109,10 @@ curl -s http://127.0.0.1:8000/v1/images/generations \
 | `--api-key` | `$CACHE_DIT_API_KEY` | 可选 Bearer token；`/health` 保持公开 |
 | `--max-image-mb` | `20` | 单图上传上限 |
 | `--public-url` | 请求 base URL | 反向代理后的外部 URL 前缀 |
+| `--max-queue-depth` | None | 活跃（queued 或 in_progress）视频 job 上限，超出时创建请求返回 HTTP 429 |
+| `--request-timeout` | None | 等待单推理槽位的最长秒数（排队等待，不含生成耗时）；超时返回 HTTP 504 |
+| `--shutdown-grace-timeout` | `5.0` | 关停时等待运行中视频 job 的宽限秒数，超时后取消 |
+| `--max-history` | `256` | 内存中保留的已完成/失败视频 job 与生成图像记录上限，超出淘汰最旧项 |
 | `--executor {ray}` | `ray` | 执行后端；当前只支持 Ray |
 | `--ray-address` | None | 已有 Ray 集群地址 |
 | `--ray-runtime-env` | None | 传给 `ray.init` 的 JSON |
@@ -174,10 +178,12 @@ python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
 | `--workflow` | ModularPipeline 必填 | None | 例如 `t2va`；普通 DiffusionPipeline 不可传 |
 | `--torch-dtype {float16,bfloat16,float32}` | 否 | `bfloat16` | 加载浮点 pipeline 的 dtype |
 | `--device` | 否 | `cuda` | 量化执行设备 |
-| `--svdq-config` | 否 | None | SVDQ 算法选项 `k=v,k=v` |
+| `--svdq-config` | 否 | None | SVDQ 算法选项 `k=v,k=v`（streaming PTQ 传 `calibration_spans_path=<dir>`） |
+| `--streaming` | 否 | False | 有界内存流式转换（原地、journal 记录；SVDQ PTQ 需配 sidecar） |
+| `--resume` | 否 | False | 需配 `--streaming`，校验 journal/摘要后继续中断的流式转换 |
 | `--verbose` | 否 | False | 打印详细量化信息 |
 
-- 支持 TorchAO 六种 FP8/NVFP4 类型、native FP8/NVFP4 与 SVDQ `_dq`；不支持 TorchAO INT8/INT4、MXFP4、SVDQ PTQ/few_shot 的离线转换。
+- 支持 TorchAO 六种 FP8/NVFP4 类型、native FP8/NVFP4 与 SVDQ `_dq`；另外 `--streaming` 下支持全部 canonical SVDQ PTQ family 配 `--svdq-config 'calibration_spans_path=<dir>'`（由 `build_svdq_calibration_spans` 产出；无 TP 或 `--parallel-config tp=1` 要求 `tp_path="none"`，`tp=N`（N>1）要求匹配 `tp_size`/`tp_group_ranks` 的 `tp_path="native"`，`tp_path="legacy"` 不支持流式）。非流式 SVDQ PTQ、缺 sidecar 的流式 PTQ 以及 TorchAO INT8/INT4、MXFP4、SVDQ `few_shot` 仍拒绝（CLI gate `exit 2`）。`generate`/`serve` 传 SVDQ PTQ quant type 会在加载模型前快速失败并指向 `cache-dit-convert --streaming`；加载转换后的 streaming PTQ checkpoint 推理不再需要 sidecar 目录。
 - SVDQ FP8/W4A8/W1A4/W2A4/W3A4 必须配 `--torch-dtype bfloat16`。旧 `--model-path` / `--quant-type` 是弃用别名。
 - 这是独立离线工具，不接受 generate 的 cache/parallel/compile/sampling 参数。普通 pipeline 量化所有 transformer partition；ModularPipeline 必须显式给 `--workflow`。
 - 独立模式先做磁盘预检，再完整复制 `MODEL_DIR`；复制结果逐字节校验后，仅删除已量化组件的旧模型权重与分片索引。空间不足时在复制前失败并提示原地命令。
@@ -193,7 +199,7 @@ python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
 |---|---|---|
 | 缓存 | `--cache-config` | `type=DBCache|SeaCache|SoftCache`、`mode=v1|stacks|v2|block`、`Fn`、`Bn`、`rdt`、`ws`、`wi`、`mc`、`mcc`、`scm`、`steps_mask`、`seacache_*`、`softcache_*`、`auto` |
 | 校准器 | `--calibrator-config` | `type=taylorseer|dmd|foca|svd|hicache|brace|bezicast|residual_motion` + 各自键 |
-| 量化 | `--quantize-config` | 首个裸项或 `quant_type` 选 transformer 类型，`text:<type>` 选主 text encoder；`backend`、`exclude_layers`、`regional_quantize`、`per_tensor_fallback`、`precision_plan`（`p1:t1+p2:t2`，不用 `,`）、`observer`（`true` 或 `k=v+...`）、`verbose`、`fp8_fused_mlp`、`fp4_fused_mlp`；不支持 VAE |
+| 量化 | `--quantize-config` | 首个裸项或 `quant_type` 选 transformer 类型，`text:<type>` 选主 text encoder；`backend`、`exclude_layers`、`regional_quantize`、`per_tensor_fallback`、`precision_plan`（`p1:t1+p2:t2`，不用 `,`）、`observer`（`true` 或 `k=v+...`）、`fp4_kwargs`、`verbose`、`fp8_fused_mlp`、`fp4_fused_mlp`、`auto_precision`（`policy=fixed_role` 或 `policy=replay+plan_path=...`，需同组显式 `quant_type` + `backend=cache_dit` + native FP8/NVFP4；observer/gradient/calibration_fn 仅 Python；与 `precision_plan`/`observer` 互斥）；不支持 VAE |
 | SVDQuant | `--svdq-config` | `runtime_kernel`、`lora_layout`、`smooth_strategy`、`few_shot_*`、`fused_mlp`、`packed_a4_*`；offload/placement 走 `--offload-config svdq` |
 | 注意力 | `--attn-config` | `type=native|flash|flash_varlen|sage|sage3|ffpa[,bits=16|8|4]|sol_attn|...` + 后端专属键 |
 | 并行 | `--parallel-config` | `ulysses`、`ring`、`tp`、`vae`、`text`、`controlnet`、`tp_overlap`、`ulysses_anything`、`ulysses_async`、`ring_rotate_method`、`ring_convert_to_fp32` |

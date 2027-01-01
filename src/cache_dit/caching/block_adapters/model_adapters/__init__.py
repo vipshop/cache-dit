@@ -8,6 +8,7 @@ Ordering constraints inside the registry (a longer prefix must be registered bef
 one it shadows):
 
 * ``Flux3`` before ``Flux``
+* ``Ideogram46`` before ``Ideogram4``
 * ``MiniMaxH3Image`` before ``MiniMaxH3``
 * ``WanSpeechToVideo`` / ``WanS2V`` / ``WanAnimate2`` before ``Wan``
 * ``_QwenImage21`` / ``QwenImage21`` before ``QwenImage``

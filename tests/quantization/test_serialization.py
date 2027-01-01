@@ -615,7 +615,7 @@ def test_config_snapshot_covers_every_serializable_field() -> None:
   snapshot = _config_snapshot(config)
   transient = {
     "calibrate_fn", "serialize_to", "filter_fn", "observer", "auto_precision",
-    "_auto_precision_has_nvfp4"
+    "_auto_precision_has_nvfp4", "_svdq_inference_load"
   }
   assert set(snapshot) == {field.name for field in dataclasses.fields(config)} - transient
   assert snapshot["components_to_quantize"] == config.components_to_quantize
@@ -942,6 +942,45 @@ def test_native_fp4_reload_reapplies_fused_mlp_passes(work_dir: Path, monkeypatc
   assert calls == [restored]
   assert restored._fp4_fused_mlp_targets == {"swiglu": 1}
   assert restored._quantize_config.fp4_fused_mlp is True
+
+
+def test_native_fp4_fused_mlp_reloads_from_training_shell(work_dir: Path, monkeypatch) -> None:
+  """Fresh float shells default to training mode but must still reinstall inference fusion."""
+
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  class SwiGLUToy(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.proj = nn.Linear(64, 128, bias=False, dtype=torch.bfloat16)
+      self.gate_layer = nn.Linear(64, 128, bias=False, dtype=torch.bfloat16)
+      self.out = nn.Linear(128, 64, bias=False, dtype=torch.bfloat16)
+      self.activation_fn = nn.SiLU()
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+      return self.out(self.activation_fn(self.gate_layer(hidden_states)) * self.proj(hidden_states))
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", lambda *_args, **_kwargs: True)
+  config = _native_config("nvfp4", fp4_fused_mlp=True)
+  source = SwiGLUToy()
+  for name in ("proj", "gate_layer", "out"):
+    layer = getattr(source, name)
+    quantized = NVFP4Linear.from_linear_meta(layer)
+    quantized.qweight.zero_()
+    quantized.wscales.zero_()
+    quantized.wglobal_scales.zero_()
+    setattr(source, name, quantized)
+
+  component_dir = work_dir / "fp4_training_shell"
+  save_quantized_component(source, component_dir, "transformer", config)
+  shell = SwiGLUToy()
+  assert shell.training
+  restored = load_quantized_component(shell, component_dir)
+
+  assert not restored.training
+  assert restored._fp4_fused_mlp_targets["swiglu"] == 1
+  assert hasattr(restored, "_fp4_original_forward")
 
 
 @requires_native_fp8
@@ -1392,7 +1431,8 @@ def test_auto_precision_component_and_standalone_plan_roundtrip(work_dir: Path) 
   first_high = next(iter(tampered["auto_precision"]["high_layers"]))
   tampered["auto_precision"]["high_layers"][first_high] = "bf16"
   manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
-  with pytest.raises(ValueError, match="does not match native checkpoint layers"):
+  with pytest.raises(ValueError,
+                     match="(?:do|does) not match (the exact plan|native checkpoint layers)"):
     load_quantized_component(ToyTransformer().cuda(), component_dir)
 
 

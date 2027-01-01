@@ -105,6 +105,35 @@ class _AttnBackend(str, Enum):
   _MINDIESD_LASER = "_mindiesd_laser"
 
 
+# Backends whose attention function or context-parallel forward op cannot return log-sum-exp
+# (`return_lse=True` raises or returns a single tensor). Ring attention always requests
+# `return_lse=True` (distributed/context_parallel/ring.py), so these backends must fail fast
+# before the first ring iteration instead of inside the model forward:
+# - sol_attn.py / sage3.py / cudnn.py: forward op raises ValueError on return_lse=True;
+# - ffpa.py: all four variants raise ValueError and the CP forward op ignores return_lse;
+# - flash_varlen.py: raises ValueError on return_lse=True;
+# - flashinfer.py: rejects return_lse=True and ring_degree > 1;
+# - npu.py: all three NPU variants raise ValueError on return_lse=True.
+# The set mirrors the `supports_return_lse=False` registration flags and stays authoritative for
+# backends whose optional dependency is not installed (their registration decorators never run).
+# Backends absent from this set (including unknown or downstream custom names) are treated as
+# supported so the Ring gate never rejects an untested backend.
+_RETURN_LSE_UNSUPPORTED_BACKENDS: frozenset[str] = frozenset({
+  _AttnBackend.SOL_ATTN.value,
+  _AttnBackend.SAGE3.value,
+  _AttnBackend._SDPA_CUDNN.value,
+  _AttnBackend.FFPA.value,
+  _AttnBackend.FFPA_FP8.value,
+  _AttnBackend.FFPA_FP4.value,
+  _AttnBackend.FFPA_FP8_PER_BLOCK.value,
+  _AttnBackend.FLASH_VARLEN.value,
+  _AttnBackend.FLASHINFER.value,
+  _AttnBackend._NATIVE_NPU.value,
+  _AttnBackend._NPU_FIA.value,
+  _AttnBackend._MINDIESD_LASER.value,
+})
+
+
 def _default_active_backend() -> _AttnBackend:
   try:
     return _AttnBackend(os.getenv(_CACHE_DIT_ATTN_BACKEND_ENV, _AttnBackend.NATIVE.value))
@@ -135,6 +164,7 @@ class _AttnBackendRegistry:
   _supported_arg_names: dict[_AttnBackend, set[str]] = {}
   _supports_context_parallel: set[str] = set()
   _bridge_to_diffusers: set[str] = set()
+  _no_return_lse: set[str] = set()
   _active_backend: _AttnBackend = _default_active_backend()
   _checks_enabled: bool = os.getenv(_CACHE_DIT_ATTN_CHECKS_ENV, "0").lower() in _TRUE_VALUES
 
@@ -151,6 +181,7 @@ class _AttnBackendRegistry:
     constraints: Optional[list[Callable[..., None]]] = None,
     supports_context_parallel: bool = False,
     bridge_to_diffusers: bool = True,
+    supports_return_lse: bool = True,
   ):
 
     backend_name = cls.normalize_backend(backend)
@@ -167,6 +198,10 @@ class _AttnBackendRegistry:
         cls._bridge_to_diffusers.add(backend_name.value)
       else:
         cls._bridge_to_diffusers.discard(backend_name.value)
+      if supports_return_lse:
+        cls._no_return_lse.discard(backend_name.value)
+      else:
+        cls._no_return_lse.add(backend_name.value)
       return func
 
     return decorator
@@ -215,6 +250,27 @@ class _AttnBackendRegistry:
     backend_name = cls.normalize_backend(backend)
     cls.ensure_backend_registered(backend_name)
     return backend_name.value in cls._supports_context_parallel
+
+  @classmethod
+  def supports_return_lse(cls, backend: str | _AttnBackend) -> bool:
+    """Whether `backend` can return log-sum-exp, which Ring attention requires.
+
+    Unknown or not-yet-registered backend names are treated as supported so downstream/custom
+    backends are never rejected by the Ring LSE gate.
+
+    :param backend: Attention backend name or enum value.
+    :returns: True unless `backend` is explicitly known to reject ``return_lse=True``.
+    """
+
+    name = getattr(backend, "value", backend)
+    if not isinstance(name, str):
+      return True
+    try:
+      backend_name = cls.normalize_backend(name)
+    except ValueError:
+      return True
+    return (backend_name.value not in _RETURN_LSE_UNSUPPORTED_BACKENDS
+            and backend_name.value not in cls._no_return_lse)
 
 
 def _maybe_register_diffusers_backend_proxy(backend: _AttnBackend) -> bool:

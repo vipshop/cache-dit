@@ -90,6 +90,80 @@ def get_diffusers_attention_classes(attn_classes_extra: Optional[tuple] = None) 
   return tuple(attention_classes)
 
 
+def validate_context_parallel_return_lse(
+  attention_backend: Optional[str | object],
+  ring_degree: Optional[int],
+) -> None:
+  """Reject Ring attention configurations whose backend cannot return LSE.
+
+  Ring attention (``ring_degree > 1``) always requests ``return_lse=True``
+  (``context_parallel/ring.py``). Backends that reject ``return_lse=True`` must fail during
+  context-parallel validation instead of inside the first ring iteration. Pure Ulysses
+  (``ring_degree`` is None or 1) and unknown backend names are never rejected by this check.
+
+  :param attention_backend: Resolved attention backend name or enum value.
+  :param ring_degree: Ring degree of the CP layout; None or 1 disables the check.
+  :raises ValueError: When Ring attention is enabled with a backend that cannot return LSE.
+  """
+
+  if attention_backend is None or (ring_degree or 1) <= 1:
+    return
+  from ...attention.backends.register import _AttnBackendRegistry
+
+  if _AttnBackendRegistry.supports_return_lse(attention_backend):
+    return
+  backend_name = getattr(attention_backend, "value", attention_backend)
+  raise ValueError(
+    f"Ring attention (ring_degree={ring_degree}) requires return_lse=True, which attention "
+    f"backend '{backend_name}' does not support. Use pure Ulysses context parallelism "
+    "(e.g. --parallel-config 'ulysses=N') instead of ring, or choose an LSE-capable backend "
+    "such as 'native'.")
+
+
+def _model_attention_backends(
+  model: torch.nn.Module,
+  attention_classes: tuple[type, ...],
+) -> list[str]:
+  """Collect explicit attention backends from the CP target's attention modules only.
+
+  ``validate_context_parallel_attention_backend`` is invoked with the transformer (or
+  controlnet) that context parallelism targets, never with a whole pipeline. Restricting the
+  scan to ``attention_classes`` (the same modules the CP runtime writes ``_cp_config`` to) keeps
+  non-CP components such as a VAE or text encoder that may carry their own backend marker from
+  affecting the Ring LSE gate.
+  """
+
+  backends: list[str] = []
+  for module in model.modules():
+    if not isinstance(module, attention_classes):
+      continue
+    processor = getattr(module, "processor", None)
+    backend = getattr(processor, "_attention_backend", None) if processor is not None else None
+    if backend is None:
+      backend = getattr(module, "_attention_backend", None)
+    backend = getattr(backend, "value", backend)
+    if isinstance(backend, str):
+      backends.append(backend)
+  return backends
+
+
+def _validate_model_ring_return_lse(
+  model: torch.nn.Module,
+  parallel_config: _ContextParallelConfig,
+  attention_classes: tuple[type, ...],
+) -> None:
+  ring_degree = getattr(parallel_config, "ring_degree", None) or 1
+  if ring_degree <= 1:
+    return
+  from ...attention.backends.register import _AttnBackendRegistry
+
+  backends = _model_attention_backends(model, attention_classes)
+  if not backends:
+    backends = [_AttnBackendRegistry._active_backend.value]
+  for backend in dict.fromkeys(backends):
+    validate_context_parallel_return_lse(backend, ring_degree)
+
+
 def validate_context_parallel_attention_backend(
   model: torch.nn.Module,
   parallel_config: _ContextParallelConfig,
@@ -142,3 +216,5 @@ def validate_context_parallel_attention_backend(
         f"Attention backend '{attention_backend.value}' is proxied through diffusers and does not "
         "support ulysses_head_chunk. Use a cache-dit registered attention backend instead.")
     break
+
+  _validate_model_ring_return_lse(model, parallel_config, attention_classes)

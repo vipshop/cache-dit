@@ -1,6 +1,6 @@
 ---
 name: cache-dit-ci-workflows
-description: "cache-dit 的 GitHub Actions CI 全景与维护手册：现有 6 条 workflow 的触发/职责/耗时，如何在本地用 CPU-only 方式复刻 CI（一次性 venv 或既有 conda 环境）、如何新增一条独立的 CI（尤其 CPU CI 必须从 CPU 索引装 torch，否则会拉 CUDA wheel 慢数倍）、以及触发条件、fork PR、required check、pytest 版本等踩坑。Use when running cache-dit CI locally, adding or editing a .github/workflows file, debugging a red or pending GitHub check, choosing which tests belong in which workflow, or reviewing a CI-only PR. 触发词：CI、workflow、GitHub Actions、新增 CI、本地跑 CI、CPU CI、CI 很慢、check pending、fork PR 不跑、cache-dit CI。"
+description: "cache-dit 的 GitHub Actions CI 全景与维护手册：现有 13 条 workflow 的触发/职责/耗时（6 条 CPU 测试 lane + build-wheel/pre-commit/check-mkdocs + 手动 GPU CI + PR/issue bot + stale），如何在本地用 CPU-only 方式复刻 CI（一次性 venv 或既有 conda 环境）、如何新增一条独立的 CI（尤其 CPU CI 必须从 CPU 索引装 torch，否则会拉 CUDA wheel 慢数倍）、以及触发条件、fork PR、required check、pytest 版本等踩坑。Use when running cache-dit CI locally, adding or editing a .github/workflows file, debugging a red or pending GitHub check, choosing which tests belong in which workflow, or reviewing a CI-only PR. 触发词：CI、workflow、GitHub Actions、新增 CI、本地跑 CI、CPU CI、CI 很慢、check pending、fork PR 不跑、cache-dit CI。"
 argument-hint: '说明要做什么：本地复现某条 CI、新增一条 CI（跑哪些测试/是否需要 GPU/是否需要网络）、或排查某个红/挂起的 check。'
 user-invocable: true
 ---
@@ -20,9 +20,9 @@ user-invocable: true
 | 要改某条现有 workflow | §3.1 先看硬约束 |
 | 排查 pending / 慢 / 突然红 | §5 |
 
-## 1. 当前 CI 架构（6 条 workflow）
+## 1. 当前 CI 架构（13 条 workflow）
 
-全部是 `ubuntu-latest`、Python 3.12、GitHub 托管 runner。除 `issue.yml` 外都带 `workflow_dispatch`。
+6 条 CPU 测试 lane（5 条共享 `cpu-tests`、`cache-stability-tests`、`cache-v2-tests`、`distributed-cpu-tests`、`model-cache-cpu-tests` + 独立装依赖的 `serve-cpu-tests`）与 `build-wheel`、`pre-commit`、`check-mkdocs` 为 `ubuntu-latest`、Python 3.12、GitHub 托管 runner；`gpu-ci.yml` 为 self-hosted GPU runner 的手动 CI（仅 `/run-gpu-ci` 或 dispatch）；`pr-review-bot`/`issue-task-bot` 先 gate 再调用 `.github/scripts/*`；`issue.yml` 为每周 stale cron。除 `issue.yml` 外都带 `workflow_dispatch`。
 耗时来自 PR #1511 的实测（同一次 PR，四条并行）。
 
 | 文件 | `name` | 触发 | job | 做什么 | 实测 |
@@ -30,12 +30,20 @@ user-invocable: true
 | `build-wheel.yml` | `Build Wheel` | push/PR → main、dispatch | `build` | `python -m build --no-isolation --wheel`，产纯 Python wheel 并上传 artifact `cache-dist-wheel-py3.12`（15 天）。`fetch-depth: 0` + `fetch-tags: true` 供 `setuptools_scm` 取版本 | 54s |
 | `cpu-tests.yml` | `Run CPU Tests` | push/PR → main、**`workflow_run: Build Wheel`**、dispatch | `Basic_CPU_Tests` | 4 个 api 测试：`test_forward_pattern` / `test_refresh_context` / `test_taylorseers` / `test_load_configs`，命令 `cd tests && pytest api/x.py -v -s -x`（**带 `-x`**）。安装复用 `.github/actions/install-cpu-deps`（最小依赖 `F/F`，见 §1.1） | 2m5s（接共享 action 前口径） |
 | `cache-stability-tests.yml` | `Run Cache Stability Tests` | push/PR → main、dispatch | `Cache_Stability_CPU_Tests` | 54 个 caching 稳定性/calibrator/参数与 block adapter 契约测试文件（main 上 7 个 + 2026-12-29 扩容 47 个），拆 **3 个并行 matrix 分片**（`shard: 1/2/3`，每片 18 文件，`name: Cache_Stability_CPU_Tests (${{ matrix.python-version }}, shard ${{ matrix.shard }})`），分片内 bash 循环逐文件独立 `pytest` 进程、**不带 `-x`**、失败继续并在末尾汇总失败文件 `exit 1`；`install-cpu-deps` 装 `einops` + `accelerate`（不装 `ray`/`torchao`/`soundfile`），`timeout-minutes: 20`，job 级 HF 离线 | GitHub PR 原单 job 8m22s（#1618）→ 分片后待真机实测；本地 1 核串行跑 3 片循环各 193/211/227s |
+| `cache-v2-tests.yml` | `Run Cache V2 Tests` | push/PR → main、dispatch | `Cache_V2_CPU_Tests` | 13 个 cache v2 测试文件（`test_cache_v2*`、functors、`test_seacache_v2`、normalized passes 等），一文件一 pytest step、不带 `-x`、复用 `install-cpu-deps`（`accelerate=true`） | — |
+| `distributed-cpu-tests.yml` | `Run Distributed CPU Tests` | push/PR → main、dispatch | `Distributed_CPU_Tests` | `tests/parallelism/test_tiny_cpu_parallel.py`（tiny 随机权重 TP2 / Ulysses2 / 混合 TP2+Ulysses2，CPU/Gloo，含 DTensor/CP 契约），复用 `install-cpu-deps`（`einops=true`） | — |
+| `model-cache-cpu-tests.yml` | `Run Model Cache CPU Tests` | push/PR → main、dispatch | `Model_Cache_CPU_Tests` | `test_cache_v1_models.py` + `test_cache_v2_models.py`（FLUX/H3/Qwen-Image 等小模型随机权重、无权重下载、含 `auto=True` 探针），最小依赖 lane | — |
+| `serve-cpu-tests.yml` | `Run Serve CPU Tests` | push/PR → main、dispatch | `Serve_CPU_Tests` | 2026-12-31 新增：`tests/serve` 目录（FastAPI TestClient、OpenAI 兼容图像/视频协议、请求映射、响应编码，含 `test_ci_lane_contract.py` 结构契约）＋ 8 个**既不在共享 5 条 CPU lane 的 74 文件清单内、又在干净 `.[serving]` venv 全绿**的 CPU 文件（`test_model_path_cli`（8 个可选包条件 skip）、`test_parallel_launcher`、`test_attn_params`、`test_set_attn_backend`、`test_env`、`test_cuda_alike`、`test_package_metadata`、`test_adaln_plan`）；**自己装依赖**（CPU 索引 torch + 构建工具 + `pytest>=9.1` + `pip install -e ".[serving]" --no-build-isolation` + 测试专用 `openai` 与 apt `ffmpeg`（提供 `test_video.py` 用的 `ffprobe`）），`serving` extra 同时补上 `httpx>=0.23.0`；`timeout-minutes: 15`，job 级 HF 离线，多文件 step 沿用逐文件 pytest 循环 | 本地干净 venv（torch 2.16.0+cpu）安装约 52s（含 ray/av/openai/httpx），`pytest serve` 75 passed / 1.97s（70 serve + 5 契约用例），8 个 api 文件 pytest 合计约 46s（逐文件独立进程，`test_env` 占 23s）；GitHub 首跑待实测 |
+| `gpu-ci.yml` | `GPU CI` | 仅手动：PR 上 allowlist admin 评论 `/run-gpu-ci`、`workflow_dispatch` | `gate` → GPU matrix | self-hosted GPU runner 手动矩阵（FLUX.1-dev / Qwen-Image-2.1：1-GPU bf16 baseline、Ulysses2、DBCache、DBCache v2、auto=true v2、torchao FP8+compile、Ulysses2+DBCache+FP8+compile）；绝不自动触发，gate 在 PR head 发 "GPU CI / matrix" Check Run | — |
+| `pr-review-bot.yml` | `PR Review Bot` | `issue_comment`、`pull_request_review_comment`、dispatch | `gate` → review jobs | 校验权限/去重后调用 `.github/scripts/pr-review/*` 执行审查并发布评论/状态（bot 不发布 APPROVE；详见 `cache-dit-code-review` / PR review bot 记忆） | — |
+| `issue-task-bot.yml` | `Issue Task Bot` | `issue_comment`、dispatch | `gate` → task jobs | 校验权限/去重后调用 `.github/scripts/issue-task/*` 处理 issue 任务触发 | — |
 | `pre-commit.yml` | `pre-commit` | push/PR → main、dispatch（**无 `paths-ignore`**） | `pre-commit` | `pre-commit/action@v3.0.1`，跑 check-yaml / yapf / flake8 / pydocstyle / docformatter / clang-format | 1m43s |
 | `check-mkdocs.yml` | `Check MkDocs Build` | push/PR → main、dispatch，**忽略 `.github/**`** | `build` | `mkdocs build --strict` + grep 闸门（出现 WARNING/ERROR 即失败）。mkdocs 钉 `1.6.1`、material 钉 `9.7.1` | — |
 | `issue.yml` | `issues` | 每周 cron | `close-issues` | `actions/stale@v9`，1024 天后标 stale/关闭；PR 不处理 | — |
 
 `cpu-tests.yml` 与 `cache-stability-tests.yml` 的覆盖互不重叠：`cpu-tests.yml` 管 forward pattern / refresh / TaylorSeer / YAML 加载，
 `cache-stability-tests.yml` 管 caching 生命周期、判定边界、calibrator reset、cache/CLI 参数配置与 block adapter 契约。
+`serve-cpu-tests.yml`（2026-12-31 新增）补的是另一块空白：`tests/serve`（FastAPI/OpenAI 兼容协议/映射/编码）与 8 个不在上述共享 5 条 lane 的 74 文件清单内的 CPU CLI 文件；它不改写也不取代任何既有 lane，只收「干净 `.[serving]` venv 下实测全绿」的文件。
 截至 2026-12-29（#1616 后、CI 加 `accelerate` 专项），`cache-stability-tests.yml` 的 54 个文件共 **658 个 `def test_`（含类方法口径）/ 1049 个收集用例**：在干净核心依赖 venv（不装 `accelerate`）逐文件隔离运行合计 `1044 passed + 5 skipped`；装 `accelerate` 后 `cache-stability-tests.yml` 与 `cache-v2-tests.yml` 两条 lane 的本地实测分别为 **`1046 passed + 3 skipped`**（54 文件）与 **`750 passed + 5 skipped`**（13 文件），11 个原先因缺 `accelerate` 静默 skip 的 CPU 用例（`test_auto_block_adapter.py` 7 个、`test_cache_v2_quant_offload.py` 2 个、`test_qwenimage_controlnet_adapter.py` 2 个）全部转为通过；剩余 skip 均为 `soundfile`、CUDA-only（`F.grouped_mm`/设备/accelerator 门）或 flex attention 条件跳过，无整文件 skip。两条 lane 的 `Verify cache_dit installation` 同时断言 `torch.version.cuda is None` 防止 `accelerate` 解析变更把 CPU torch 换成 CUDA wheel；它们也不再覆盖 `_accelerate_is_availble=False` 的 adapter 路径（False 分支仍由 `cpu-tests.yml` / `model-cache-cpu-tests.yml` / `distributed-cpu-tests.yml` 等最小依赖 lane 部分覆盖）。干净 CI 依赖 venv（torch 2.16.0+cpu、diffusers 0.43.0、transformers 5.27.1、pytest 9.2.0）在本机 1 核 CPU 上 54 文件累计约 390s（加 `accelerate` 后）或更早裸依赖口径约 382s，GitHub job 对 20min 超时约有 2x 以上余量。扩容时实测排除了缺 `soundfile`/`torchao` 必红的 `test_stable_audio_3_adapter.py`、`test_parallel_params.py`、`test_launch_config.py`（若后续要收编，需另配含对应依赖的 workflow 或单独装依赖 step）。
 
 最新计数更新（2026-12-29，CFG 节奏守卫 + R28 断言 + stability 3 分片专项，只增用例未删旧用例）：`test_cache_v2.py` 190 → **215** 用例（+16 测试函数 / +25 用例），`test_taylorseers.py` 12 → **17** 用例（全带真断言），`test_dmd_config.py` 8 → **11** 用例（+3 个 DMD 数值外推参数用例），**3 个文件合计 210 → 243 用例**（裸 venv 与 `cdit-latest` 下分别合计 `215 + 17 + 11 = 243 passed`），使 `cache-v2-tests.yml` 13 文件在含 `accelerate` 的 `cdit-latest` 下实测 **`775 passed + 5 skipped`**、裸核心依赖 venv（pytest 9.2.0）下 **`766 passed + 14 skipped`**（两条均 0 失败文件）。stability 54 文件按新 3 分片循环原文在 `cdit-latest`（pytest 9.1.1、含 `accelerate`/`einops`）串行跑完：**54 份汇总齐全，1052 passed + 2 skipped、0 failed**（2 个 skip 为 `test_nucleusmoe_adapter` 的 `grouped_mm` 门与 `test_wan_animate_2_adapter` 的 flex/设备门；每片 18 个 `::group::`/`::endgroup::`；循环负对照插不存在文件验证 rc=1 且后续真实文件照跑）。`test_load_configs.py` 由 `origin/main` 的 **15** 用例（实测 `git show origin/main:` 收集确认）增至 **23** 用例（+8 用例 / +4 测试函数：3 分片划分与 header 锚点一致性、5 条 CPU lane 共享 action 接线参数化、接线负对照、composite 契约），`cpu-tests.yml` 4 文件在裸 `ci_venv`（pytest 9.2.0）合计 **65 passed**（注：`test_load_configs.py` 增至 23 后 4 文件之和为 `6 + 19 + 17 + 23 = 65`）。
@@ -51,6 +59,8 @@ user-invocable: true
 | `model-cache-cpu-tests.yml`（`Model_Cache_CPU_Tests`） | `'false'` | `'false'` | 最小依赖 lane（不装 `accelerate`/`einops`）；下游 `if` 未改 |
 | `distributed-cpu-tests.yml`（`Distributed_CPU_Tests`） | `'true'` | `'false'` | 只装 `einops` 不装 `accelerate`；下游 `if` 未改 |
 | `cpu-tests.yml`（`Basic_CPU_Tests`） | `'false'` | `'false'` | 最小依赖 lane；裸 `pytest` 统一为 `pytest>=9.1`（4 文件已在 pytest 9.2.0 实测 `65 passed`）；测试 step 无 `if`，安装失败由默认 `success()` 阻塞后续 step |
+
+新建的 `serve-cpu-tests.yml`（`Serve_CPU_Tests`）**不走**这个 composite action：共享 base 缓存只含最小依赖，没有 `fastapi`/`ray`/`av` 等 serving 栈。它在自己的 `install_deps` 里按 CPU 索引装 torch、再 `pip install -e ".[serving]" --no-build-isolation`（外加测试专用 `openai` 与 apt `ffmpeg`），但保留同款 `id: install_deps` / `id: verify` 与测试 step 双 outcome 守卫；`tests/serve/test_ci_lane_contract.py` 会守门这套接线。
 
 核心机制与踩坑防线（改这个 action 前必读）：
 
@@ -118,7 +128,7 @@ conda run -n <env> python -c "import sys, torch; print(sys.executable, torch.__v
 
 ### 2.3 只跑被测文件、不跑整个目录
 
-`tests/` 下 270+ 个 `test_*.py`，大量需要真实权重或 GPU。CI 只挑文件跑，本地也一样按文件跑。
+`tests/` 下 326 个 `test_*.py`（2026-12-31 实测 `find tests -name 'test_*.py' | wc -l`；含本 PR 新增的 `tests/serve/test_ci_lane_contract.py`，加入前为 325），大量需要真实权重或 GPU。CI 只挑文件跑，本地也一样按文件跑。
 
 ## 3. 新增一条 CI
 
@@ -132,7 +142,7 @@ conda run -n <env> python -c "import sys, torch; print(sys.executable, torch.__v
 
 ### 3.2 模板
 
-直接复制 `cache-stability-tests.yml`（matrix 分片 + 分片内可失败继续 bash 循环、CPU-only、有超时、复用 `.github/actions/install-cpu-deps`）或 `cache-v2-tests.yml`（一文件一 pytest step + `if` 双 outcome 守卫、同样复用共享安装 action）。前者更接近"新增一条稳定性 CI"的默认形态；若直接调用共享安装 action，必须保留 `id: install_deps` 与下游 `steps.install_deps.outcome` 守卫配套（见 §3.3 与 §1.1）。
+直接复制 `cache-stability-tests.yml`（matrix 分片 + 分片内可失败继续 bash 循环、CPU-only、有超时、复用 `.github/actions/install-cpu-deps`）或 `cache-v2-tests.yml`（一文件一 pytest step + `if` 双 outcome 守卫、同样复用共享安装 action）。前者更接近"新增一条稳定性 CI"的默认形态；若直接调用共享安装 action，必须保留 `id: install_deps` 与下游 `steps.install_deps.outcome` 守卫配套（见 §3.3 与 §1.1）。若新 lane 需要共享 base 之外的 extra（如 `serving`），参考 `serve-cpu-tests.yml`：自己按 CPU 索引装 torch 再 `pip install -e ".[extra]" --no-build-isolation`（否则会拉 PyPI CUDA torch），并保留同款 `id: install_deps` / `id: verify` 与测试 step 的 `!cancelled()` + 双 outcome 守卫；额外测试依赖（如 `openai`、apt `ffmpeg`）写进 install step 并在文件头注释说明。
 
 ### 3.3 checklist（逐项确认）
 
@@ -195,7 +205,7 @@ PyYAML 会把顶层 `on` 解析成 `True`，那是 YAML 1.1 的固有行为，�
 | 新装依赖里跑 `accelerate` 但缺 `torch` | `pip install "accelerate>=1.0"` 不带 `--no-deps`，若环境里没有 `torch` 会从默认 PyPI 拉 **CUDA 版 torch + 全部 `nvidia-*-cu13` 包**（本地隔离仿真实测发生过） | 先确保 CPU torch 已安装（共享 action 在 `full_install` 里用 `--index-url https://download.pytorch.org/whl/cpu` 装 torch，精确命中分支用 `verify_restored` 断言 `torch.version.cuda is None` 后才放行） |
 
 另外：`actions/checkout@v4`、`actions/setup-python@v5` 目前被 GitHub 提示 Node 20 已弃用（被强制
-跑在 Node 24）。全仓 6 条 workflow 都是这两个 major tag，属统一状态；要升就一起升，不要单条改。
+跑在 Node 24）。全仓多数 workflow 使用这两个 major tag（改前逐个确认，含 gpu-ci/bots）；要升就一起升，不要单条改。
 
 ## 5. 故障排查
 
@@ -215,9 +225,10 @@ PyYAML 会把顶层 `on` 解析成 `True`，那是 YAML 1.1 的固有行为，�
 
 ## 6. 相关位置
 
-- workflow：`.github/workflows/*.yml`（CPU 测试主 lane：`cpu-tests.yml`、`cache-stability-tests.yml`、`cache-v2-tests.yml`、`model-cache-cpu-tests.yml`、`distributed-cpu-tests.yml`）
-- 共享 CPU 安装 action：`.github/actions/install-cpu-deps/action.yml`（5 条 CPU 测试 lane 统一复用，详见 §1.1）
+- workflow：`.github/workflows/*.yml`（CPU 测试主 lane：`cpu-tests.yml`、`cache-stability-tests.yml`、`cache-v2-tests.yml`、`model-cache-cpu-tests.yml`、`distributed-cpu-tests.yml`，以及独立装 `.[serving]` 的 `serve-cpu-tests.yml`）
+- 共享 CPU 安装 action：`.github/actions/install-cpu-deps/action.yml`（5 条共享 CPU 测试 lane 统一复用，详见 §1.1；`serve-cpu-tests.yml` 自行安装 serving extra）
 - workflow / composite 接线单测：`tests/api/test_load_configs.py`（在 `cpu-tests.yml` 中运行）
+- serve lane 结构契约单测：`tests/serve/test_ci_lane_contract.py`（被 `serve-cpu-tests.yml` 的 `pytest serve` 收集）
 - 测试：`tests/api/test_*.py`；共享夹具 `tests/api/utils.py`
 - pytest 配置：`pyproject.toml` 的 `[tool.pytest.ini_options]`（只有 `filterwarnings`，无 `testpaths`）
 - hook：`.pre-commit-config.yaml`

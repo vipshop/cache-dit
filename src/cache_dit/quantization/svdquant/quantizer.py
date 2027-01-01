@@ -23,6 +23,7 @@ __all__ = [
   "compute_local_weight_span",
   "compute_smooth_scale",
   "standardize_calibration_activations",
+  "svdq_layer_candidate_reason",
   "validate_linear_geometry",
 ]
 
@@ -101,7 +102,9 @@ def validate_linear_geometry(
   """Validate that a linear layer carries a rank legal for its SVDQ family.
 
   The allowed ranks come from the single `config.SVDQ_FAMILY_RANKS` authority, so
-  configuration validation and per-layer selection never disagree.
+  configuration validation and per-layer selection never disagree. Weight group alignment
+  of `in_features` is not a rank constraint and is absorbed by the runtime K padding in
+  `_quantize_from_smooth_scale`.
 
   :param in_features: Logical input width of the candidate linear layer.
   :param out_features: Logical output width of the candidate linear layer.
@@ -119,6 +122,54 @@ def validate_linear_geometry(
   if rank not in allowed_ranks:
     raise ValueError(f"The SVDQ-{precision.upper()} runtime requires rank {allowed_ranks}, "
                      f"got {rank}.")
+
+
+def svdq_layer_candidate_reason(
+  layer_name: str,
+  linear: nn.Module,
+  *,
+  rank: int,
+  precision: str,
+  exclude_layers: tp.Sequence[str] = (),
+  filter_fn: tp.Any = None,
+  candidate_names: tp.Sequence[str] | None = None,
+) -> str | None:
+  """Return why one linear layer is not an SVDQ candidate, or ``None`` when it is one.
+
+  Online SVDQ quantization and offline streaming conversion must select exactly the same layers,
+  so both call this single predicate instead of keeping two copies of the rules. The rules are
+  ordered: an explicit ``filter_fn`` replaces the exclude list, and geometry is checked last so
+  an excluded layer never raises a rank error.
+
+  :param layer_name: Full module path of the candidate linear layer.
+  :param linear: Local floating-point ``nn.Linear`` holding the layer's weight.
+  :param rank: Requested low-rank residual rank.
+  :param precision: SVDQ precision spelling of the run, such as `int4` or `w2a4`.
+  :param exclude_layers: Substrings that exclude a candidate.
+  :param filter_fn: Optional callable replacing the exclude list.
+  :param candidate_names: Names the layer is known by when matching ``exclude_layers``; defaults
+    to ``[layer_name]``.
+  :returns: A human-readable skip reason, or ``None`` for a quantizable candidate.
+  """
+
+  names = tuple(candidate_names) if candidate_names is not None else (layer_name, )
+  if filter_fn is not None:
+    from .ptq import _call_with_supported_kwargs
+
+    if not bool(_call_with_supported_kwargs(filter_fn, m=linear, module=linear, name=layer_name)):
+      return "filtered by filter_fn"
+  elif any(pattern in name for pattern in exclude_layers for name in names):
+    return "excluded by exclude_layers"
+  try:
+    validate_linear_geometry(
+      linear.in_features,
+      linear.out_features,
+      rank=rank,
+      precision=precision,
+    )
+  except (NotImplementedError, ValueError) as exc:
+    return str(exc)
+  return None
 
 
 def _pad_to_multiple_128(x: int) -> int:
@@ -843,6 +894,38 @@ def _compute_batch_activation_span(
   return batch_span
 
 
+def compute_svdq_activation_span(
+  x_local: torch.Tensor,
+  *,
+  math_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+  """Return the per-input-channel activation span of one local activation batch.
+
+  The span is the absolute maximum per input channel, accumulated in ``math_dtype``. This is a
+  small public/testable helper for the abs-max reduction: production collection uses
+  ``SVDQPTQCalibrator``/``_compute_batch_activation_span`` (W4A4, casting to ``torch_dtype`` first)
+  and ``wNaN`` hook collectors (non-W4A4, native activation dtype) directly.
+
+  :param x_local: Local activation tensor whose last dimension indexes the layer input channels.
+    A ``DTensor`` must be unwrapped by the caller (`x_local.to_local()`) so the span arithmetic
+    never triggers a redistribution.
+  :param math_dtype: Accumulation dtype; only upcasts (`torch.float32` or `torch.float64`) are
+    accepted so a span can never be rounded below the precision of the observation.
+  :returns: 1-D non-negative span vector with one entry per input channel.
+  :raises ValueError: If `math_dtype` is not an upcast target or `x_local` carries no channel
+    dimension.
+  """
+
+  if math_dtype not in (torch.float32, torch.float64):
+    raise ValueError("compute_svdq_activation_span never rounds the observation: math_dtype must "
+                     f"be torch.float32 or torch.float64, got {math_dtype}.")
+  if x_local.ndim == 0:
+    raise ValueError("compute_svdq_activation_span needs a channel dimension, got a scalar "
+                     "activation.")
+  detached = x_local.detach()
+  return detached.abs().to(dtype=math_dtype).reshape(-1, detached.shape[-1]).amax(dim=0)
+
+
 @dataclasses.dataclass
 class _ActivationSpanAccumulator:
   """Streaming accumulator for per-channel activation spans.
@@ -1152,7 +1235,13 @@ def _quantize_from_smooth_scale(
   svd_refine_iters: int = 0,
   smooth_pre_sliced: bool = False,
 ) -> SVDQW4A4Linear | dict[str, torch.Tensor]:
-  """Quantize a linear layer from an explicitly resolved runtime smooth vector."""
+  """Quantize a linear layer from an explicitly resolved runtime smooth vector.
+
+  An input width that is not a multiple of the family's weight group size is aligned up to a whole
+  number of groups before smoothing, low-rank decomposition and group scale computation (zeros for
+  the weight, ones for the smooth vectors), matching the runtime K padding; it produces the same
+  packed tensors as an explicitly zero-padded group-aligned weight.
+  """
 
   if _normalize_svdq_precision(precision) in ("w1a4", "w2a4", "w3a4"):
     raise ValueError("Packed W1/W2/W3 must use quantize_svdq_wNaN, not the W4A4 quantizer.")
@@ -1201,10 +1290,23 @@ def _quantize_from_smooth_scale(
   smooth_scale = _repair_invalid_scale(smooth_scale.to(device=device, dtype=torch_dtype))
   smooth_scale_orig = _repair_invalid_scale(smooth_scale_orig.to(device=device, dtype=torch_dtype))
 
+  # One weight scale covers a whole group of input channels, and the runtime pads the input axis up
+  # to a multiple of 128 - always a whole number of groups - so a rank-local input width that ends
+  # inside a group is quantizable as soon as the weight axis is padded to a group boundary. Padding
+  # the weight with zeros and the smooth vector with ones is exactly what the runtime applies to
+  # the activations and the stored smooth vector, so the padded groups quantize like empty ones.
+  group_size = _resolve_svdq_group_size(precision)
+  quant_in_features = ((local_in_features + group_size - 1) // group_size) * group_size
+  if quant_in_features != local_in_features:
+    group_pad = quant_in_features - local_in_features
+    weight = F.pad(weight, (0, group_pad))
+    smooth_scale = F.pad(smooth_scale, (0, group_pad), value=1.0)
+    smooth_scale_orig = F.pad(smooth_scale_orig, (0, group_pad), value=1.0)
+
   smoothed_weight = weight.to(dtype=math_dtype) * smooth_scale.to(dtype=math_dtype).unsqueeze(0)
-  # NOTE: The SVD decomposition is performed before the padding step, so the low-rank factors
-  # are computed for the original weight shape and make it strictly match the math precision.
-  # The padding below is applied afterwards to ensure compatibility with hardware constraints.
+  # NOTE: The SVD decomposition runs after group alignment (which leaves the Gram matrix
+  # unchanged) and before the 128-multiple runtime padding, so the low-rank factors match
+  # the unpadded math precision. Padding to 128 is applied afterwards for hardware kernels.
   lowrank_down, lowrank_up, residual = _refine_lowrank_split(
     smoothed_weight,
     rank,
@@ -1228,26 +1330,26 @@ def _quantize_from_smooth_scale(
   else:
     group_scales = _compute_group_scales(
       residual,
-      group_size=_resolve_svdq_group_size(precision),
+      group_size=group_size,
       **scale_kwargs,
     )
 
   local_bias, _ = SVDQW4A4ShardLinear.resolve_local(linear.bias)
   bias = None if local_bias is None else local_bias.detach().to(device=device, dtype=torch_dtype)
 
-  padded_in = _pad_to_multiple_128(local_in_features)
+  padded_in = _pad_to_multiple_128(quant_in_features)
   padded_out = _pad_to_multiple_128(local_out_features)
-  needs_pad = padded_in != local_in_features or padded_out != local_out_features
+  needs_pad = padded_in != quant_in_features or padded_out != local_out_features
 
   if needs_pad:
     residual = F.pad(residual,
-                     (0, padded_in - local_in_features, 0, padded_out - local_out_features))
-    smooth_scale = F.pad(smooth_scale, (0, padded_in - local_in_features), value=1.0)
-    smooth_scale_orig = F.pad(smooth_scale_orig, (0, padded_in - local_in_features), value=1.0)
+                     (0, padded_in - quant_in_features, 0, padded_out - local_out_features))
+    smooth_scale = F.pad(smooth_scale, (0, padded_in - quant_in_features), value=1.0)
+    smooth_scale_orig = F.pad(smooth_scale_orig, (0, padded_in - quant_in_features), value=1.0)
     if bias is not None:
       bias = F.pad(bias, (0, padded_out - local_out_features))
     if rank > 0:
-      lowrank_down = F.pad(lowrank_down, (0, padded_in - local_in_features))
+      lowrank_down = F.pad(lowrank_down, (0, padded_in - quant_in_features))
       lowrank_up = F.pad(lowrank_up, (0, 0, 0, padded_out - local_out_features))
     if channel_scales is not None:
       channel_scales = F.pad(
@@ -1256,7 +1358,7 @@ def _quantize_from_smooth_scale(
         value=1.0,
       )
     group_scales_pad_out = padded_out - local_out_features
-    group_scales_pad_in = (padded_in - local_in_features) // _resolve_svdq_group_size(precision)
+    group_scales_pad_in = (padded_in - quant_in_features) // group_size
     if group_scales_pad_out > 0 or group_scales_pad_in > 0:
       group_scales = F.pad(
         group_scales,

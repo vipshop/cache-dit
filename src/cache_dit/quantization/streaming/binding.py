@@ -14,9 +14,14 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from ...distributed.tensor_parallel.layers import TensorParallelLinear
 from ...logger import init_logger
 from ..config import QuantizeConfig
-from ..native_select import NATIVE_QUANT_TYPES, native_layer_support, select_native_targets
+from ..native_select import (
+  NATIVE_QUANT_TYPES,
+  native_layer_support,
+  select_native_targets,
+  select_svdq_targets,
+)
 from ..shard import iter_quantizable_linears
-from .exact_plan import resolve_streaming_exact_targets
+from .exact_plan import resolve_streaming_exact_plan
 from .geometry import (
   column_slice_ranges,
   layer_packed_blocks,
@@ -32,10 +37,14 @@ from .journal import (
   tensor_nbytes,
   validate_relative_artifact_name,
 )
+from .support import streaming_dtype_error
+from .svdq import (
+  build_svdq_layer_entry,
+  svdq_entry_structural_view,
+  svdq_target_key,
+)
 
 logger = init_logger(__name__)
-
-SUPPORTED_NATIVE_QUANT_TYPES = NATIVE_QUANT_TYPES
 
 # Allowlist keyed by the resolved planner class identity (``module:qualname``), never by
 # registry name prefix, so aliases of a rejected class cannot slip through. The production
@@ -459,6 +468,7 @@ class LinearJob:
   plan_layer: Mapping[str, Any] | None
   candidate_names: tuple[str, ...]
   weight_scale_search: str
+  svdq_entry: Mapping[str, Any] | None = None
 
   @property
   def source_keys(self) -> tuple[str, ...]:
@@ -466,7 +476,7 @@ class LinearJob:
                                                                             self.bias_source_key)
 
   def structural_dict(self) -> dict[str, Any]:
-    return {
+    payload = {
       "kind": "linear",
       "path": self.path,
       "quant_type": self.quant_type or "bf16",
@@ -483,6 +493,12 @@ class LinearJob:
       "weight_scale_search": self.weight_scale_search,
       "records": [record.structural_dict() for record in self.records],
     }
+    if self.svdq_entry is not None:
+      # SVDQ jobs bind the family, rank, packed stages, smooth strategy and per-buffer layout into
+      # the shared jobs digest. Rank-local widths and shapes stay out so the digest remains
+      # rank-invariant; the per-rank geometry check and journal metadata cover those.
+      payload["svdq_entry"] = svdq_entry_structural_view(self.svdq_entry)
+    return payload
 
   def local_dict(self) -> dict[str, Any]:
     payload = self.structural_dict()
@@ -490,6 +506,8 @@ class LinearJob:
     payload["bias_slices"] = ([item.as_tuple() for item in self.bias_slices]
                               if self.bias_slices is not None else None)
     payload["records"] = [record.local_dict() for record in self.records]
+    if self.svdq_entry is not None:
+      payload["svdq_entry"] = dict(self.svdq_entry)
     return payload
 
 
@@ -535,6 +553,7 @@ class ComponentBinding:
   tp_size: int
   tp_rank: int
   auto_precision: Mapping[str, Any] | None = None
+  auto_precision_source_world_size: int | None = None
 
   def records(self) -> tuple[BindingRecord, ...]:
     """:returns: Flattened unified binding records in job order."""
@@ -618,6 +637,27 @@ class ComponentBinding:
               "shape": [local_bias],
               "dtype": bias_record.target_dtype,
               "bytes": tensor_nbytes((local_bias, ), bias_record.target_dtype),
+            }
+        elif job.svdq_entry is not None:
+          # SVDQ families pad and pack their local buffers, so the per-rank target layout is
+          # rebuilt from the family layout entry instead of the native FP8/NVFP4 meta modules.
+          buffers = build_svdq_layer_entry(
+            quant_type=str(job.quant_type),
+            svdq_kwargs=job.svdq_entry["resolved_svdq_kwargs"],
+            in_features=local_in,
+            out_features=local_out,
+            bias=job.has_bias,
+            torch_dtype=torch.bfloat16,
+          )["buffers"]
+          for record in job.records:
+            slot = record.transform.rsplit(":", 1)[-1]
+            spec = buffers[slot]
+            shape = tuple(int(dim) for dim in spec["shape"])
+            dtype = str(spec["dtype"])
+            records[record.target_key] = {
+              "shape": list(shape),
+              "dtype": dtype,
+              "bytes": tensor_nbytes(shape, dtype),
             }
         else:
           module, _entry = _quant_meta_module(job.quant_type, local_in, local_out, job.has_bias,
@@ -1099,8 +1139,7 @@ def build_binding(
   if not 0 <= tp_rank < tp_size:
     raise ValueError(f"tp_rank {tp_rank} is outside [0, {tp_size}).")
   if torch_dtype != torch.bfloat16:
-    raise ValueError(f"Streaming native FP8/NVFP4 conversion requires torch_dtype=bfloat16, got "
-                     f"{torch_dtype}.")
+    raise ValueError(streaming_dtype_error(torch_dtype))
   plan: Mapping[str, Any] | None = None
   plan_layers: dict[str, Mapping[str, Any]] = {}
   if tp_size > 1:
@@ -1116,6 +1155,10 @@ def build_binding(
   if config.backend is None or getattr(config.backend, "name", str(config.backend)) != "CACHE_DIT":
     raise ValueError(f"Streaming conversion requires backend='cache_dit', got "
                      f"{getattr(config.backend, 'name', config.backend)!r}.")
+  if config.is_svdq() and (exact_plan is not None or exact_targets is not None):
+    raise ValueError("Streaming SVDQ conversion cannot be combined with --auto-precision-plan or "
+                     "an exact target mapping; auto precision plans replay native FP8/NVFP4 "
+                     "layers only.")
 
   shell = shell.to(dtype=torch_dtype)
   declare_repeated_blocks(shell)
@@ -1127,16 +1170,21 @@ def build_binding(
     if is_wrapper and not isinstance(submodule.linear, torch.nn.Linear):
       raise ValueError(f"TensorParallelLinear at {module_name!r} does not wrap nn.Linear; "
                        "streaming conversion supports plain nn.Linear layers only.")
+  recorded_auto_precision: dict[str, Any] | None = None
+  recorded_source_world_size: int | None = None
   if exact_plan is not None:
     if exact_targets is not None:
       raise ValueError("exact_targets and exact_plan cannot be combined.")
-    exact_targets = resolve_streaming_exact_targets(
+    resolution = resolve_streaming_exact_plan(
       exact_plan,
       shell=shell,
       linears=linears,
       config=config,
       tp_size=tp_size,
     )
+    exact_targets = resolution.targets
+    recorded_auto_precision = resolution.recorded_plan
+    recorded_source_world_size = resolution.source_world_size
   for path in plan_layers:
     raw_layer = plan_layers[path]
     if path:
@@ -1152,6 +1200,7 @@ def build_binding(
   # checks or not selected (exclude/filter/regional scope) remain BF16 copy/bf16 jobs so the
   # emitted ``native_layers`` key set matches online quantization.
   targets: dict[str, str] = {}
+  svdq_target_names: set[str] = set()
   if exact_targets is not None:
     normalized = _validate_exact_targets(config, linears, exact_targets)
     if config.regional_quantize:
@@ -1171,6 +1220,8 @@ def build_binding(
                          "regional_quantize repeated blocks; keep them 'bf16' or disable "
                          "regional_quantize.")
     targets = {name: value for name, value in normalized.items() if value != "bf16"}
+  elif config.is_svdq():
+    svdq_target_names = set(select_svdq_targets(shell, config))
   else:
     resolve_conflicts = needs_unified_router(config)
     selection = select_native_targets(
@@ -1183,7 +1234,7 @@ def build_binding(
       skip_unsupported_types=True,
     )
     targets = {target.full_name: target.quant_type for target in selection.targets}
-  if not targets:
+  if not targets and not svdq_target_names:
     raise ValueError("Streaming conversion did not select any quantized linear layer. Check "
                      "exclude_layers, repeated_blocks, and the requested quant_type.")
 
@@ -1270,7 +1321,7 @@ def build_binding(
       if shell_key in shell_state:
         consumed_shell_keys.add(shell_key)
     quant_type = targets.get(path)
-    if quant_type is None:
+    if quant_type is None and path not in svdq_target_names:
       weight_target = (_join_path(path, "linear.weight") if wrapper is not None else _join_path(
         path, "weight"))
       if wrapper is not None and shard_mode == "row":
@@ -1338,6 +1389,76 @@ def build_binding(
     if source_bias is not None and source_bias.dtype not in _FLOAT_SOURCE_DTYPES:
       raise ValueError(f"Streaming native quantization requires a floating-point source bias "
                        f"for {path!r}, got {source_bias.dtype!r}.")
+
+    if path in svdq_target_names:
+      # Every SVDQ buffer of the layer is emitted from one quantization job: the target layout
+      # comes from a meta runtime module of the family, and the source bias keeps its logical
+      # length while the target bias carries the family's padded width. The shard mode is
+      # recorded beside the layout so the loader can tell a replicated layer (no tp_plan entry)
+      # from a sharded one whose tp_plan entry went missing.
+      svdq_entry = build_svdq_layer_entry(
+        quant_type=str(config.quant_type),
+        svdq_kwargs=config.get_svdq_kwargs(),
+        in_features=local_in,
+        out_features=local_out,
+        bias=source_bias is not None,
+        torch_dtype=torch.bfloat16,
+      )
+      svdq_entry["shard_mode"] = shard_mode
+      buffers = dict(svdq_entry["buffers"])
+      if ("bias" in buffers) != (source_bias is not None):
+        raise ValueError(f"SVDQ layer {path!r} declares bias={source_bias is not None} but the "
+                         f"family layout {'has' if 'bias' in buffers else 'has no'} bias buffer.")
+      records = []
+      for buffer_name, spec in buffers.items():
+        if buffer_name == "bias":
+          assert bias_slices is not None
+          source_key, slices = bias_key, bias_slices
+        else:
+          source_key, slices = weight_key, weight_slices
+        key = svdq_target_key(path, buffer_name)
+        records.append(
+          BindingRecord(
+            source_key=source_key,
+            slices=slices,
+            target_key=key,
+            target_dtype=str(spec["dtype"]),
+            target_shape=tuple(int(dim) for dim in spec["shape"]),
+            transform=f"quantize:{config.quant_type}:{buffer_name}",
+          ))
+        storage_dtypes[key] = str(spec["dtype"])
+      for record in records:
+        _record_target(record)
+      needed_read = tensor_nbytes((local_out, local_in), source_weight.dtype)
+      if source_bias is not None:
+        assert bias_slices is not None
+        local_bias = local_bias_len(shard_mode, plan_layer, tp_size, tp_rank, full_out=full_out)
+        needed_read += tensor_nbytes((local_bias, ), source_bias.dtype)
+      source_read_peak = max(source_read_peak, needed_read)
+      jobs.append(
+        LinearJob(
+          path=path,
+          quant_type=str(config.quant_type),
+          shard_mode=shard_mode,
+          raw_tp_mode=raw_tp_mode,
+          records=tuple(records),
+          layer_entry=None,
+          storage_dtypes={record.target_key: record.target_dtype
+                          for record in records},
+          weight_source_key=weight_key,
+          weight_slices=weight_slices,
+          bias_source_key=bias_key if source_bias is not None else None,
+          bias_slices=bias_slices,
+          has_bias=source_bias is not None,
+          local_shape=(local_in, local_out),
+          full_shape=(full_in, full_out),
+          plan_layer=plan_layer,
+          candidate_names=tuple(candidate_names),
+          weight_scale_search=weight_scale_search,
+          svdq_entry=svdq_entry,
+        ))
+      continue
+
     module, layer_entry = _quant_meta_module(quant_type, local_in, local_out, source_bias
                                              is not None, weight_scale_search)
     layer_entry = dict(layer_entry)
@@ -1454,10 +1575,10 @@ def build_binding(
                                  _class_ref(type(shell)),
                                  component,
                                  component_config_digest=component_config_digest)
-  if exact_plan is not None:
+  if recorded_auto_precision is not None:
     config_digest = canonical_digest({
       "base": config_digest,
-      "auto_precision": exact_plan,
+      "auto_precision": recorded_auto_precision,
     })
   return ComponentBinding(
     component=component,
@@ -1473,5 +1594,6 @@ def build_binding(
     tp_plan=plan,
     tp_size=tp_size,
     tp_rank=tp_rank,
-    auto_precision=dict(exact_plan) if exact_plan is not None else None,
+    auto_precision=dict(recorded_auto_precision) if recorded_auto_precision is not None else None,
+    auto_precision_source_world_size=recorded_source_world_size,
   )

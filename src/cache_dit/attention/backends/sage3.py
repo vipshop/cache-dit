@@ -163,6 +163,7 @@ def _sage3_attention_backward_op(
   _AttnBackend.SAGE3,
   constraints=[],
   supports_context_parallel=True,
+  supports_return_lse=False,
 )
 def _sage3_attention(
   query: torch.Tensor,

@@ -6,6 +6,9 @@ dequantize/requantize entry points.
 """
 
 import dataclasses
+import fnmatch
+import functools
+import re
 import types
 from collections.abc import Callable, Iterator
 from typing import Optional
@@ -454,20 +457,98 @@ def iter_quantizable_linears(
     yield local_name, full_name, child, inner, candidate_names
 
 
+@functools.lru_cache(maxsize=512)
+def _compile_plan_regex(pattern: str) -> re.Pattern[str]:
+  """Compile and cache one ``=pattern`` precision-plan regular expression.
+
+  :param pattern: Regular expression body without the leading ``=``.
+  :returns: The compiled regular expression.
+  """
+  return re.compile(pattern)
+
+
+def _pattern_matches(pattern: str, candidate_names: str | tuple[str, ...]) -> bool:
+  """Return whether one precision-plan pattern matches any candidate layer name.
+
+  ``@body`` uses case-sensitive glob matching (``fnmatchcase``), ``=body`` uses a full
+  regular-expression match (``re.fullmatch``), and every other pattern keeps the substring
+  semantics exactly as before.
+
+  :param pattern: Raw precision-plan key, including any ``@`` or ``=`` opt-in prefix.
+  :param candidate_names: Full layer name or tuple of candidate names including TP aliases.
+  :returns: ``True`` when the pattern matches at least one candidate name.
+  :raises ValueError: For an empty ``@``/``=`` body or an invalid ``=`` regex body.
+  """
+  names = (candidate_names, ) if isinstance(candidate_names, str) else tuple(candidate_names)
+  if pattern.startswith("@"):
+    body = pattern[1:]
+    if not body:
+      raise ValueError("precision_plan glob pattern '@' must be followed by a pattern body.")
+    return any(fnmatch.fnmatchcase(name, body) for name in names)
+  if pattern.startswith("="):
+    body = pattern[1:]
+    if not body:
+      raise ValueError("precision_plan regex pattern '=' must be followed by a pattern body.")
+    try:
+      compiled = _compile_plan_regex(body)
+    except re.error as exc:
+      raise ValueError(f"Invalid precision_plan regex pattern {pattern!r}: {exc}.") from exc
+    return any(compiled.fullmatch(name) is not None for name in names)
+  return any(pattern in name for name in names)
+
+
+def _resolve_plan_type_for_names(
+  candidate_names: str | tuple[str, ...],
+  base_type: str,
+  precision_plan: dict[str, str] | None,
+) -> tuple[str, list[str], list[tuple[str, str]]]:
+  """Resolve one layer's planned quantization type with longest-pattern priority.
+
+  ``@glob`` and ``=regex`` patterns opt in to glob/fullmatch matching; all other patterns keep
+  substring matching. Longest-match priority and equal-length conflicts compare the raw key
+  string length, including any prefix character.
+
+  :param candidate_names: Layer full name or tuple of candidate names including TP aliases.
+  :param base_type: Fallback quantization type when no pattern matches.
+  :param precision_plan: Pattern-to-quantization-type mapping, or ``None``.
+  :returns: ``(quant_type, matched_patterns, conflicts)`` where ``conflicts`` lists the
+    equal-length longest patterns that matched with different quantization types.
+  """
+  names = (candidate_names, ) if isinstance(candidate_names, str) else tuple(candidate_names)
+  plan = precision_plan or {}
+  matches = [(pattern, qtype.strip().lower()) for pattern, qtype in plan.items()
+             if _pattern_matches(pattern, names)]
+  matched_patterns = [pattern for pattern, _ in matches]
+  if not matches:
+    return base_type, matched_patterns, []
+  max_len = max(len(pattern) for pattern, _ in matches)
+  top = [(pattern, qtype) for pattern, qtype in matches if len(pattern) == max_len]
+  if len({qtype for _, qtype in top}) > 1:
+    return base_type, matched_patterns, top
+  return top[0][1], matched_patterns, []
+
+
 def resolve_layer_quant_type(
   full_name: str | tuple[str, ...],
   base_type: str,
   precision_plan: dict[str, str] | None,
 ) -> str:
-  """Resolve the effective quantization type for one layer using longest pattern match."""
-  if not precision_plan:
-    return base_type
-  names = (full_name, ) if isinstance(full_name, str) else full_name
-  matches = [(pattern, qtype) for pattern, qtype in precision_plan.items()
-             if any(pattern in name for name in names)]
-  if not matches:
-    return base_type
-  return max(matches, key=lambda item: len(item[0]))[1]
+  """Resolve the effective quantization type for one layer using longest pattern match.
+
+  :param full_name: Layer full name or tuple of candidate names including TP aliases.
+  :param base_type: Fallback quantization type when no pattern matches.
+  :param precision_plan: Pattern-to-quantization-type mapping, or ``None``.
+  :returns: The resolved quantization type.
+  :raises ValueError: When equal-length patterns resolve the layer to different types.
+  """
+  quant_type, _matched, conflicts = _resolve_plan_type_for_names(full_name, base_type,
+                                                                 precision_plan)
+  if conflicts:
+    layer = full_name if isinstance(full_name,
+                                    str) else (full_name[0] if full_name else "<unknown>")
+    raise ValueError(f"Conflicting precision_plan patterns for layer {layer!r}: {conflicts}; "
+                     "use different pattern lengths to set priority.")
+  return quant_type
 
 
 __all__ = [

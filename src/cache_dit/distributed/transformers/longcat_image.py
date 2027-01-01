@@ -30,6 +30,7 @@ from .async_ulysses import AsyncUlyssesRegistry
 from ..config import ParallelismConfig
 from ..tensor_parallel import parallelize_module
 from ..utils import shard_div_attr
+from ..weight_layout import check_weight_layout_available, record_weight_layout
 from .register import (
   ContextParallelismPlanner,
   ContextParallelismPlannerRegister,
@@ -38,6 +39,8 @@ from .register import (
 )
 
 logger = init_logger(__name__)
+
+_PROJ_OUT_LAYOUT = "longcat_image_proj_out"
 
 
 @ContextParallelismPlannerRegister.register("LongCatImageTransformer2DModel")
@@ -129,22 +132,8 @@ class LongCatImageTensorParallelismPlanner(TensorParallelismPlanner):
     # NOTE: special handling for LongCatImageSingleTransformerBlock, we have to
     # rearrange the proj_out weight because it contains both out and down
     # projection weights in a single matrix.
-    def rearrange_proj_out_weight(single_block: LongCatImageSingleTransformerBlock, tp_group_size):
-      # rowwise
-      hidden_dim = single_block.attn.to_q.weight.shape[0]
-      requires_grad = single_block.proj_out.weight.requires_grad
-      linear2_weight_data = single_block.proj_out.weight.data.T.detach().clone()
-      out_weight = linear2_weight_data[:hidden_dim, ...]
-      out_weight = rearrange(out_weight, "(G D) C -> G D C", G=tp_group_size)
-      down_weight = linear2_weight_data.data[hidden_dim:, ...]
-      down_weight = rearrange(down_weight, "(G D) C -> G D C", G=tp_group_size)
-      new_linear2_weight = torch.cat([out_weight, down_weight], dim=1)
-      new_linear2_weight = rearrange(new_linear2_weight, "G D C -> (G D) C")
-      single_block.proj_out.weight.data.copy_(new_linear2_weight.T)
-      single_block.proj_out.weight.requires_grad_(requires_grad)
-
     for _, block in transformer.single_transformer_blocks.named_children():
-      rearrange_proj_out_weight(block, tp_mesh.size())
+      self.rearrange_proj_out_weight(block, tp_mesh.size())
       shard_div_attr(block.attn, "heads", tp_mesh.size())
       layer_plan = {
         "attn.to_q": ColwiseParallel(),
@@ -162,3 +151,43 @@ class LongCatImageTensorParallelismPlanner(TensorParallelismPlanner):
       )
       layer_plans.append(layer_plan)
     return transformer, layer_plans
+
+  @staticmethod
+  def rearrange_proj_out_weight(single_block: "LongCatImageSingleTransformerBlock",
+                                tp_group_size: int) -> None:
+    """Rearrange the fused out/down ``proj_out`` rows for row-wise TP and record its inverse.
+
+    :param single_block: Single-stream LongCat-Image block whose ``proj_out`` is rewritten in place.
+    :param tp_group_size: TP world size.
+    """
+
+    linear = single_block.proj_out
+    check_weight_layout_available(linear, _PROJ_OUT_LAYOUT)
+    # rowwise
+    hidden_dim = single_block.attn.to_q.weight.shape[0]
+    requires_grad = linear.weight.requires_grad
+    linear2_weight_data = linear.weight.data.T.detach().clone()
+    out_weight = linear2_weight_data[:hidden_dim, ...]
+    out_weight = rearrange(out_weight, "(G D) C -> G D C", G=tp_group_size)
+    down_weight = linear2_weight_data.data[hidden_dim:, ...]
+    down_weight = rearrange(down_weight, "(G D) C -> G D C", G=tp_group_size)
+    new_linear2_weight = torch.cat([out_weight, down_weight], dim=1)
+    new_linear2_weight = rearrange(new_linear2_weight, "G D C -> (G D) C")
+    linear.weight.data.copy_(new_linear2_weight.T)
+    linear.weight.requires_grad_(requires_grad)
+
+    hidden_rows = hidden_dim // tp_group_size
+    out_dim = linear2_weight_data.shape[1]
+
+    def _restore(
+      linear=linear,
+      tp_group_size=tp_group_size,
+      hidden_rows=hidden_rows,
+      out_dim=out_dim,
+    ) -> None:
+      chunks = linear.weight.data.T.reshape(tp_group_size, -1, out_dim)
+      out_part = torch.cat([chunks[index, :hidden_rows] for index in range(tp_group_size)], dim=0)
+      down_part = torch.cat([chunks[index, hidden_rows:] for index in range(tp_group_size)], dim=0)
+      linear.weight.data.copy_(torch.cat([out_part, down_part], dim=0).T)
+
+    record_weight_layout(linear, _PROJ_OUT_LAYOUT, _restore)

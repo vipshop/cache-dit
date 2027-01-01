@@ -7,7 +7,7 @@ import json
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from torch import nn
 
@@ -29,6 +29,14 @@ _STREAMING_PLAN_KEYS = {
   "topology",
   "report",
 }
+
+
+class StreamingExactResolution(NamedTuple):
+  """Streaming exact target mapping plus the strict plan recorded in the manifest."""
+
+  targets: dict[str, str]
+  recorded_plan: dict[str, Any]
+  source_world_size: int
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -280,7 +288,9 @@ def _validate_plan_against_shell(
   linears: Mapping[str, Any],
   config: QuantizeConfig,
   tp_size: int,
-) -> None:
+) -> dict[str, Any]:
+  """Bind one schema-validated plan to the planned shell and return the shell metadata."""
+
   from ..precision_plan import collect_auto_meta
 
   metas = collect_auto_meta(shell, config, resolved["low_quant_type"], "bf16")
@@ -319,16 +329,72 @@ def _validate_plan_against_shell(
     if reason is not None:
       raise ValueError(f"Streaming auto-precision cannot restore {name!r} to {high_type!r}: "
                        f"{reason}.")
+  return metas
 
 
-def resolve_streaming_exact_targets(
+def _recorded_checkpoint_plan(
+  resolved: Mapping[str, Any],
+  metas: Mapping[str, Any],
+  *,
+  shell: nn.Module,
+  config: QuantizeConfig,
+  tp_size: int,
+) -> dict[str, Any]:
+  """Build the strict AP-4 plan the component manifest records for one checkpoint.
+
+  ``--auto-precision-plan`` ingestion accepts a source replay plan: its ``topology`` and its
+  optional ``layer_metadata`` describe the checkpoint the allocation was generated for and are
+  verified against the planned shell before replay. The recorded manifest plan describes the
+  checkpoint that is written, so the public loader can bind it to the loaded shell: its topology
+  is the conversion topology, its layer metadata comes from the planned shell and its fingerprint
+  is the canonical one over that metadata. Recorded ``execution`` reflects this checkpoint's
+  streaming fused flags, not the source plan's.
+
+  :param resolved: Schema-validated source replay plan.
+  :param metas: Planned-shell metadata of the candidate set.
+  :param shell: Planned meta shell the checkpoint is written from.
+  :param config: Effective native quantization configuration.
+  :param tp_size: Baked TP degree of the checkpoint.
+  :returns: Strict AP-4 plan stored in the component manifest.
+  """
+
+  from ..auto_precision_plan import _recorded_high_type, build_auto_precision_plan
+  from ..precision_plan import collect_auto_meta, native_family
+
+  low_type = str(resolved["low_quant_type"])
+  recorded_metas = metas
+  declared_high = _recorded_high_type(resolved)
+  if declared_high not in (None, "bf16") and native_family(declared_high) is not None:
+    # AP-4 records the high-support reason relative to the high type the plan declares.
+    recorded_metas = collect_auto_meta(shell, config, low_type, declared_high)
+  report = resolved.get("report")
+  if isinstance(report, Mapping):
+    report = dict(report)
+    if "execution" in report:
+      report["execution"] = {
+        "fp8_fused_mlp": bool(getattr(config, "fp8_fused_mlp", False)),
+        "fp4_fused_mlp": bool(getattr(config, "fp4_fused_mlp", False)),
+      }
+  return build_auto_precision_plan(
+    shell,
+    dict(recorded_metas),
+    low_type,
+    resolved["high_layers"],
+    resolved["low_layers"],
+    fp4_kwargs=config.get_fp4_kwargs(),
+    topology={"world_size": int(tp_size)},
+    report=report,
+  )
+
+
+def resolve_streaming_exact_plan(
   plan: Mapping[str, Any],
   *,
   shell: nn.Module,
   linears: Mapping[str, Any],
   config: QuantizeConfig,
   tp_size: int,
-) -> dict[str, str]:
+) -> StreamingExactResolution:
   """Resolve exact ordinary-Linear targets without fuzzy or fused-name matching.
 
   Layers outside the AP candidate set and candidates without low support are explicitly retained as
@@ -339,7 +405,8 @@ def resolve_streaming_exact_targets(
   :param linears: The same ordinary-Linear entries used by the streaming binding.
   :param config: Effective native quantization configuration.
   :param tp_size: Target baked TP degree.
-  :returns: Complete exact target mapping for every generic streaming Linear.
+  :returns: Complete exact target mapping for every generic streaming Linear, the strict plan
+    recorded in the component manifest, and the source plan's topology world size.
   """
 
   resolved = validate_streaming_exact_plan(plan)
@@ -370,7 +437,7 @@ def resolve_streaming_exact_targets(
   if non_plain:
     raise ValueError(f"Streaming auto-precision supports ordinary nn.Linear only; grouped/custom "
                      f"target(s): {non_plain[:8]}.")
-  _validate_plan_against_shell(
+  metas = _validate_plan_against_shell(
     resolved,
     shell=shell,
     class_ref=class_ref,
@@ -381,4 +448,12 @@ def resolve_streaming_exact_targets(
   targets = {name: "bf16" for name in linears}
   targets.update(resolved["low_layers"])
   targets.update(resolved["high_layers"])
-  return targets
+  return StreamingExactResolution(
+    targets=targets,
+    recorded_plan=_recorded_checkpoint_plan(resolved,
+                                            metas,
+                                            shell=shell,
+                                            config=config,
+                                            tp_size=tp_size),
+    source_world_size=int(world_size),
+  )

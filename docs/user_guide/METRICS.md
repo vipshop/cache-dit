@@ -31,6 +31,22 @@ cache-dit-metrics psnr -i1 true.png -i2 test.png  # image
 cache-dit-metrics psnr -i1 true_dir -i2 test_dir  # image dir
 ```
 
+## PSNR Range, Pairing and `skip_inf`
+
+`calculate_psnr(image_true, image_test, data_range=None)` compares images in `float64` (no uint8 wrap-around) and picks the peak from the inputs:
+
+- Unsigned integer arrays default to their dtype maximum: `uint8 -> 255.0` (unchanged) and `uint16 -> 65535.0` (no more negative PSNR on 16-bit images).
+- Float and signed integer arrays keep the historical peak of `255.0` for backward compatibility. Pass `data_range` explicitly for other scales, e.g. `calculate_psnr(a, b, data_range=1.0)` for float images in `[0, 1]`. A one-time warning is logged when float inputs look like `[0, 1]` but `data_range` was omitted.
+- `data_range` must be a finite positive number; anything else raises `ValueError`.
+- `compute_psnr_file(image_true, image_test, data_range=None)` forwards `data_range` to `calculate_psnr` or, with `set_psnr_type("skimage")` / `--psnr-type skimage`, to `skimage.metrics.peak_signal_noise_ratio`.
+- `set_psnr_type` accepts only `"custom"` and `"skimage"`; unsupported values raise `ValueError` and leave the previous setting untouched.
+
+Directory comparisons (`compute_psnr(dir_true, dir_test)`, `cache-dit-metrics psnr -i1 ... -i2 ...`) pair files by identical basename across recursive subdirectories. Files are ordered by basename only (trailing digits compare numerically, and numbered/unnumbered names never collide on parent directory digits), so an extra unmatched file in one directory no longer shifts or drops the remaining pairs.
+
+Identical pairs score `inf`. By default `skip_inf=True` excludes them from the directory average and reports their count; when every pair is identical the result is `(None, pair_count)` and an info log explains how to include them. Pass `skip_inf=False` to keep `inf` in the average, which returns `(inf, pair_count)` as soon as one pair is identical: `compute_psnr(dir_true, dir_test, skip_inf=False)`. Single-file and array calls return `(value, 1)` including `inf`. `data_range` and `skip_inf` are Python API keyword arguments; the CLI keeps the default behavior.
+
+File inputs are loaded with `cv2.imread` (default `IMREAD_COLOR`), which drops the alpha channel and returns 3-channel BGR images. Array inputs keep their channels, so comparing an RGBA array with a file-loaded image needs slicing such as `array[:, :, :3]` first; `calculate_psnr` itself compares every channel of array inputs.
+
 ## Audio Metrics
 
 Audio models (e.g. LongCat-AudioDiT) need a different measurement set: a waveform PSNR is destroyed by a phase flip or a one-sample shift that nobody can hear.

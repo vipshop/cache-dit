@@ -10,6 +10,10 @@ Three groups of edges are covered here:
 """
 
 import math
+import os
+import subprocess
+import sys
+from pathlib import Path
 from typing import Tuple
 from unittest import mock
 
@@ -544,3 +548,211 @@ def test_cached_step_returns_the_encoder_hidden_states_it_stored(pattern):
     assert torch.equal(actual, expected)
   # The second block scales its input, the first block's hidden output, by the encoder scale.
   assert any(torch.equal(output, hidden_states * 2.0 * 3.0) for output in computed)
+
+
+_CLI_GENERATE_IMPORT = ("import logging, cache_dit.cli.generate; "
+                        "print('SUPPRESS', int(logging.getLogger('urllib3').level == "
+                        "logging.ERROR))")
+
+
+@pytest.mark.parametrize(
+  ("env_value", "expect_suppress"),
+  [
+    (None, True),
+    ("1", True),
+    ("true", True),
+    ("TRUE", True),
+    ("yes", True),
+    ("0", False),
+    ("false", False),
+  ],
+)
+def test_generate_import_parses_loggers_suppress_env_values(env_value, expect_suppress):
+  """`CACHE_DIT_ENABLE_LOGGERS_SUPPRESS` accepts string booleans without failing at import."""
+  repo_root = Path(__file__).resolve().parents[2]
+  env = os.environ.copy()
+  env.pop("PYTHONPATH", None)
+  env["PYTHONPATH"] = str(repo_root / "src")
+  env["PYTHONDONTWRITEBYTECODE"] = "1"
+  env["CUDA_VISIBLE_DEVICES"] = ""
+  if env_value is None:
+    env.pop("CACHE_DIT_ENABLE_LOGGERS_SUPPRESS", None)
+  else:
+    env["CACHE_DIT_ENABLE_LOGGERS_SUPPRESS"] = env_value
+  result = subprocess.run(
+    [sys.executable, "-B", "-c", _CLI_GENERATE_IMPORT],
+    cwd=str(repo_root),
+    env=env,
+    capture_output=True,
+    text=True,
+    timeout=60,
+  )
+  assert result.returncode == 0, result.stderr[-2000:]
+  suppress_lines = [line for line in result.stdout.splitlines() if line.startswith("SUPPRESS ")]
+  assert suppress_lines == [f"SUPPRESS {int(expect_suppress)}"], result.stdout[-2000:]
+
+
+def test_env_bool_parses_string_booleans(monkeypatch):
+  """`env_bool` accepts case-insensitive string booleans and falls back on unset/unknown."""
+  from cache_dit.envs import env_bool
+
+  monkeypatch.delenv("CACHE_DIT_TEST_FLAG", raising=False)
+  assert env_bool("CACHE_DIT_TEST_FLAG") is False
+  assert env_bool("CACHE_DIT_TEST_FLAG", True) is True
+  for value in ("1", "true", "TRUE", "yes", " Yes "):
+    monkeypatch.setenv("CACHE_DIT_TEST_FLAG", value)
+    assert env_bool("CACHE_DIT_TEST_FLAG") is True, value
+  for value in ("0", "false", "FALSE", "no", ""):
+    monkeypatch.setenv("CACHE_DIT_TEST_FLAG", value)
+    assert env_bool("CACHE_DIT_TEST_FLAG") is False, value
+
+
+class _ApRoleSwiGLU(torch.nn.Module):
+
+  def __init__(self, dim=8, hidden=16):
+    super().__init__()
+    self.w1 = torch.nn.Linear(dim, hidden, bias=False)
+    self.w2 = torch.nn.Linear(hidden, dim, bias=False)
+    self.w3 = torch.nn.Linear(dim, hidden, bias=False)
+
+
+class _ApRoleBlock(torch.nn.Module):
+
+  def __init__(self, dim=8, hidden=16):
+    super().__init__()
+    self.attn = torch.nn.Module()
+    for name in ("to_q", "to_k", "to_v"):
+      setattr(self.attn, name, torch.nn.Linear(dim, dim, bias=True))
+    self.attn.to_out = torch.nn.ModuleList([torch.nn.Linear(dim, dim, bias=True)])
+    self.ff_i = _ApRoleSwiGLU(dim, hidden)
+    self.ff_t = _ApRoleSwiGLU(dim, hidden * 2)
+
+
+class _ApRoleModel(torch.nn.Module):
+
+  def __init__(self, container, n=4):
+    super().__init__()
+    setattr(self, container, torch.nn.ModuleList([_ApRoleBlock() for _ in range(n)]))
+    self.proj_out = torch.nn.Linear(8, 8, bias=False)
+
+
+def _ap_role_groups(model):
+  from cache_dit.quantization.auto_precision import build_role_groups
+  from cache_dit.quantization.precision_plan import LayerMeta
+
+  records = {}
+  for name, module in model.named_modules():
+    if not isinstance(module, torch.nn.Linear):
+      continue
+    parent, _, leaf = name.rpartition(".")
+    params = module.in_features * module.out_features
+    if module.bias is not None:
+      params += module.bias.numel()
+    records[name] = LayerMeta(full_name=name,
+                              candidate_names=(name, ),
+                              num_params=params,
+                              leaf_name=leaf,
+                              parent_path=parent)
+  return records, build_role_groups(model, records, set(records))
+
+
+@pytest.mark.parametrize("container", [
+  "transformer_blocks",
+  "single_transformer_blocks",
+  "double_blocks",
+  "blocks",
+  "layers",
+  "single_stream_blocks",
+  "joint_transformer_blocks",
+  "vace_blocks",
+  "refiner_blocks",
+  "visual_transformer_blocks",
+])
+def test_ap_role_groups_generic_block_containers(container):
+  """Generic `<name>blocks/layers.N` containers yield block indexes and atomic SwiGLU groups."""
+  from cache_dit.quantization.auto_precision import _block_index
+
+  torch.manual_seed(0)
+  model = _ApRoleModel(container, n=3)
+  records, groups = _ap_role_groups(model)
+  seen = []
+  for group in groups:
+    assert group.num_params == sum(records[name].num_params for name in group.layer_names)
+    seen.extend(group.layer_names)
+  assert len(seen) == len(set(seen))
+  assert set(seen) == set(records)
+  for index in range(3):
+    for prefix in (f"{container}.{index}.ff_i", f"{container}.{index}.ff_t"):
+      group = next(g for g in groups if g.layer_names[0] == f"{prefix}.w1")
+      assert group.role == "mlp"
+      assert group.layer_names == (f"{prefix}.w1", f"{prefix}.w2", f"{prefix}.w3")
+  late = next(g for g in groups if g.layer_names[0].startswith(f"{container}.2."))
+  early = next(g for g in groups if g.layer_names[0].startswith(f"{container}.0."))
+  assert _block_index(late) == 2 and _block_index(early) == 0
+
+
+def test_ap_role_block_index_rejects_non_container_names():
+  from cache_dit.quantization.auto_precision import RoleGroup, _block_index
+
+  for name in ("blocks_num.3.attn.to_q", "my_blocks_extra.2.attn.to_q", "layers2.5.attn.to_q",
+               "block.3.attn.to_q", "attn.to_q", "single_stream_blocks.attn.to_q"):
+    group = RoleGroup(name="g", role="other", layer_names=(name, ), num_params=1)
+    assert _block_index(group) == -1
+  wide = RoleGroup(name="g2",
+                   role="other",
+                   layer_names=("single_stream_blocks.12.attn.to_q", ),
+                   num_params=1)
+  assert _block_index(wide) == 12
+
+
+def test_ap_role_fixed_role_skips_earliest_block_for_generic_container():
+  from cache_dit.quantization.auto_precision import _block_index, select_groups
+
+  torch.manual_seed(0)
+  model = _ApRoleModel("single_stream_blocks", n=4)
+  _, groups = _ap_role_groups(model)
+  selected, budget_params, selected_params = select_groups(groups, 0.2, policy="fixed_role")
+  indices = {_block_index(group) for group in selected}
+  assert max(indices) == 3
+  assert 0 not in indices
+  lowest = min(indices)
+  assert lowest >= 1
+  assert all(index in indices for index in range(lowest, 4))
+  assert 0 < selected_params <= budget_params
+
+
+def test_ap_role_attn_out_modulelist_role_and_legacy_linear_role():
+  torch.manual_seed(0)
+  model = _ApRoleModel("single_stream_blocks", n=1)
+  _, groups = _ap_role_groups(model)
+  by_layer = {name: group for group in groups for name in group.layer_names}
+  assert by_layer["single_stream_blocks.0.attn.to_out.0"].role == "attn_out"
+  assert by_layer["proj_out"].role == "proj_out"
+
+  class _Legacy(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.attn = torch.nn.Module()
+      self.attn.to_out = torch.nn.Linear(8, 8)
+      self.norm1 = torch.nn.Linear(8, 8)
+      self.other = torch.nn.Linear(8, 8)
+
+  _, legacy_groups = _ap_role_groups(_Legacy())
+  legacy = {group.layer_names[0]: group.role for group in legacy_groups}
+  assert legacy == {"attn.to_out": "attn_out", "norm1": "norm", "other": "other"}
+
+
+def test_ap_role_w123_geometry_mismatch_stays_ungrouped():
+
+  class _Odd(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.w1 = torch.nn.Linear(8, 16, bias=False)
+      self.w2 = torch.nn.Linear(12, 8, bias=False)
+      self.w3 = torch.nn.Linear(8, 16, bias=False)
+
+  _, groups = _ap_role_groups(_Odd())
+  assert all(len(group.layer_names) == 1 for group in groups)
+  assert all(group.role == "other" for group in groups)

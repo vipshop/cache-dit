@@ -133,7 +133,15 @@ It reads the real I/O contract off the observed block calls, which is why it get
 
 The probe needs the transformer's real inputs, which only exist once the pipeline runs. So by default nothing is probed at `enable_cache` time: the first inference starts a capture run that executes the pipeline front half and stops in the transformer's forward pre-hook, before any denoising step. The cache is wired and the real inference then runs the whole pipeline again.
 
-The real scheduler-driven denoising loop executes once, while the probe adds one separate transformer forward outside that loop. The front half (text encoding, latent preparation) runs twice, which costs one extra text-encoder pass. The probe runs under `torch.random.fork_rng` and restores any `torch.Generator` the caller passed (including a list of them), so the duplicated sampling draws the same latents and does not shift the caller's random stream.
+The first inference pays the pipeline front half twice: the aborted capture run encodes the
+prompt, samples the initial latents and calls `scheduler.set_timesteps` once, and the real
+inference then sets the timesteps again and runs the full denoising loop. The loop itself
+executes exactly once, while the probe adds one separate transformer forward outside that loop
+(the capture run stops in the transformer's forward pre-hook before any denoising step).
+First-inference latency therefore includes one extra text-encoder / front-half pass, so measure
+steady-state latency from the second call on. The probe runs under `torch.random.fork_rng` and
+restores any `torch.Generator` the caller passed (including a list of them), so the duplicated
+sampling draws the same latents and does not shift the caller's random stream.
 
 ![AutoBlockAdapter deferred cache adaptation and automatic forward-pattern recognition](../assets/auto_block_adapter.png)
 
@@ -212,6 +220,13 @@ accumulation nobody reads afterwards stays cacheable, which is the support v2 ad
 
 Pass `probe_fn` or `probe_inputs` to probe at construction time instead. `probe_fn` drives the pipeline so the pipeline's own logic builds every derived input; the transformer's first forward is captured and the run is aborted right after, so no denoising step executes.
 
+Both forms run caller code that may sample tensors from an explicit `torch.Generator`, which
+`torch.random.fork_rng` does not cover. Pass the generators the caller owns as
+`probe_generators=[...]` to have the probe restore their state, keeping every later same-seed
+generation bit-identical to a run without auto; when you do, generators found directly inside a
+`probe_inputs` dict are preserved as well. Without `probe_generators` the caller's generators
+keep their advanced state, exactly as before the option existed.
+
 ```python
 cache_dit.enable_cache(
   AutoBlockAdapter(
@@ -233,7 +248,7 @@ cache_dit.enable_cache(
 
 Passing an already constructed `AutoBlockAdapter` to `enable_cache(..., auto=True)` re-probes it via `from_legacy`; selection options (`include_blocks_names`, `exclude_blocks_names`, `stacks_policy`, `min_stack_blocks`) set on that adapter are preserved unless explicitly passed to `enable_cache`, and if the adapter was constructed with an explicit `cache_mode` that conflicts with the requested cache mode, `enable_cache` raises `ValueError` (same rule as non-auto installation) instead of silently overriding `cache_mode`.
 
-- The probe never falls back to signature inspection and never guesses an ambiguous output order. It runs under `torch.random.fork_rng`, so it leaves the global RNG untouched and same-seed comparisons stay valid. Deferred probing additionally snapshots and restores every explicit `torch.Generator` the caller passed; if you drive an eager probe with `probe_fn`, snapshot your own generator around it. Anything the probe cannot describe raises with the stack name and the reason.
+- The probe never falls back to signature inspection and never guesses an ambiguous output order. It runs under `torch.random.fork_rng`, so it leaves the global RNG untouched and same-seed comparisons stay valid. Deferred probing additionally snapshots and restores every explicit `torch.Generator` the caller passed; an eager probe does the same for the generators listed in `probe_generators=[...]` (including generators found inside the `probe_inputs` container once that option is used), while without it an eager probe leaves a caller generator advanced. Anything the probe cannot describe raises with the stack name and the reason.
 - Limits: the block forward must declare a literal `hidden_states` parameter. `forward(x, y, ...)` is rejected during stack discovery even when `x` is semantically the main stream; use a manual `BlockAdapter` for that contract. A pipeline with no `transformer` / `transformer_ref` raises, because there is nothing to probe. A pipeline that owns several denoisers (`transformer` + `transformer_2`, as Wan 2.2 does) is probed in full: every denoiser gets its own block stacks and its own cache context, and a denoiser the probe cannot describe raises rather than leaving that half of the model uncached. The probe runs each denoiser with the inputs captured from the first one the pipeline calls, so a staged pipeline does not have to run past its boundary to be adapted.
 - Loop-semantic family limits: WanVACE's default `stacks_policy="all"` also discovers `vace_blocks` and refuses them as loop-body accumulation, so pass `stacks_policy="longest"` or `exclude_blocks_names=["vace_blocks"]` to cache `blocks`; MotifVideo's shared sliced `single_transformer_blocks` and QwenImage-ControlNet's loop residuals fail closed at probe time (use the registered adapter); SANA-WM stage 1 has no registered surface and needs an explicit `V2Contract(hidden_name="x", encoder_name=None)`.
 
@@ -1304,6 +1319,22 @@ The <span style="color:#c77dff;">steps_computation_mask</span> parameter adopts 
 |<img src="https://github.com/vipshop/cache-dit/raw/main/docs/assets/lemica.png" width=383px>|<img src="https://github.com/vipshop/cache-dit/raw/main/docs/assets/lemica_0.png" width=235px>|<img src="https://github.com/vipshop/cache-dit/raw/main/docs/assets/easy_cache_0.png" width=343px>|
 
 It is a list of length num_inference_steps indicating whether to compute each step or not. <span style="color:#c77dff;">1 means must compute, 0 means use dynamic or static cache</span>. If provided, will override other settings to decide whether to compute each step. Please check the [📚examples/steps_mask](https://github.com/vipshop/cache-dit/blob/main/examples/api/run_steps_mask.py) for more details.
+
+You do not have to spell out the mask yourself: set <span style="color:#c77dff;">steps_computation_mask_policy</span> to a predefined policy and cache-dit generates the mask with `steps_mask(total_steps=num_inference_steps, mask_policy=...)`, exactly like `--cache-config 'DBCache,mask_policy=fast'` on the CLI. The policy requires `num_inference_steps`; an explicit `steps_computation_mask` always wins over the policy. Every schedule with `num_inference_steps >= 1` is covered: `1`-`3` steps compute every step, `4`/`6` steps keep their distilled-model constants, and `5`/`7` steps cache only the single middle step (`[1, 1, 0, 1, 1]` and `[1, 1, 0, 1, 1, 1, 1]`), so the first and last steps always compute.
+
+```python
+from cache_dit import DBCacheConfig
+
+cache_dit.enable_cache(
+  pipe_or_adapter,
+  cache_config=DBCacheConfig(
+    num_inference_steps=28,
+    # Same masks as --cache-config 'DBCache,mask_policy=fast'.
+    steps_computation_mask_policy="fast",
+    steps_computation_policy="dynamic",
+  ),
+)
+```
 
 
 ```python

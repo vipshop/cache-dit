@@ -451,14 +451,22 @@ def main() -> None:
         save_quantized_component,
       )
 
+      comp_dir = component_checkpoint_dir(test_root, "transformer",
+                                          world_size if world_size > 1 else 1,
+                                          rank if world_size > 1 else 0)
+      if os.environ.get("TAMPER_AUTO_PRECISION") == "1":
+        tampered_path = comp_dir / "component_manifest.json"
+        tampered = json.loads(tampered_path.read_text())
+        layer = tampered["auto_precision"]["candidate_layers"][0]
+        shape = list(tampered["auto_precision"]["layer_metadata"][layer]["weight_shape"])
+        shape[0] += 1
+        tampered["auto_precision"]["layer_metadata"][layer]["weight_shape"] = shape
+        tampered_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
       stream_components = load_quantized_pipeline_components(test_root,
                                                              tp_size=max(world_size, 1),
                                                              tp_rank=rank)
       loaded = stream_components["transformer"]
       result["loaded_class"] = type(loaded).__name__
-      comp_dir = component_checkpoint_dir(test_root, "transformer",
-                                          world_size if world_size > 1 else 1,
-                                          rank if world_size > 1 else 0)
       stream_manifest = json.loads((comp_dir / "component_manifest.json").read_text())
       plan = stream_manifest.get("tp_plan")
       if world_size > 1 and plan is not None:

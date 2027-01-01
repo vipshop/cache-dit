@@ -9,6 +9,7 @@ One Model Series may contain many pipelines. cache-dit applies optimizations at 
 
 |📚Models: `🤗70+`|Hybrid Cache|Context Parallel|Tensor Parallel|
 |:---|:---:|:---:|:---:|
+|Ideogram-4.6-dev|✅|✅|✅|
 |Kandinsky-S2V-1.0|✅|✅|✅|
 |Pika H3 Flex (T2VA)|✖️|✅|✅|
 |Pika H3 Flex (FL2VA)|✖️|✅|✅|
@@ -24,7 +25,7 @@ One Model Series may contain many pipelines. cache-dit applies optimizations at 
 |SANA-Video-2.0-5B (T2V/TI2V)|✅|✅|✅|
 |SANA-Video-2B-480p (T2V/I2V)|✅|✅|✅|
 |SANA-WM-I2V|✅|✖️|✅|
-|FLUX.2-Klein-9b-kv|✖️|✖️|✅|
+|FLUX.2-Klein-9b-kv|✅|✖️|✅|
 |FLUX.2-Klein-4B|✅|✅|✅|
 |FLUX.2-Klein-base-4B|✅|✅|✅|
 |FLUX.2-Klein-9B|✅|✅|✅|
@@ -34,7 +35,7 @@ One Model Series may contain many pipelines. cache-dit applies optimizations at 
 |Helios-Distilled|✅|✅|✅|  
 |FireRed-Image-Edit-1.0|✅|✅|✅|  
 |FireRed-Image-Edit-1.1|✅|✅|✅|  
-|GLM-Image-T2I|✅|✖️|✅|
+|GLM-Image-T2I|✅|✅|✅|
 |GLM-Image-I2I|✅|✖️|✅|
 |Z-Image|✅|✅|✅|
 |Ming-Image-0.1-Design|✅|✅|✅|
@@ -85,6 +86,7 @@ One Model Series may contain many pipelines. cache-dit applies optimizations at 
 |Wan-Animate-2|✅|✅|✅|
 |Wan-Animate-2-Distilled|✅|✅|✅|
 |Wan-2.2-T2V|✅|✅|✅|
+|Wan-2.2-TI2V-5B|✅|✅|✅|
 |Wan-2.2-I2V|✅|✅|✅|
 |Wan-2.2-S2V|✅|✅|✅|
 |Wan-2.2-VACE-Fun|✅|✅|✅|
@@ -146,6 +148,7 @@ One Model Series may contain many pipelines. cache-dit applies optimizations at 
 
 |📚Models: `🤗70+`|Text Encoder Parallel|AutoEncoder(VAE) Parallel|
 |:---|:---:|:---:|
+|Ideogram-4.6-dev|✅|✅|
 |Pika H3 Flex (T2VA)|✅|✅|
 |Pika H3 Flex (FL2VA)|✅|✅|
 |Pika H3 Flex (REF2VA)|✅|✅|
@@ -208,6 +211,7 @@ One Model Series may contain many pipelines. cache-dit applies optimizations at 
 |Wan-Animate-2|✅|✅|
 |Wan-Animate-2-Distilled|✅|✅|
 |Wan-2.2-T2V|✅|✅|
+|Wan-2.2-TI2V-5B|✅|✅|
 |Wan-2.2-I2V|✅|✅|
 |Wan-2.2-VACE-Fun|✅|✅|
 |Wan-2.1-T2V|✅|✅|
@@ -232,6 +236,7 @@ One Model Series may contain many pipelines. cache-dit applies optimizations at 
 |ChronoEdit-14B|✅|✅|
 |Kandinsky-5.0-T2V-Lite|✅|✅|
 |Kandinsky-6.0-T2VA|✅|✅|
+|Kandinsky-S2V-1.0|✅|✅|
 |SANA-WM-I2V|✅|✅|
 |SANA-Video-2B-480p|✅|✅|
 |NucleusMoE-Image|✅|✅|

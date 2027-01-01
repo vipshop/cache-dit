@@ -171,6 +171,19 @@ Special control/KV-writing/STG passes compute fully by contract, so check cache-
 forced-compute counters instead of assuming every request is accelerated. See
 [Per-block cache v2](./CACHE_API_V2.md) for model-family semantics and limits.
 
+`scm` / `mask_policy` expands to a steps mask of length `steps`; every schedule with 1 or more
+steps is supported: `1`-`3` steps compute every step, `4`/`6` steps keep their distilled-model
+constants, and `5`/`7` steps cache only the single middle step (`[1, 1, 0, 1, 1]` and
+`[1, 1, 0, 1, 1, 1, 1]`), so the first and last steps always compute. The same policy is available
+from Python and YAML as `DBCacheConfig(steps_computation_mask_policy=...)`; on the CLI the key name
+is still `mask_policy` (or its short alias `scm`), not `steps_computation_mask_policy`.
+Changing the policy or `num_inference_steps` on a config whose mask was derived from the policy
+regenerates the mask, including on the framework's own `enable_cache` / `refresh_context` /
+`ParamsModifier` paths; an explicitly passed `steps_computation_mask` always wins. Derivation is
+tracked by an internal non-field marker, so a caller that rebuilds the config itself with
+`dataclasses.replace()` outside the framework loses the marker and its mask is then treated as
+explicit.
+
 #### Automatic adaptation
 
 `auto=true` makes cache-dit adapt the model itself: the first inference probes the transformer,
@@ -280,15 +293,49 @@ The `SVDQ,rank=N` shorthand is CLI-only; in launch YAML write the full `quant_ty
 | `backend` | Quantization backend | `auto`, `torchao`, `cache_dit`; default `auto` |
 | `regional_quantize` | Quantize only repeated regions | Boolean; default True |
 | `per_tensor_fallback` | Fall back unsupported DTensor TP layers to FP8 per-tensor (legacy PyTorch DTensor TP path; native zero-DTensor TP quantizes all local layers directly) | Boolean; default True |
-| `exclude_layers` | Substrings appended to the built-in exclusion list | `+`-separated strings; default built-ins `embedder`, `embed`, `modulation`, `mod` |
+| `exclude_layers` | Substrings appended to the built-in exclusion list; omit to keep the defaults, pass an empty value (`exclude_layers=`) for no user-level exclusions | `+`-separated strings; default built-ins `embedder`, `embed`, `modulation`, `mod` |
 | `text`, `text_encoder` | Quantize the primary text encoder | Boolean, or a text-encoder type; default absent (no TE quantization) |
 | `verbose` | Per-layer quantization logging | Boolean; default False |
 | `fp8_fused_mlp` | Fuse native FP8 MLP epilogues | Boolean; default False; requires `backend=cache_dit` and an FP8 `quant_type`; under TP only supported by the explicit native zero-DTensor runtime (`tp_overlap=true` / `tp_sequence_parallel=true`) |
 | `fp4_fused_mlp` | Fuse native NVFP4 MLP epilogues | Boolean; default False; requires `backend=cache_dit` and `quant_type=nvfp4` |
 | `mxfp4_quantize_device` | Device for one-time MXFP4 packing | `auto`, `cpu`, `cuda`; default `auto` |
 | `precision_plan` | Per-pattern quant type overrides; applies even when `regional_quantize=false` | `pattern1:type1+pattern2:type2` (or a YAML mapping); types from `float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`, `nvfp4`, `nvfp4_weight_only`, `int8_per_row`, `int8_per_tensor`, `int8_weight_only`, `int4_weight_only` (and aliases such as `float8`, `fp8`); `bf16` is rejected (use `exclude_layers`); default None |
+| `auto_precision` | Automatic mixed-precision planner (native FP8/NVFP4 only; CLI/YAML support `policy=fixed_role` and `policy=replay` only); mutually exclusive with `precision_plan` and `observer` | `+`-separated `key=value`: `policy=fixed_role\|replay` (`replay` is implied by `plan_path`), `high_quant_type=bf16\|float8_per_row\|float8_per_tensor\|float8_per_block\|float8_weight_only\|nvfp4\|nvfp4_weight_only`, `budget_ratio=0.2`, `budget_scope=eligible\|total`, `plan_path=<file>`; `enabled=false` may appear alone; needs an explicit `quant_type` in the same group, `backend=cache_dit` and a native FP8/NVFP4 type; `policy=observer`, `policy=gradient`, `calibration_fn`, `allocator`, `score_aggregation` and gradient-only keys are Python-only; a path containing `,` or `+` must use a launch YAML mapping; default None |
 | `fp4_kwargs` | Offline native NVFP4 weight-packing options | `key=value` pairs (`+`-separated); `weight_scale_search=rtn\|4o6` (default `rtn`); only valid with `backend=cache_dit` and a native NVFP4 type |
 | `observer` | Per-layer accuracy observer options | `true` / `false`, or `+`-separated `key=value` with keys `enabled`, `json_path`, `max_steps`, `keep_refs_on_gpu` (e.g. `observer=enabled=true+json_path=./obs.json+max_steps=4`); default None |
+
+A non-empty `exclude_layers` is additive: the built-in defaults stay ahead of the entered patterns.
+Omitting the key keeps those defaults, while an explicit empty value (`exclude_layers=` on the CLI,
+`exclude_layers: []` in YAML) selects the empty set and requests no user-level exclusions. The same
+normalization is used by the generate/serve CLI arguments and by `LaunchConfig.cache_kwargs()`, so
+one launch YAML produces the same exclusion list on both paths. When `auto_precision` replays a plan
+(`policy=replay`, or `plan_path=...` without a policy) and `exclude_layers` is omitted, the exact
+patterns recorded in the plan report are inherited without the additive default merge; an explicit
+`exclude_layers` (including an explicit empty value) is still validated against the plan and a
+mismatch fails before quantization. Model-specific CLI exclusions (MiniMax-H3, MiniMax-H3-Image,
+P-Image-OSS, FastH3, Pika-H3-Flex, plus the MiniMax-H3 convert path) run after option parsing and
+keep their protection patterns, so `exclude_layers=` does not strip those model defaults.
+
+```bash
+# Fixed-role plan: late-block groups go to high precision under the parameter budget.
+cache-dit-generate flux --quantize-config \
+  'nvfp4,cache_dit,auto_precision=policy=fixed_role+high_quant_type=float8_per_row+budget_ratio=0.1'
+
+# Replay an exported exact plan; omit exclude_layers to inherit the plan report's exact list.
+cache-dit-generate flux --quantize-config \
+  'nvfp4,cache_dit,auto_precision=policy=replay+plan_path=auto_precision.json'
+```
+
+`auto_precision` requires `backend=cache_dit`, a native FP8/NVFP4 `quant_type`, and an explicit
+`quant_type` in the same `--quantize-config` group (only `auto_precision=enabled=false` may stand
+alone). `policy=observer` and `policy=gradient` need a Python `calibration_fn`; `calibration_fn`,
+`allocator`, `score_aggregation` and the gradient-only keys are Python-only. A `plan_path`
+containing `,` or `+` cannot be written in the `--quantize-config` string, so put it in a launch
+YAML mapping (`quantize.auto_precision.plan_path`). Omitting `exclude_layers` on a replay inherits
+the plan's recorded list; an explicit `exclude_layers` (including an explicit empty value) must
+match it. Replay also checks the plan's structural identity (`model.class` plus the candidate
+fingerprint over layer geometry/support): a sibling denoiser with the same class and geometry can
+reuse a plan, while a different class or geometry is rejected.
 
 `--svdq-config` requires an `svdq_*` transformer type:
 
@@ -516,6 +563,13 @@ locally disables Inductor coordinate-descent tuning.
 Legacy `cache_config` / `parallelism_config` / `quantize_config` sections are rejected. The Python
 `cache_dit.load_configs()` schema is separate and is not accepted by `--launch-config`.
 
+A relative `quantize.auto_precision.plan_path` is resolved from the current working directory
+first; when that file does not exist there but does exist next to the launch YAML, the path is
+rewritten to the sibling file (absolute paths, in-memory mappings, and paths resolvable from the
+working directory are never rewritten). A `plan_path` containing `,` or `+` cannot be written in
+the `--quantize-config` string, so pass it through the launch YAML mapping instead
+(`quantize.auto_precision.plan_path`).
+
 ## `cache_dit.serve`
 
 ```bash
@@ -537,6 +591,10 @@ workers, warmup, and SVDQ few-shot materialization complete before the HTTP list
 | `--api-key` | Optional bearer token; `/health` remains public | String; default `$CACHE_DIT_API_KEY` |
 | `--max-image-mb` | Maximum upload size per image | Integer MiB; default `20` |
 | `--public-url` | URL prefix used behind a reverse proxy | URL; default request base URL |
+| `--max-queue-depth` | Maximum active (queued or running) video jobs; extra create requests return HTTP 429 | Positive integer; default None (unlimited) |
+| `--request-timeout` | Maximum wait for the single execution slot (queue wait, not total generation time); timed-out waiters return HTTP 504 | Positive seconds; default None (wait indefinitely) |
+| `--shutdown-grace-timeout` | Seconds to wait for running video jobs during shutdown before cancelling them | Non-negative seconds; default `5.0` |
+| `--max-history` | Completed/failed video jobs and generated image records kept before the oldest are evicted | Positive integer; default `256` |
 | `--executor` | Execution backend; the local server currently supports Ray only | `ray`; default `ray` |
 | `--ray-address` | Existing Ray cluster address | Address string; default None |
 | `--ray-runtime-env` | JSON object forwarded to `ray.init` | JSON object; default None |
@@ -606,13 +664,22 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev \
 | `--device` | Device used for quantization | Any torch device string; default `cuda` |
 | `--parallel-config` | Bake a tensor-parallel layout into the checkpoint | `tp=N`; CP/VAE/text-encoder degrees are runtime-only and rejected |
 | `--launcher` | How TP workers start when the command is not under torchrun | `auto`, `local`; default `auto` |
-| `--svdq-config` | SVDQ algorithm options | `k=v,k=v`; default None |
+| `--svdq-config` | SVDQ algorithm options | `k=v,k=v`; for `--streaming` SVDQ PTQ pass `calibration_spans_path=<dir>`; default None |
+| `--streaming` | Bounded-memory streaming conversion with journals | Flag; default False; requires `--save-dir` equal to `MODEL_DIR` and `--torch-dtype bfloat16` |
+| `--resume` | Resume an interrupted streaming conversion after journal/digest checks | Flag; requires `--streaming`; default False |
 | `--verbose` | Print detailed quantization information | Flag; default False |
 
 `--model-path` and `--quant-type` are deprecated aliases for positional `MODEL_DIR` and
-`--quantize-config`. The converter supports six TorchAO FP8/NVFP4 types, native FP8/NVFP4, and SVDQ
-`_dq` types. TorchAO INT8/INT4, MXFP4, SVDQ PTQ, and SVDQ few-shot are not accepted by this offline
-workflow. SVDQ FP8, W4A8, W1A4, W2A4, and W3A4 require `--torch-dtype bfloat16`.
+`--quantize-config`. Without `--streaming`, the converter supports six TorchAO FP8/NVFP4 types,
+native FP8/NVFP4, and SVDQ `_dq` types. With `--streaming`, SVDQ PTQ for all canonical PTQ families is
+also accepted when `--svdq-config 'calibration_spans_path=<dir>'` names a compatible sidecar from
+`build_svdq_calibration_spans` (`tp_path="none"` for `tp=1`, `tp_path="native"` matching
+`--parallel-config 'tp=N'` for `N>1`; `tp_path="legacy"` never streams). Non-streaming SVDQ PTQ,
+sidecar-less streaming PTQ, TorchAO INT8/INT4, MXFP4, and SVDQ few-shot are rejected cleanly (exit 2).
+`generate` and `serve` also reject SVDQ PTQ quant types fail-fast before model load; use
+`cache-dit-convert --streaming` with a sidecar instead. Loaded streaming PTQ checkpoints are
+self-contained and run without the sidecar directory. SVDQ FP8, W4A8, W1A4, W2A4, and W3A4 require
+`--torch-dtype bfloat16`.
 
 With a different `--save-dir`, the converter checks disk space and copies the complete `MODEL_DIR`
 before quantization. It verifies every copied source file byte-for-byte, removes the copied float

@@ -33,6 +33,7 @@ serving = [
     "uvicorn>=0.28.0",
     "python-multipart>=0.0.9",
     "pydantic>=2",
+    "httpx>=0.23.0",
     "av",
     "imageio",
     "imageio-ffmpeg",

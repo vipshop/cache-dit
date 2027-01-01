@@ -1,7 +1,7 @@
 import logging
 import re
 import threading
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
@@ -3613,6 +3613,196 @@ def test_v2_suspension_depth_underflow_raises_runtime_error():
     assert local.depth == -1
   finally:
     cache_dit.disable_cache(adapter)
+
+
+def _install_no_fn_blocks_override(manager, spy=None):
+  """Replicate xDiT PipeFusion's instance-level `manager.Fn_compute_blocks` override."""
+
+  @torch.compiler.disable
+  def no_fn_blocks(self):
+    if spy is not None:
+      spy["calls"] += 1
+    return 0
+
+  manager.Fn_compute_blocks = MethodType(no_fn_blocks, manager)
+  return manager
+
+
+def test_v2_rejects_downstream_instance_fn_compute_blocks_override():
+  """XDiT PipeFusion overrides `manager.Fn_compute_blocks` after `enable_cache`; v2 fails closed."""
+
+  pattern = ForwardPattern.Pattern_3
+  transformer = _ToyTransformer(pattern)
+  adapter = _adapter(transformer, pattern)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  manager = transformer._context_manager
+  assert "Fn_compute_blocks" not in vars(manager)
+  _install_no_fn_blocks_override(manager)
+  assert "Fn_compute_blocks" in vars(manager)
+  try:
+    try:
+      transformer(**_inputs(pattern))
+    except ValueError as error:
+      message = str(error)
+      assert "Fn_compute_blocks" in message
+      assert "v2" in message
+      assert "v1" in message
+      assert "mode='v1'" in message
+    else:
+      # The old behavior is the silent mismatch: the override returns 0 (xDiT logs F0) but v2
+      # keeps dispatching the Fn block from `cache_config.Fn_compute_blocks`.
+      transformer(**_inputs(pattern))
+      raise AssertionError(
+        "cache v2 silently accepted the Fn_compute_blocks override: "
+        f"block compute calls={[b.compute_calls for b in transformer.transformer_blocks]}, "
+        f"cached steps={_cached_steps(transformer)}")
+    with pytest.raises(ValueError, match="Fn_compute_blocks"):
+      transformer(**_inputs(pattern))
+    assert [block.compute_calls for block in transformer.transformer_blocks] == [0, 0, 0, 0]
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_fn_override_guard_fires_before_any_block_dispatch():
+  """The guard raises before any block executes and keeps failing closed on retry."""
+
+  pattern = ForwardPattern.Pattern_3
+  transformer = _ToyTransformer(pattern)
+  adapter = _adapter(transformer, pattern)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  _install_no_fn_blocks_override(transformer._context_manager)
+  try:
+    for _ in range(2):
+      with pytest.raises(ValueError, match="mode='v1'"):
+        transformer(**_inputs(pattern))
+    assert [block.compute_calls for block in transformer.transformer_blocks] == [0, 0, 0, 0]
+    assert _cached_steps(transformer) == []
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("static_mask", [False, True])
+def test_v1_instance_fn_compute_blocks_override_still_works(static_mask):
+  """The v1 private `Fn_compute_blocks()` contract keeps honoring downstream overrides."""
+
+  pattern = ForwardPattern.Pattern_3
+  transformer = _ToyTransformer(pattern)
+  adapter = _adapter(transformer, pattern)
+  config = _config("v1")
+  if static_mask:
+    config.steps_computation_policy = "static"
+    config.steps_computation_mask = [1, 1, 0, 1]
+  cache_dit.enable_cache(adapter, cache_config=config)
+  manager = transformer._context_manager
+  spy = {"calls": 0}
+  _install_no_fn_blocks_override(manager, spy)
+  try:
+    outputs = [transformer(**_inputs(pattern)) for _ in range(4)]
+    assert spy["calls"] > 0
+    assert all(bool(torch.isfinite(output).all()) for output in outputs)
+    assert tuple(outputs[-1].shape) == (1, 6, 4)
+    calls = [block.compute_calls for block in transformer.transformer_blocks]
+    if static_mask:
+      # Mask steps 0, 1 and 3 compute every block; cached step 2 skips every block because the
+      # override makes Fn=0 (xDiT PipeFusion static stage reuse).
+      assert calls == [3, 3, 3, 3]
+      assert _cached_steps(transformer) == [2]
+    else:
+      # Only the warmup step computes; cached steps skip the Fn prefix thanks to the override.
+      assert calls == [1, 1, 1, 1]
+      assert _cached_steps(transformer) == [1, 2, 3]
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_normal_without_override_keeps_hits_and_block_counts():
+  """A normal v2 install never trips the guard and keeps its block schedule and cache hits."""
+
+  pattern = ForwardPattern.Pattern_3
+  transformer = _ToyTransformer(pattern)
+  adapter = _adapter(transformer, pattern)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  assert "Fn_compute_blocks" not in vars(transformer._context_manager)
+  try:
+    for _ in range(4):
+      assert bool(torch.isfinite(transformer(**_inputs(pattern))).all())
+    assert [block.compute_calls for block in transformer.transformer_blocks] == [4, 1, 1, 1]
+    assert _cached_steps(transformer) == [1, 2, 3]
+    coordinator = _coordinator(transformer)
+    assert coordinator.total_apply_cache_calls == 3
+    assert coordinator.total_compute_calls < coordinator.total_dispatch_calls
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_normal_without_override_zero_cache_is_bit_exact():
+  pattern = ForwardPattern.Pattern_3
+  stock = _ToyTransformer(pattern)
+  cached = _ToyTransformer(pattern)
+  cached_adapter = _adapter(cached, pattern)
+  cache_dit.enable_cache(cached_adapter, cache_config=_config("v2", max_cached_steps=0))
+  try:
+    for step in range(3):
+      inputs = _inputs(pattern, scale=1.0 + 0.1 * step)
+      assert torch.equal(cached(**inputs), stock(**inputs))
+    assert _cached_steps(cached) == []
+    assert [block.compute_calls for block in cached.transformer_blocks] == [3, 3, 3, 3]
+  finally:
+    cache_dit.disable_cache(cached_adapter)
+
+
+def test_v2_fn_override_guard_keeps_compile_paths_working(_clean_dynamo):
+  """The per-pass guard stays outside compiled block graphs and still fires after compile."""
+
+  pattern = ForwardPattern.Pattern_3
+  reference = _CompileProbeTransformer(pattern, block_cls=_CompiledReferenceBlock)
+  compiled = _CompileProbeTransformer(pattern)
+  reference_adapter = _adapter(reference, pattern)
+  compiled_adapter = _adapter(compiled, pattern)
+  config = _compile_probe_config(max_continuous_cached_steps=1)
+  cache_dit.enable_cache(reference_adapter,
+                         cache_config=_compile_probe_config(max_continuous_cached_steps=1))
+  cache_dit.enable_cache(compiled_adapter, cache_config=config)
+  _compile_probe_blocks(compiled)
+  try:
+    with torch._dynamo.config.patch(recompile_limit=8):
+      for step in range(4):
+        scale = 1.0 + 0.1 * step
+        assert torch.equal(compiled(**_inputs(pattern, scale)),
+                           reference(**_inputs(pattern, scale)))
+    coordinator = _coordinator(compiled)
+    assert coordinator.total_apply_cache_calls >= 1
+    assert coordinator.total_compute_calls < coordinator.total_dispatch_calls
+    _install_no_fn_blocks_override(compiled._context_manager)
+    with pytest.raises(ValueError, match="mode='v1'"):
+      compiled(**_inputs(pattern))
+  finally:
+    cache_dit.disable_cache(reference_adapter)
+    cache_dit.disable_cache(compiled_adapter)
+
+
+def test_v2_fn_override_guard_whole_module_compile(_clean_dynamo):
+  """Whole-module compile keeps caching and the guard still runs in the Python pre-forward hook."""
+
+  pattern = ForwardPattern.Pattern_3
+  eager = _ToyTransformer(pattern)
+  compiled = _ToyTransformer(pattern)
+  eager_adapter = _adapter(eager, pattern)
+  compiled_adapter = _adapter(compiled, pattern)
+  cache_dit.enable_cache(eager_adapter, cache_config=_config("v2"))
+  cache_dit.enable_cache(compiled_adapter, cache_config=_config("v2"))
+  compiled_call = torch.compile(compiled, backend="eager", fullgraph=False)
+  try:
+    for _ in range(3):
+      expected = eager(**_inputs(pattern))
+      assert torch.equal(compiled_call(**_inputs(pattern)), expected)
+    assert _coordinator(compiled).total_apply_cache_calls == 2
+    _install_no_fn_blocks_override(compiled._context_manager)
+    with pytest.raises(ValueError, match="mode='v1'"):
+      compiled_call(**_inputs(pattern))
+  finally:
+    cache_dit.disable_cache(eager_adapter)
+    cache_dit.disable_cache(compiled_adapter)
 
 
 def test_v2_late_stack2_finish_error_rolls_back_stack1_atomically():

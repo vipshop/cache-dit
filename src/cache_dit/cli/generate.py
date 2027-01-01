@@ -1,5 +1,6 @@
 import os
 import sys
+from ..envs import env_bool
 from ..logger import (
   init_logger,
   suppress_torch_compile_loggers,
@@ -14,10 +15,11 @@ loggers_suppress_env = os.environ.get(
   "CACHE_DIT_ENABLE_LOGGERS_SUPPRESS",
   None,
 )
-if loggers_suppress_env is None or bool(int(loggers_suppress_env)):
+if loggers_suppress_env is None or env_bool("CACHE_DIT_ENABLE_LOGGERS_SUPPRESS"):
   globally_suppress_loggers()
   suppress_torch_compile_loggers()
 
+from .quantize import SvdqPtqCliQuantizationError
 from .utils import get_base_args, maybe_postprocess_args
 from .registers import ModelRegistry, TaskType  # noqa: F403, F401
 
@@ -148,7 +150,10 @@ def get_model_args():
   parser = get_base_args(parse=False)
   add_selector_args(parser)
   args = parser.parse_args()
-  return maybe_postprocess_args(resolve_selector(parser, args))
+  try:
+    return maybe_postprocess_args(resolve_selector(parser, args))
+  except SvdqPtqCliQuantizationError as exc:
+    parser.error(str(exc))
 
 
 def entrypoint():

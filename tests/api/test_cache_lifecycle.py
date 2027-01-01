@@ -15,6 +15,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import types
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -3811,3 +3813,602 @@ def test_find_match_blocks_all_empty_modulelists_raises_readable_value_error():
   assert str(excinfo.value).endswith("Empty ModuleList attributes were ignored: blocks.")
   warn_msgs = [r.getMessage() for r in records]
   assert warn_msgs == ["Ignoring empty ModuleList attributes during block matching: blocks."]
+
+
+# R14: Ray wrapper teardown restores local state when actor shutdown fails.
+
+
+class _RayTeardownSource:
+  """Stand-in for the main-process transformer, recording `.to(device)` restores."""
+
+  def __init__(self):
+    self.moves = []
+
+  def to(self, device):
+    self.moves.append(device)
+    return self
+
+
+class _RayTeardownPipe:
+  """Minimal callable whose class `enable_ray_pipeline_parallelism` swaps."""
+
+  def __call__(self, value):
+    return ("original", value)
+
+
+class _RayShutdownActor:
+  """Fake Ray actor whose `shutdown.remote()` returns a reference token."""
+
+  def __init__(self, name):
+    self.name = name
+    self.shutdown_remote_calls = 0
+    self.shutdown = SimpleNamespace(remote=self._shutdown_remote)
+
+  def _shutdown_remote(self):
+    self.shutdown_remote_calls += 1
+    return f"ref:{self.name}"
+
+
+def _ray_parallel_config():
+  from cache_dit import ParallelismConfig
+
+  return ParallelismConfig(ulysses_size=2, use_ray=True)
+
+
+@pytest.fixture
+def ray_engine_module(monkeypatch):
+  """Import `cache_dit.ray.engine` without requiring the optional `ray` package.
+
+  Real Ray is detected by its `ray.get` attribute: with `tests/` on `sys.path` (`python -m
+  pytest`), the `tests/ray` namespace package can be imported as a top-level `ray` module even
+  though it is not the Ray library. New fake-Ray tests must stay at the end of this file because
+  the imported `cache_dit.ray.*` modules keep the fake bindings for the rest of the process (CI
+  runs one test file per process).
+  """
+
+  try:
+    imported_ray = importlib.import_module("ray")
+  except ImportError:
+    imported_ray = None
+  if imported_ray is None or not hasattr(imported_ray, "get"):
+    monkeypatch.setitem(sys.modules, "ray", types.ModuleType("ray"))
+  from cache_dit.ray import engine as ray_engine
+
+  return ray_engine
+
+
+@pytest.fixture
+def fake_ray_engines(ray_engine_module, monkeypatch):
+  """Swap the engine classes so wrapper enable/disable never starts a Ray cluster."""
+
+  state = {"fail_shutdown": True, "created": []}
+
+  class _FakeEngine:
+
+    def __init__(self, *args, **kwargs):
+      self.world_size = 2
+      self.shutdown_calls = 0
+      state["created"].append(self)
+
+    def shutdown(self):
+      self.shutdown_calls += 1
+      if state["fail_shutdown"]:
+        raise RuntimeError("RayActorError: worker died (OOM)")
+
+  monkeypatch.setattr(ray_engine_module, "RayParallelEngine", _FakeEngine)
+  monkeypatch.setattr(ray_engine_module, "RayPipelineEngine", _FakeEngine)
+  return state
+
+
+def _ray_parallel_engine_stub(ray_engine_module, *, actors, timeout=None, auto_shutdown=True):
+  engine = object.__new__(ray_engine_module.RayParallelEngine)
+  engine._actors = list(actors)
+  engine.parallelism_config = SimpleNamespace(ray_shutdown_timeout_s=timeout,
+                                              ray_auto_shutdown=auto_shutdown)
+  engine._ray_initialized_by_engine = True
+  engine._source_transformer = None
+  engine._source_device = None
+  engine._transfer_dir = None
+  return engine
+
+
+def test_ray_module_disable_restores_the_transformer_after_engine_shutdown_error(fake_ray_engines):
+  from cache_dit.ray import wrapper
+
+  transformer = _transformer()
+  hidden_states = torch.ones(1, 4, 8)
+  encoder_hidden_states = torch.ones(1, 4, 8)
+  with torch.no_grad():
+    expected = transformer(hidden_states=hidden_states,
+                           encoder_hidden_states=encoder_hidden_states,
+                           return_dict=False)
+  original_forward = transformer.forward
+  original_to = transformer.to
+  config = _ray_parallel_config()
+
+  assert wrapper.enable_ray_module_parallelism(transformer, config) is transformer
+  assert getattr(transformer, "_cache_dit_ray_enabled", False)
+  engine = fake_ray_engines["created"][-1]
+  assert transformer._cache_dit_ray_engine is engine
+
+  with _capture_logger_records(wrapper.logger) as records:
+    wrapper.disable_ray_module_parallelism(transformer)
+
+  assert engine.shutdown_calls == 1
+  messages = [r.getMessage() for r in records]
+  assert any("worker died (OOM)" in message for message in messages), messages
+  # A failed engine shutdown must not leak any wrapper state or the proxied methods.
+  assert not hasattr(transformer, "_cache_dit_ray_enabled")
+  assert not hasattr(transformer, "_cache_dit_ray_engine")
+  assert not hasattr(transformer, "_cache_dit_ray_original_forward")
+  assert not hasattr(transformer, "_cache_dit_ray_original_to")
+  assert transformer.forward == original_forward
+  assert transformer.to == original_to
+  with torch.no_grad():
+    restored = transformer(hidden_states=hidden_states,
+                           encoder_hidden_states=encoder_hidden_states,
+                           return_dict=False)
+  assert torch.equal(restored, expected)
+
+  # The restored transformer must be enable-able again instead of being skipped.
+  with _capture_logger_records(wrapper.logger) as records:
+    wrapper.enable_ray_module_parallelism(transformer, config)
+  assert [m for m in (r.getMessage() for r in records) if "already enabled" in m] == []
+  assert len(fake_ray_engines["created"]) == 2
+  assert transformer._cache_dit_ray_engine is fake_ray_engines["created"][-1]
+  assert getattr(transformer, "_cache_dit_ray_enabled", False)
+  wrapper.disable_ray_module_parallelism(transformer)
+  assert not hasattr(transformer, "_cache_dit_ray_enabled")
+
+
+def test_ray_pipeline_disable_restores_the_class_after_engine_shutdown_error(fake_ray_engines):
+  from cache_dit.ray import wrapper
+
+  pipe = _RayTeardownPipe()
+  original_class = pipe.__class__
+  config = _ray_parallel_config()
+  wrapper.enable_ray_pipeline_parallelism(pipe, config)
+  engine = fake_ray_engines["created"][-1]
+  assert pipe.__class__ is not original_class
+  assert getattr(pipe, "_cache_dit_ray_pipeline_enabled", False)
+  assert pipe._cache_dit_ray_pipeline_engine is engine
+
+  with _capture_logger_records(wrapper.logger) as records:
+    wrapper.disable_ray_pipeline_parallelism(pipe)
+
+  assert engine.shutdown_calls == 1
+  assert any("worker died (OOM)" in r.getMessage() for r in records)
+  assert pipe.__class__ is original_class
+  assert not hasattr(pipe, "_cache_dit_ray_pipeline_enabled")
+  assert not hasattr(pipe, "_cache_dit_ray_pipeline_engine")
+  assert not hasattr(pipe, "_cache_dit_ray_pipeline_original_class")
+  assert pipe("x") == ("original", "x")
+
+  with _capture_logger_records(wrapper.logger) as records:
+    wrapper.enable_ray_pipeline_parallelism(pipe, config)
+  assert [m for m in (r.getMessage() for r in records) if "already enabled" in m] == []
+  assert pipe.__class__ is not original_class
+  assert len(fake_ray_engines["created"]) == 2
+  wrapper.disable_ray_pipeline_parallelism(pipe)
+  assert pipe.__class__ is original_class
+
+
+def test_ray_disable_normal_shutdown_keeps_a_quiet_and_idempotent_restore(fake_ray_engines):
+  from cache_dit.ray import wrapper
+
+  fake_ray_engines["fail_shutdown"] = False
+  config = _ray_parallel_config()
+  transformer = _transformer()
+  wrapper.enable_ray_module_parallelism(transformer, config)
+  engine = fake_ray_engines["created"][-1]
+  with _capture_logger_records(wrapper.logger) as records:
+    wrapper.disable_ray_module_parallelism(transformer)
+  assert engine.shutdown_calls == 1
+  assert [r for r in records if r.levelno >= logging.WARNING] == []
+  assert not _cache_dit_attributes(transformer)
+  wrapper.disable_ray_module_parallelism(transformer)
+  assert engine.shutdown_calls == 1
+
+  pipe = _RayTeardownPipe()
+  original_class = pipe.__class__
+  wrapper.enable_ray_pipeline_parallelism(pipe, config)
+  pipe_engine = fake_ray_engines["created"][-1]
+  with _capture_logger_records(wrapper.logger) as records:
+    wrapper.disable_ray_pipeline_parallelism(pipe)
+  assert pipe_engine.shutdown_calls == 1
+  assert pipe.__class__ is original_class
+  assert [r for r in records if r.levelno >= logging.WARNING] == []
+  wrapper.disable_ray_pipeline_parallelism(pipe)
+  assert pipe_engine.shutdown_calls == 1
+
+
+def test_ray_parallel_engine_shutdown_cleans_up_after_actor_error(ray_engine_module, monkeypatch):
+  killed = []
+  shutdown = mock.Mock()
+  get = mock.Mock(side_effect=RuntimeError("RayActorError: worker died (OOM)"))
+  fake_ray = SimpleNamespace(get=get, kill=killed.append, shutdown=shutdown)
+  monkeypatch.setattr(ray_engine_module, "ray", fake_ray)
+  monkeypatch.setattr(ray_engine_module, "maybe_empty_cache", lambda: None)
+  actors = [_RayShutdownActor("rank0"), _RayShutdownActor("rank1")]
+  source = _RayTeardownSource()
+  engine = _ray_parallel_engine_stub(ray_engine_module, actors=actors, timeout=None)
+  engine._source_transformer = source
+  engine._source_device = torch.device("cuda", 0)
+
+  with pytest.raises(RuntimeError, match="worker died"):
+    engine.shutdown()
+
+  # timeout=None keeps the original unbounded wait over every shutdown reference.
+  assert get.call_args.args[0] == ["ref:rank0", "ref:rank1"]
+  assert killed == actors
+  assert engine._actors == []
+  shutdown.assert_called_once_with()
+  assert engine._ray_initialized_by_engine is False
+  assert source.moves == [torch.device("cuda", 0)]
+  assert engine._source_device is None
+
+
+def test_ray_parallel_engine_shutdown_timeout_kills_pending_actors(ray_engine_module, monkeypatch):
+  actors = [_RayShutdownActor("rank0"), _RayShutdownActor("rank1")]
+  killed = []
+  wait = mock.Mock(return_value=(["ref:rank0"], ["ref:rank1"]))
+  get = mock.Mock(return_value=["ok"])
+  fake_ray = SimpleNamespace(get=get, kill=killed.append, wait=wait, shutdown=mock.Mock())
+  monkeypatch.setattr(ray_engine_module, "ray", fake_ray)
+  engine = _ray_parallel_engine_stub(ray_engine_module,
+                                     actors=actors,
+                                     timeout=0.5,
+                                     auto_shutdown=False)
+
+  with _capture_logger_records(ray_engine_module.logger) as records:
+    engine.shutdown()
+
+  wait.assert_called_once_with(["ref:rank0", "ref:rank1"], num_returns=2, timeout=0.5)
+  assert get.call_args.args[0] == ["ref:rank0"]
+  assert killed == actors
+  assert engine._actors == []
+  fake_ray.shutdown.assert_not_called()
+  assert any("Timed out waiting for 1 Ray worker(s) to shutdown" in r.getMessage()
+             for r in records), [r.getMessage() for r in records]
+
+
+def test_ray_parallel_engine_shutdown_success_is_idempotent(ray_engine_module, monkeypatch,
+                                                            tmp_path):
+  actors = [_RayShutdownActor("rank0"), _RayShutdownActor("rank1")]
+  killed = []
+  get = mock.Mock(return_value=["ok", "ok"])
+  shutdown = mock.Mock()
+  fake_ray = SimpleNamespace(get=get, kill=killed.append, shutdown=shutdown)
+  monkeypatch.setattr(ray_engine_module, "ray", fake_ray)
+  monkeypatch.setattr(ray_engine_module, "maybe_empty_cache", lambda: None)
+  source = _RayTeardownSource()
+  transfer_dir = tmp_path / "ray-transfer"
+  transfer_dir.mkdir()
+  (transfer_dir / "transformer.safetensors").write_bytes(b"weights")
+  engine = _ray_parallel_engine_stub(ray_engine_module, actors=actors, timeout=None)
+  engine._source_transformer = source
+  engine._source_device = torch.device("cuda", 1)
+  engine._transfer_dir = transfer_dir
+
+  engine.shutdown()
+
+  assert [actor.shutdown_remote_calls for actor in actors] == [1, 1]
+  assert killed == actors
+  assert engine._actors == []
+  shutdown.assert_called_once_with()
+  assert source.moves == [torch.device("cuda", 1)]
+  assert engine._source_device is None
+  assert not transfer_dir.exists()
+  assert engine._transfer_dir is None
+
+  engine.shutdown()
+  assert len(killed) == 2
+  shutdown.assert_called_once_with()
+  assert source.moves == [torch.device("cuda", 1)]
+
+
+def test_ray_module_disable_restores_to_before_engine_shutdown(ray_engine_module, monkeypatch):
+  """The engine must restore the main-process device through the restored `.to`, not the stub."""
+  from cache_dit.ray import wrapper
+
+  restored_to_calls = []
+
+  class _FakeEngine:
+
+    def __init__(self, transformer, *args, **kwargs):
+      self.transformer = transformer
+      self.world_size = 2
+
+    def shutdown(self):
+      # Mirrors RayParallelEngine.shutdown restoring the main-process transformer device.
+      self.transformer.to(torch.device("cuda", 0))
+      restored_to_calls.append(self.transformer.to)
+
+  monkeypatch.setattr(ray_engine_module, "RayParallelEngine", _FakeEngine)
+  transformer = _transformer()
+  to_calls = []
+
+  def recording_to(self, *args, **kwargs):
+    to_calls.append(args[0] if args else kwargs.get("device"))
+    return self
+
+  transformer.to = types.MethodType(recording_to, transformer)
+  original_to = transformer.to
+  wrapper.enable_ray_module_parallelism(transformer, _ray_parallel_config())
+  assert transformer.to != original_to
+
+  wrapper.disable_ray_module_parallelism(transformer)
+
+  assert to_calls == [torch.device("cuda", 0)]
+  assert restored_to_calls == [original_to]
+  assert transformer.to == original_to
+  assert not hasattr(transformer, "_cache_dit_ray_original_to")
+
+
+def test_ray_parallel_engine_shutdown_cleanup_survives_runtime_shutdown_error(
+    ray_engine_module, monkeypatch, tmp_path):
+  actors = [_RayShutdownActor("rank0"), _RayShutdownActor("rank1")]
+  killed = []
+  get = mock.Mock(return_value=["ok", "ok"])
+  shutdown = mock.Mock(side_effect=RuntimeError("ray.shutdown failed"))
+  fake_ray = SimpleNamespace(get=get, kill=killed.append, shutdown=shutdown)
+  monkeypatch.setattr(ray_engine_module, "ray", fake_ray)
+  monkeypatch.setattr(ray_engine_module, "maybe_empty_cache", lambda: None)
+  source = _RayTeardownSource()
+  transfer_dir = tmp_path / "ray-transfer"
+  transfer_dir.mkdir()
+  (transfer_dir / "transformer.safetensors").write_bytes(b"weights")
+  engine = _ray_parallel_engine_stub(ray_engine_module, actors=actors, timeout=None)
+  engine._source_transformer = source
+  engine._source_device = torch.device("cuda", 0)
+  engine._transfer_dir = transfer_dir
+
+  with _capture_logger_records(ray_engine_module.logger) as records:
+    engine.shutdown()
+
+  shutdown.assert_called_once_with()
+  assert killed == actors
+  assert engine._actors == []
+  assert source.moves == [torch.device("cuda", 0)]
+  assert engine._source_device is None
+  assert not transfer_dir.exists()
+  assert engine._transfer_dir is None
+  assert any(r.exc_info is not None for r in records), [r.getMessage() for r in records]
+
+  # A secondary ray.shutdown failure must not mask the original actor error.
+  fake_ray.get = mock.Mock(side_effect=RuntimeError("RayActorError: worker died (OOM)"))
+  second_source = _RayTeardownSource()
+  second = _ray_parallel_engine_stub(ray_engine_module,
+                                     actors=[_RayShutdownActor("rank0")],
+                                     timeout=None)
+  second._source_transformer = second_source
+  second._source_device = torch.device("cuda", 1)
+  with pytest.raises(RuntimeError, match="worker died"):
+    second.shutdown()
+  assert second_source.moves == [torch.device("cuda", 1)]
+  assert second._source_device is None
+
+
+def _quant_route_module():
+
+  class _QuantRouteModule(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.linear = torch.nn.Linear(2, 2)
+
+    def forward(self, x):
+      return self.linear(x)
+
+  return _QuantRouteModule()
+
+
+def _quant_route_pipe(components):
+  from diffusers import DiffusionPipeline
+
+  class _QuantRoutePipe(DiffusionPipeline):
+
+    def __init__(self):
+      super().__init__()
+      self.register_modules(**components)
+
+  return _QuantRoutePipe()
+
+
+def _patch_quant_route(monkeypatch):
+  import cache_dit.caching.cache_interface as ci_module
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *a, **k: True))
+  calls = []
+
+  def fake_quantize(module, quantize_config=None):
+    calls.append((module, quantize_config))
+    return module
+
+  monkeypatch.setattr(ci_module, "quantize", fake_quantize)
+  return calls
+
+
+def test_quantize_components_missing_rejected_before_any_quantize(monkeypatch):
+  from cache_dit import QuantizeConfig
+
+  calls = _patch_quant_route(monkeypatch)
+  transformer = _quant_route_module()
+  text_encoder = _quant_route_module()
+  pipe = _quant_route_pipe({"transformer": transformer, "text_encoder": text_encoder})
+  config = QuantizeConfig(quant_type="float8_per_row",
+                          components_to_quantize=["transformer", "nonexistent_component_xyz"])
+  with pytest.raises(ValueError) as excinfo:
+    cache_dit.enable_cache(pipe, quantize_config=config)
+  message = str(excinfo.value)
+  assert "nonexistent_component_xyz" in message
+  assert "transformer" in message
+  assert "Available components" in message
+  assert "are not found in the pipeline" in message
+  assert calls == []
+  assert pipe.transformer is transformer
+
+  dict_config = QuantizeConfig(
+    quant_type="float8_per_row",
+    components_to_quantize={
+      "transformer": {},
+      "missing_dict_component": {},
+    },
+  )
+  with pytest.raises(ValueError, match="missing_dict_component"):
+    cache_dit.enable_cache(pipe, quantize_config=dict_config)
+  assert calls == []
+
+
+def test_quantize_components_list_dict_mapping_unchanged(monkeypatch):
+  from cache_dit import QuantizeConfig
+
+  calls = _patch_quant_route(monkeypatch)
+  transformer = _quant_route_module()
+  text_encoder = _quant_route_module()
+  text_encoder_2 = _quant_route_module()
+  pipe = _quant_route_pipe({
+    "transformer": transformer,
+    "text_encoder": text_encoder,
+    "text_encoder_2": text_encoder_2,
+  })
+  list_config = QuantizeConfig(quant_type="float8_per_row",
+                               components_to_quantize=["transformer", "text_encoder"])
+  cache_dit.enable_cache(pipe, quantize_config=list_config)
+  assert len(calls) == 2
+  assert calls[0][0] is transformer
+  assert calls[0][1].components_to_quantize == ["transformer"]
+  assert calls[1][0] is text_encoder_2
+  assert calls[1][1].components_to_quantize == ["text_encoder"]
+  assert getattr(text_encoder_2, "_actual_module_name", None) == "text_encoder_2"
+
+  calls.clear()
+  pipe2 = _quant_route_pipe({
+    "transformer": _quant_route_module(),
+    "text_encoder": _quant_route_module(),
+  })
+  transformer2 = pipe2.transformer
+  text_encoder2 = pipe2.text_encoder
+  dict_config = QuantizeConfig(
+    quant_type="float8_per_row",
+    components_to_quantize={
+      "text_encoder": {
+        "quant_type": "float8_weight_only"
+      },
+      "transformer": {
+        "quant_type": "float8_per_block"
+      },
+    },
+  )
+  cache_dit.enable_cache(pipe2, quantize_config=dict_config)
+  by_module = {id(module): cfg for module, cfg in calls}
+  assert len(calls) == 2
+  assert by_module[id(transformer2)].components_to_quantize == ["transformer"]
+  assert by_module[id(transformer2)].quant_type == "float8_per_block"
+  assert by_module[id(text_encoder2)].components_to_quantize == ["text_encoder"]
+  assert by_module[id(text_encoder2)].quant_type == "float8_weight_only"
+
+  calls.clear()
+  default_pipe = _quant_route_pipe({
+    "transformer": _quant_route_module(),
+    "text_encoder": _quant_route_module(),
+  })
+  default_transformer = default_pipe.transformer
+  cache_dit.enable_cache(default_pipe, quantize_config=QuantizeConfig(quant_type="float8_per_row"))
+  assert len(calls) == 1
+  assert calls[0][0] is default_transformer
+  assert calls[0][1].components_to_quantize is None
+
+
+def test_quantize_config_type_guard_and_optimized_subprocess(monkeypatch, tmp_path):
+  calls = _patch_quant_route(monkeypatch)
+  pipe = _quant_route_pipe({"transformer": _quant_route_module()})
+  with pytest.raises(TypeError, match="quantize_config should be of type QuantizeConfig"):
+    cache_dit.enable_cache(pipe, quantize_config="not-a-config")
+  assert calls == []
+
+  script = """\
+import sys
+
+import torch
+from diffusers import DiffusionPipeline
+
+import cache_dit
+import cache_dit.caching.cache_interface as ci_module
+from cache_dit import QuantizeConfig
+from cache_dit.quantization.backend import QuantizeBackend
+
+expected_optimize = __EXPECTED_OPTIMIZE__
+if sys.flags.optimize != expected_optimize:
+  raise SystemExit(f"optimize flag mismatch: {sys.flags.optimize} != {expected_optimize}")
+QuantizeBackend.is_supported = classmethod(lambda cls, *args, **kwargs: True)
+
+calls = []
+ci_module.quantize = (
+  lambda module, quantize_config=None: calls.append((module, quantize_config)) or module)
+
+
+class ToyModule(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.linear = torch.nn.Linear(2, 2)
+
+  def forward(self, x):
+    return self.linear(x)
+
+
+class ToyPipe(DiffusionPipeline):
+
+  def __init__(self):
+    super().__init__()
+    self.register_modules(transformer=ToyModule(), text_encoder=ToyModule())
+
+
+pipe = ToyPipe()
+config = QuantizeConfig(quant_type="float8_per_row",
+                        components_to_quantize=["transformer", "nonexistent_component_xyz"])
+try:
+  cache_dit.enable_cache(pipe, quantize_config=config)
+except ValueError as error:
+  message = str(error)
+  if ("nonexistent_component_xyz" not in message or "Available components" not in message
+      or calls):
+    raise SystemExit(f"unexpected ValueError state: {message!r} / {calls!r}")
+else:
+  raise SystemExit("missing component was silently accepted")
+
+try:
+  cache_dit.enable_cache(ToyPipe(), quantize_config="not-a-config")
+except TypeError as error:
+  if "should be of type QuantizeConfig" not in str(error):
+    raise SystemExit(f"unexpected TypeError: {error!r}")
+else:
+  raise SystemExit("non-QuantizeConfig was silently accepted")
+
+print("OPTIMIZE_OK", sys.flags.optimize, len(calls))
+"""
+  src_root = Path(cache_dit.__file__).resolve().parents[1]
+  repo_root = src_root.parent
+  env = os.environ.copy()
+  entries = [str(src_root), str(repo_root)]
+  existing = env.get("PYTHONPATH")
+  if existing:
+    entries.append(existing)
+  env["PYTHONPATH"] = os.pathsep.join(entries)
+  env["PYTHONDONTWRITEBYTECODE"] = "1"
+  env["CUDA_VISIBLE_DEVICES"] = ""
+  for optimized in (False, True):
+    args = [sys.executable]
+    if optimized:
+      args.append("-O")
+    args += ["-B", "-c", script.replace("__EXPECTED_OPTIMIZE__", str(int(optimized)))]
+    result = subprocess.run(args,
+                            cwd=str(tmp_path),
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=180)
+    assert result.returncode == 0, (optimized, result.stdout, result.stderr)
+    assert f"OPTIMIZE_OK {int(optimized)} 0" in result.stdout

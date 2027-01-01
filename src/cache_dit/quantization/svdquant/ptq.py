@@ -34,7 +34,6 @@ from .quantizer import _normalize_dtype
 from .quantizer import _quantize_from_activation_span
 from .quantizer import _quantize_from_smooth_scale
 from .quantizer import _resolve_math_dtype
-from .quantizer import validate_linear_geometry
 
 logger = init_logger(__name__)
 
@@ -1097,14 +1096,9 @@ class SVDQPTQContext:
   def _record_skip(self, layer_name: str, reason: str) -> None:
     self.skipped_reasons.append(f"{layer_name or _ROOT_LAYER_NAME} -> {reason}")
 
-  def _is_excluded(self, layer_name: str) -> bool:
-    for exclude_name in self.exclude_layers:
-      if exclude_name in layer_name:
-        return True
-    return False
-
   def _collect_candidate_layer_names(self) -> list[str]:
     from ..shard import iter_quantizable_linears
+    from .quantizer import svdq_layer_candidate_reason
 
     regions = ([(block_name, block) for block_name, block in self.root_module.named_modules()
                 if block_name and block.__class__.__name__ in self.repeated_blocks]
@@ -1125,34 +1119,23 @@ class SVDQPTQContext:
         seen_names.add(layer_name)
         self.linear_layer_names.append(layer_name)
 
-        if self.filter_fn is not None and not bool(
-            _call_with_supported_kwargs(
-              self.filter_fn,
-              m=inner,
-              module=inner,
-              name=layer_name,
-            )):
-          self._record_skip(layer_name, "filtered by filter_fn")
-          continue
-        if self.filter_fn is None and any(self._is_excluded(name) for name in candidate_names):
-          self._record_skip(layer_name, "excluded by exclude_layers")
-          continue
-
-        try:
-          validate_linear_geometry(
-            inner.in_features,
-            inner.out_features,
-            rank=self.rank,
-            precision=self.precision,
-          )
-        except (NotImplementedError, ValueError) as exc:
-          self._record_skip(layer_name, str(exc))
+        reason = svdq_layer_candidate_reason(
+          layer_name,
+          inner,
+          rank=self.rank,
+          precision=self.precision,
+          exclude_layers=self.exclude_layers,
+          filter_fn=self.filter_fn,
+          candidate_names=candidate_names,
+        )
+        if reason is not None:
+          self._record_skip(layer_name, reason)
           continue
 
         candidate_layer_names.append(layer_name)
 
     if not candidate_layer_names:
-      raise ValueError("SVDQ PTQ found no quantizable Linear layers in the target module. "
+      raise ValueError("SVDQ found no quantizable Linear layers in the target module. "
                        f"Skipped layers: {self.skipped_reasons}.")
     return candidate_layer_names
 
@@ -1567,17 +1550,37 @@ class SVDQFewShotRuntimeController:
 
 
 def _filter_serialized_svdq_kwargs(precision: str, svdq_kwargs: dict[str, Any]) -> dict[str, Any]:
-  """Drop the packed-stage field where it is not part of the on-disk format.
+  """Drop the fields that must not reach a serialized checkpoint.
 
   Older cache-dit releases reject unknown svdq_kwargs keys. Two-stage checkpoints should therefore
   look exactly like their legacy manifests; only the three-stage W1/W2/W3 formats need the key.
+  The calibration sidecar path is machine-local provenance and is omitted from both these metadata
+  kwargs and ``quant_config.json`` ``svdq_kwargs``: the packed tensors are self-contained,
+  so a checkpoint has to load after the sidecar directory is gone. The sidecar content digest is
+  recorded beside the kwargs instead.
   """
   filtered = dict(svdq_kwargs)
+  filtered.pop("calibration_spans_path", None)
   if precision not in ("w1a4", "w2a4", "w3a4") or int(filtered.get("packed_a4_stages", 2)) == 2:
     filtered.pop("packed_a4_stages", None)
   if (precision not in ("w1a4", "w2a4") or int(filtered.get("packed_a4_inner_group", 4)) == 4):
     filtered.pop("packed_a4_inner_group", None)
   return filtered
+
+
+def _calibration_spans_digest(svdq_kwargs: dict[str, Any]) -> str | None:
+  """Return the content digest of the calibration sidecar a run consumed, if any.
+
+  :param svdq_kwargs: Resolved SVDQ kwargs of the run.
+  :returns: Hex SHA-256 digest of the sidecar content, or ``None`` for a hook-calibrated run.
+  """
+
+  sidecar_dir = svdq_kwargs.get("calibration_spans_path")
+  if sidecar_dir is None:
+    return None
+  from .calibration_spans import calibration_spans_sha256
+
+  return calibration_spans_sha256(sidecar_dir)
 
 
 def _build_serialized_metadata(
@@ -1600,6 +1603,7 @@ def _build_serialized_metadata(
     "canonical_quant_type": canonical_svdq_quant_type(quant_type),
     "quantized_layer_names": [_serialize_layer_name(name) for name in quantized_layer_names],
     "svdq_kwargs": _filter_serialized_svdq_kwargs(precision, svdq_kwargs),
+    "calibration_spans_sha256": _calibration_spans_digest(svdq_kwargs),
   }
   if tp_size > 1:
     payload["tp_size"] = int(tp_size)
@@ -1621,6 +1625,13 @@ def _build_quant_config_snapshot(
   backend: Any,
 ) -> dict[str, Any]:
   checkpoint_dir = _get_checkpoint_dir(checkpoint_path)
+  # quant_config.json omits calibration_spans_path unconditionally (non-sidecar runs too) so older
+  # cache-dit releases with strict _resolve_svdq_kwargs accept the snapshot and no machine-local
+  # path is persisted. Every other resolved key, including packed_a4_*, is preserved.
+  snapshot_kwargs = {
+    key: value
+    for key, value in svdq_kwargs.items() if key != "calibration_spans_path"
+  }
   return {
     "format": _SVDQ_QUANT_CONFIG_FORMAT,
     "version": _SVDQ_QUANT_CONFIG_VERSION,
@@ -1632,7 +1643,8 @@ def _build_quant_config_snapshot(
     "regional_quantize": regional_quantize,
     "repeated_blocks": list(repeated_blocks) if repeated_blocks is not None else None,
     "verbose": verbose,
-    "svdq_kwargs": dict(svdq_kwargs),
+    "svdq_kwargs": snapshot_kwargs,
+    "calibration_spans_sha256": _calibration_spans_digest(svdq_kwargs),
   }
 
 
@@ -1737,6 +1749,38 @@ def _build_local_svdq_module(
     device=device,
     **kwargs,
   )
+
+
+def _validate_svdq_runtime_kwargs(svdq_kwargs: dict[str, Any], rank: int) -> None:
+  """Re-check runtime-only SVDQ kwargs against the rules a fresh config enforces.
+
+  `runtime_kernel` and `lora_layout` are pure runtime dispatch choices, so an explicit request wins
+  over the serialized value, but the merged dictionary can pair a runtime with an option it
+  forbids (for example a FlashInfer runtime with `fused_mlp=True`). Both the online loader and the
+  streaming loader call this after merging so an override can never bypass those cross-checks.
+
+  :param svdq_kwargs: Merged SVDQ kwargs the layer modules are built with.
+  :param rank: Low-rank residual rank of the checkpoint.
+  :raises ValueError: If the requested runtime kernel is invalid for this rank or option set.
+  """
+
+  runtime_kernel = str(svdq_kwargs.get("runtime_kernel") or "")
+  if not runtime_kernel.startswith("flashinfer"):
+    return
+  from ...kernels.flashinfer import chain_for_runtime
+  from ...kernels.flashinfer import check_chain_support
+
+  if rank == 0 or rank % 32 != 0:
+    raise ValueError(f"svdq_kwargs['runtime_kernel'] = {runtime_kernel!r} requires rank > 0 and a "
+                     f"multiple of 32; got rank={rank}.")
+  check_chain_support(chain_for_runtime(runtime_kernel), rank)
+  if svdq_kwargs.get("fused_mlp"):
+    raise ValueError(f"svdq_kwargs['runtime_kernel'] = {runtime_kernel!r} is not supported "
+                     "with svdq_kwargs['fused_mlp'] = True; the fused MLP passes consume the "
+                     "native packs.")
+  if svdq_kwargs.get("layerwise_offload"):
+    raise ValueError(f"svdq_kwargs['runtime_kernel'] = {runtime_kernel!r} is not supported "
+                     "with svdq_kwargs['layerwise_offload'] = True.")
 
 
 def _apply_identity_smooth_flag(
@@ -2357,23 +2401,7 @@ def load_svdq(
     # The override above can pair a runtime with a serialized option it forbids (for example
     # a FlashInfer runtime with a serialized `fused_mlp=True`), so the merged dictionary has to
     # clear the same cross-checks as a freshly built config.
-    runtime_kernel = svdq_kwargs.get("runtime_kernel") or ""
-    if runtime_kernel.startswith("flashinfer"):
-      from ...kernels.flashinfer import chain_for_runtime
-      from ...kernels.flashinfer import check_chain_support
-
-      if rank == 0 or rank % 32 != 0:
-        raise ValueError(
-          f"svdq_kwargs['runtime_kernel'] = {runtime_kernel!r} requires rank > 0 and a multiple "
-          f"of 32; got rank={rank}.")
-      check_chain_support(chain_for_runtime(runtime_kernel), rank)
-      if svdq_kwargs.get("fused_mlp"):
-        raise ValueError(f"svdq_kwargs['runtime_kernel'] = {runtime_kernel!r} is not supported "
-                         "with svdq_kwargs['fused_mlp'] = True; the fused MLP passes consume the "
-                         "native packs.")
-      if svdq_kwargs.get("layerwise_offload"):
-        raise ValueError(f"svdq_kwargs['runtime_kernel'] = {runtime_kernel!r} is not supported "
-                         "with svdq_kwargs['layerwise_offload'] = True.")
+    _validate_svdq_runtime_kwargs(svdq_kwargs, rank)
 
   load_device = (torch.device(device)
                  if device is not None else _infer_module_execution_device(module))

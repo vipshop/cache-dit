@@ -132,6 +132,33 @@ class _ContextParallelConfig:
 
     return self
 
+  @property
+  def tensor_parallel_config(self) -> Any:
+    """Return the active tensor-parallel config for diffusers `ParallelConfig` compatibility.
+
+    Cache-dit stores this config in `model._parallel_config`, which diffusers treats as a
+    `ParallelConfig`. Its tensor-parallel guard (`_is_tensor_parallel`) reads
+    `parallel_config.tensor_parallel_config` directly, so without this property enabling
+    diffusers CPU offload on a context-parallel model fails with an `AttributeError` before any
+    offload hook is installed. Context parallelism is not diffusers tensor parallelism, so pure
+    CP returns `None`; a hybrid CP + TP model records its tensor-parallel config through
+    :meth:`mark_tensor_parallel_active`, which keeps diffusers' tensor-parallel offload guard
+    rejecting the hybrid layout instead of silently letting it through. The returned object is a
+    cache-dit `ParallelismConfig` or `None`; this duck-type contract only guarantees the
+    `is not None` check performed by diffusers today.
+    """
+
+    return getattr(self, "_cache_dit_tensor_parallel_config", None)
+
+  def mark_tensor_parallel_active(self, parallelism_config: Any) -> None:
+    """Mark this context-parallel config as belonging to a hybrid tensor-parallel model.
+
+    :param parallelism_config: Active cache-dit tensor-parallel configuration to expose through
+      :attr:`tensor_parallel_config`.
+    """
+
+    self._cache_dit_tensor_parallel_config = parallelism_config
+
   def setup(
     self,
     rank: int,

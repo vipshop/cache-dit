@@ -112,6 +112,11 @@ cache_config:
   steps_computation_mask: fast
 ```
 
+`steps_computation_mask` also accepts the dedicated policy field
+`steps_computation_mask_policy` with the same values (`slow`/`medium`/`fast`/`ultra` or
+`s`/`m`/`f`/`u`), for example `steps_computation_mask_policy: fast`; the generated mask and config
+string match the `steps_computation_mask` shorthand and the CLI `mask_policy` key.
+
 - <span style="color:#c77dff;">DBCache + TaylorSeer + SCM (Step Computation Mask) + Cache CFG</span>
 
 ```yaml

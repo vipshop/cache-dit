@@ -527,24 +527,53 @@ class RayParallelEngine:
     _warn_rank_mismatch_once(self, stats)
     return stats
 
+  def _kill_workers(self) -> None:
+    for actor in self._actors:
+      try:
+        ray.kill(actor)
+      except Exception:
+        logger.exception("Failed to kill a Ray transformer worker.")
+    self._actors.clear()
+
   def shutdown(self) -> None:
     """Shutdown worker actors and optionally the Ray runtime initialized by this engine."""
 
-    if self._actors:
-      ray.get([actor.shutdown.remote() for actor in self._actors])
-      for actor in self._actors:
-        ray.kill(actor)
-      self._actors = []
-    if self._ray_initialized_by_engine and self.parallelism_config.ray_auto_shutdown:
-      ray.shutdown()
-    if self._source_device is not None and self._source_device.type != "cpu":
-      restore_start = time.perf_counter()
-      self._source_transformer.to(self._source_device)
-      maybe_empty_cache()
-      logger.info(f"Restored the main-process transformer to {self._source_device} in "
-                  f"{time.perf_counter() - restore_start:.2f}s.")
-    if self._transfer_dir is not None and self._transfer_dir.exists():
-      shutil.rmtree(self._transfer_dir)
+    try:
+      if self._actors:
+        try:
+          shutdown_refs = [actor.shutdown.remote() for actor in self._actors]
+          timeout = self.parallelism_config.ray_shutdown_timeout_s
+          if timeout is None:
+            ray.get(shutdown_refs)
+          else:
+            done_refs, pending_refs = ray.wait(
+              shutdown_refs,
+              num_returns=len(shutdown_refs),
+              timeout=timeout,
+            )
+            if pending_refs:
+              logger.warning(
+                "Timed out waiting for %d Ray worker(s) to shutdown; killing them now.",
+                len(pending_refs))
+            ray.get(done_refs)
+        finally:
+          self._kill_workers()
+    finally:
+      if self._ray_initialized_by_engine and self.parallelism_config.ray_auto_shutdown:
+        try:
+          ray.shutdown()
+          self._ray_initialized_by_engine = False
+        except Exception:
+          logger.exception("Failed to shutdown the Ray runtime.")
+      if self._source_device is not None and self._source_device.type != "cpu":
+        restore_start = time.perf_counter()
+        self._source_transformer.to(self._source_device)
+        maybe_empty_cache()
+        logger.info(f"Restored the main-process transformer to {self._source_device} in "
+                    f"{time.perf_counter() - restore_start:.2f}s.")
+      self._source_device = None
+      if self._transfer_dir is not None and self._transfer_dir.exists():
+        shutil.rmtree(self._transfer_dir)
       self._transfer_dir = None
 
 

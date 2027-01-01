@@ -5,6 +5,7 @@ import torch
 from diffusers import QwenImageTransformer2DModel
 from diffusers.models.modeling_utils import ModelMixin
 from diffusers.models.transformers.transformer_qwenimage import QwenImageTransformerBlock
+from packaging.version import Version
 from torch.distributed import DeviceMesh
 from torch.distributed._tensor import Replicate
 from torch.distributed.tensor.parallel import (
@@ -51,7 +52,8 @@ class QwenImageContextParallelismPlanner(ContextParallelismPlanner):
     if parallelism_config.ulysses_async and transformer is not None:
       AsyncUlyssesRegistry.apply(transformer)
 
-    if diffusers.__version__ <= "0.36.0":
+    # PEP 440 comparison: string ordering would rank "0.36.0.dev0" above "0.36.0".
+    if Version(diffusers.__version__) <= Version("0.36.0"):
       _cp_plan = {
         "": {
           "hidden_states":

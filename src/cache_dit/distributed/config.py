@@ -878,8 +878,12 @@ class ParallelismConfig:
     return world_size
 
   @property
-  def vae_world_size(self) -> int:  # alias of auto_encoder_world_size
-    return self.vae_world_size
+  def vae_world_size(self) -> int:
+    """Alias of auto_encoder_world_size for VAE parallelism.
+
+    :returns: The effective world size for VAE sharding.
+    """
+    return self.auto_encoder_world_size
 
   @property
   def controlnet_world_size(self) -> int:

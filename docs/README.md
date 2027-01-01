@@ -234,6 +234,7 @@ CACHE_DIT_BUILD_CUDA=1 pip install -e ".[core]" # default archs: sm_89, sm_120a.
 | Image | Joy-Image| [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/jdopensource/JoyAI-Image-Edit-Diffusers) | 1 |
 | Image | Krea-2 | [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/krea/Krea-2-Raw) | 1 |
 | Image | Ideogram 4 🔥 | [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/ideogram-ai/ideogram-4-fp8) | 1 |
+| Image | Ideogram 4.6 🔥 | [`🤗diffusers@0.44.0`][diffusers-url], [`🤗HF`](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev) | 1 |
 | Image | Anima | [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/circlestone-labs/Anima-Base-v1.0-Diffusers) | 1 |
 | Video | Any-Flow | [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/nvidia/AnyFlow-Wan2.1-T2V-14B-Diffusers) | 1 |
 | Video | Any-Flow-FAR | [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/nvidia/AnyFlow-FAR-Wan2.1-1.3B-Diffusers) | 1 |
@@ -262,6 +263,7 @@ CACHE_DIT_BUILD_CUDA=1 pip install -e ".[core]" # default archs: sm_89, sm_120a.
 | Other | LucyEdit | [`🤗diffusers@0.36.0`][diffusers-url], [`🤗HF`](https://huggingface.co/decart-ai/Lucy-Edit-Dev)  | 1 |
 | Image | Qwen-Image 🔥 | [`🤗diffusers@0.35.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Qwen/Qwen-Image) | 9+ |
 | Video | Wan 2.2 (T2V/I2V) 🔥| [`🤗diffusers@0.35.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Wan-AI/Wan2.2-T2V-A14B-Diffusers) | 3 |
+| Video | Wan 2.2-TI2V-5B (T2V/I2V) 🔥| [`🤗diffusers@0.35.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers) | 2 |
 | Video | SkyReelsV2 | [`🤗diffusers@0.35.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Skywork/SkyReels-V2-T2V-14B-720P-Diffusers) | 5 |
 | Image | HiDream | [`🤗diffusers@0.34.0`][diffusers-url], [`🤗HF`](https://huggingface.co/HiDream-ai/HiDream-I1-Full) | 1 |
 | Image | Chroma | [`🤗diffusers@0.34.0`][diffusers-url], [`🤗HF`](https://huggingface.co/lodestones/Chroma1-HD) | 3 |

@@ -276,6 +276,18 @@ class CachedAdapter:
     if len(installed_modes) > 1:
       raise ValueError(f"Conflicting installed cache modes on one adapter: {installed_modes}.")
     installed_mode = next(iter(installed_modes), None)
+    required_mode = normalize_cache_mode(getattr(block_adapter, "required_cache_mode", None))
+    target_name = type(getattr(block_adapter, "pipe", None)).__name__
+    if target_name == "FakeDiffusionPipeline":
+      target_name = type(block_adapter.transformer).__name__
+    if required_mode is not None:
+      for source, value in (("requested", requested_mode), ("installed", installed_mode)):
+        if value is not None and value != required_mode:
+          raise ValueError(
+            f"{target_name} requires cache mode '{required_mode}', but the {source} cache mode "
+            f"is '{value}': this model's per-call KV-cache protocol (kv_cache_mode "
+            "extract/cached) is not preserved by the v1 block lowering. Use a cache config with "
+            "mode='v2' (DBCacheConfig(mode='v2') or --cache-config 'DBCache,mode=v2').")
     if (requested_mode is not None and installed_mode is not None
         and requested_mode != installed_mode):
       raise ValueError(f"Cannot change cache mode from {installed_mode} to {requested_mode}; "
@@ -285,10 +297,16 @@ class CachedAdapter:
     adapter_mode = normalize_cache_mode(getattr(block_adapter, "cache_mode", None))
     auto = isinstance(block_adapter, AutoBlockAdapter) or bool(getattr(
       block_adapter, "auto", False))
-    mode = requested_mode or installed_mode or adapter_mode or ("v2" if auto else "v1")
+    mode = (requested_mode or installed_mode or adapter_mode or required_mode
+            or ("v2" if auto else "v1"))
     if adapter_mode is not None and adapter_mode != mode:
       raise ValueError(f"AutoBlockAdapter was probed for cache mode '{adapter_mode}' but "
                        f"enable_cache requested '{mode}'.")
+    if required_mode is not None and mode != required_mode:
+      raise ValueError(
+        f"{target_name} requires cache mode '{required_mode}', but enable_cache resolved mode "
+        f"'{mode}': this model's per-call KV-cache protocol (kv_cache_mode extract/cached) is "
+        "not preserved by the v1 block lowering. Use a cache config with mode='v2'.")
     if mode == "v2":
       unsupported_reason = getattr(block_adapter, "v2_unsupported_reason", None)
       if not unsupported_reason:
@@ -576,6 +594,8 @@ class CachedAdapter:
     cache_config: BasicCacheConfig = context_kwargs["cache_config"]  # ref
     assert cache_config is not None, "cache_config can not be None."
     cache_config.mode = normalize_cache_mode(cache_config.mode) or "v1"
+    cache_config._resolve_steps_computation_mask()
+    cache_config._validate_steps_computation_mask_policy()
     # Non-field provenance markers: preserved by deepcopy, ignored by as_dict/strify/update/reset.
     # Re-checking a reused config keeps inference provenance when the value is unchanged from our
     # last inference, and treats an explicit value change (or reset to None) by the caller as explicit.
@@ -1024,9 +1044,18 @@ class CachedAdapter:
           assert isinstance(current_config,
                             BasicCacheConfig), (f"cache_config must be BasicCacheConfig, but got "
                                                 f"{type(current_config)}.")
+          fragment_fields = new_cache_config.as_dict()
+          if (getattr(new_cache_config, "_steps_mask_derived_policy", None) is not None
+              and new_cache_config.steps_computation_mask_policy is not None):
+            # A policy-derived mask belongs to the fragment's own `num_inference_steps`; drop it
+            # together with the target's mask and provenance so the merged config regenerates the
+            # mask from the merged policy and step count.
+            fragment_fields.pop("steps_computation_mask", None)
+            current_config.steps_computation_mask = None
+            current_config._steps_mask_derived_policy = None
           current_config.update(
             comm_group=new_cache_config.comm_group,
-            **new_cache_config.as_dict(),
+            **fragment_fields,
           )
           # Explicit fragment values mark the merged config explicit; an inferred leftover value
           # merged into the target overwrites enable_separate_cfg and stays inference-derived.
@@ -1499,11 +1528,13 @@ class CachedAdapter:
       remove_stats,
     )
 
-    # maybe release parallelism stats without tearing down persistent tp_overlap sessions
+    # Keep `disable_cache` at its bookkeeping-only parallelism cleanup: only an explicit
+    # `remove_parallelism_stats()` undoes TP weight sharding so shutting the cache off never
+    # gathers DTensor shards or rewrites weight layouts.
     from ...distributed import remove_parallelism_stats
 
     def _release_parallelism_stats(module):
-      return remove_parallelism_stats(module, release_overlap=False)
+      return remove_parallelism_stats(module, release_overlap=False, restore_parallelism=False)
 
     cls.release_hooks(
       pipe_or_adapter,

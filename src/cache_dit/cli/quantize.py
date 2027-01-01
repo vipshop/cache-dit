@@ -8,6 +8,7 @@ from diffusers import DiffusionPipeline
 from diffusers.quantizers import PipelineQuantizationConfig
 
 from ..caching import BlockAdapter
+from ..launch_config import _normalize_exclude_layers, _replay_plan_exclude_layers
 from ..logger import init_logger
 from ..quantization import quantize, QuantizeConfig
 from ..quantization.backend import QuantizeBackend
@@ -39,6 +40,29 @@ logger = init_logger(__name__)
 __all__ = ["maybe_finalize_deferred_svdq_pipe_move"]
 
 
+class SvdqPtqCliQuantizationError(ValueError):
+  """Raised when an online generate/serve CLI requests an SVDQ PTQ quant type."""
+
+
+def _reject_online_svdq_ptq_quant_type(quant_type: str | None) -> None:
+  """Fail closed on SVDQ PTQ names passed to generate/serve instead of ``cache-dit-convert``.
+
+  :param quant_type: Resolved ``--quantize-config`` quant type, or ``None`` when disabled.
+  :raises SvdqPtqCliQuantizationError: If ``quant_type`` is an SVDQ PTQ (non-``_dq``) type.
+  """
+
+  if not quant_type:
+    return
+  from ..quantization.serialization import _is_svdq_ptq_quant_type
+
+  if _is_svdq_ptq_quant_type(str(quant_type)):
+    raise SvdqPtqCliQuantizationError(
+      f"SVDQ PTQ quant type {quant_type!r} is not supported for generate/serve online "
+      "quantization: SVDQ PTQ quant types require cache-dit-convert --streaming with a "
+      "calibration_spans_path sidecar (or Python QuantizeConfig with calibrate_fn). Convert the "
+      "model first with cache-dit-convert, or choose an SVDQ _dq quant type.")
+
+
 def parse_quant_communicate_params(value: str) -> Optional[Dict[str, str]]:
   """Parse `--quant-communicate-config "k=v,k=v"` into raw options.
 
@@ -53,8 +77,12 @@ def _base_svdq_kwargs(args) -> Dict[str, Any]:
 
   offload = getattr(args, "offload_fields", None) or {}
   svdq_offload = offload.get("type") == "svdq"
+  quant_type = getattr(args, "quantize_type", None) or ""
+  # Post-training quantization smooths from the calibrated activation spans, so its CLI default is
+  # `activation`; only dynamic quantization keeps the data-free `identity` default.
+  is_ptq = quant_type.startswith("svdq") and not quant_type.endswith("_dq")
   return {
-    "smooth_strategy": "identity",
+    "smooth_strategy": "activation" if is_ptq else "identity",
     "calibrate_precision": "low",
     "runtime_kernel": None,
     "lora_layout": None,
@@ -139,6 +167,7 @@ def _resolve_cli_quantization(args) -> None:
     args.quantize = False
     args.quantize_type = None
     args.quantize_exclude_layers = None
+    args._quantize_exclude_layers_inherited = None
     args.quantize_fields = {}
     args.svdq_kwargs = None
     return
@@ -167,7 +196,20 @@ def _resolve_cli_quantization(args) -> None:
     fields["text_encoder"] = args.quantize_type
 
   args.quantize_exclude_layers = fields.get("exclude_layers")
+  args._quantize_exclude_layers_inherited = None
+  if args.quantize_exclude_layers is None:
+    # Resolve replay inheritance before any model factory injects its own exclusions: the
+    # inherited exact list must reach `build_quantize_config` untouched by the additive merge,
+    # and a non-empty inherited list also keeps a model hook from overwriting it.
+    inherited = _replay_plan_exclude_layers(auto_precision)
+    if inherited is not None:
+      args.quantize_exclude_layers = list(inherited)
+      args._quantize_exclude_layers_inherited = list(inherited)
   args.quantize_fields = fields
+
+  # The converter sets `_allow_svdq_ptq_quantize` and applies its own streaming sidecar gate.
+  if not getattr(args, "_allow_svdq_ptq_quantize", False):
+    _reject_online_svdq_ptq_quant_type(args.quantize_type)
 
   is_svdq = args.quantize_type is not None and args.quantize_type.startswith("svdq")
   if getattr(args, "offload_type", None) == "svdq" and not is_svdq:
@@ -220,22 +262,23 @@ def _register_deferred_few_shot_pipeline_move_callbacks(args, pipe) -> bool:
 
 
 def _resolve_cli_quantize_exclude_layers(args) -> Optional[List[str]]:
-  """Merge `--quantize-config exclude_layers` with the default exclusion table.
+  """Resolve `--quantize-config exclude_layers` for `QuantizeConfig`.
 
-  The flag adds patterns instead of replacing the table: the defaults guard embeddings and
-  modulation tables, which cost far more accuracy than the memory they save, and a model-specific
-  list (MiniMax-H3 keeps its float32 projections and per-token AdaLN tables out) must not silently
-  drop them.
+  A ``policy="replay"`` plan without an explicit user ``exclude_layers`` inherits the exact
+  patterns recorded in its report; those were written to ``args`` before model-specific exclusion
+  hooks ran and are returned verbatim (no additive default merge) unless a hook replaced them.
+  Explicit values keep the additive CLI semantics: unset (``None``) lets ``QuantizeConfig`` apply
+  its built-in default table, an explicit empty value requests no user-level exclusions, and a
+  non-empty list appends to the default table.
 
   :param args: CLI arguments.
-  :returns: The merged patterns, or None when the flag is absent.
+  :returns: The resolved patterns, or None when the flag is absent.
   """
   extra = getattr(args, "quantize_exclude_layers", None)
-  if not extra:
-    return None
-  merged = list(DEFAULT_EXCLUDE_LAYERS)
-  merged.extend(name for name in extra if name not in merged)
-  return merged
+  inherited = getattr(args, "_quantize_exclude_layers_inherited", None)
+  if inherited is not None and extra == inherited:
+    return list(inherited)
+  return _normalize_exclude_layers(extra)
 
 
 def _quantize_fields(args) -> Dict[str, Any]:
@@ -313,6 +356,8 @@ def prepare_cli_transformer_quantize_config(
   """
   if not getattr(args, "quantize", False):
     return None
+  if not getattr(args, "_allow_svdq_ptq_quantize", False):
+    _reject_online_svdq_ptq_quant_type(getattr(args, "quantize_type", None))
   if args.quantize_type in ("bitsandbytes_4bit", "bnb_4bit"):
     return None
   backend = _resolve_cli_quantize_backend(args)
@@ -335,6 +380,8 @@ def maybe_quantize_transformer(
 ) -> DiffusionPipeline | BlockAdapter:
   # Quantize transformer by default if quantization is enabled
   if args.quantize:
+    if not getattr(args, "_allow_svdq_ptq_quantize", False):
+      _reject_online_svdq_ptq_quant_type(getattr(args, "quantize_type", None))
     backend = _resolve_cli_quantize_backend(args)
     _maybe_enable_opaque_torchao_fp8(args, backend)
 

@@ -1510,28 +1510,50 @@ def _quantize_svdq_w4a4(module: nn.Module, quantize_config: QuantizeConfig) -> n
   activation_spans = None
   observed_layer_names = None
 
+  sidecar_ptq = False
   if not is_dq:
-    calibrator = SVDQPTQCalibrator(context)
-    calibrator.register(observation_device=quantize_device)
-    module.eval()
-    try:
-      with torch.inference_mode():
-        _call_with_supported_kwargs(
-          quantize_config.calibrate_fn,
-          model=module,
-          quantize_config=quantize_config,
-          calibrator=calibrator,
-          component_name=getattr(module, "_actual_module_name", module.__class__.__name__),
-          svdq_kwargs=context.svdq_kwargs,
-        )
-    finally:
-      calibrator.remove()
-      module.train(was_training)
-    activation_spans = calibrator.activation_spans
-    observed_layer_names = sorted(activation_spans)
+    spans_path = context.svdq_kwargs.get("calibration_spans_path")
+    if spans_path is not None:
+      from .calibration_spans import resolve_svdq_sidecar_spans
+      # A sidecar replaces the calibration callback: the spans were observed in an earlier run, so
+      # no forward pass runs here and no hooks are registered. Quantization still runs in eval mode
+      # like the calibration branch's fused pass expectation, then restores the caller's mode.
+      module.eval()
+      sidecar_ptq = True
+      try:
+        activation_spans = resolve_svdq_sidecar_spans(module, quantize_config,
+                                                      context.candidate_layer_names)
+      except Exception:
+        module.train(was_training)
+        raise
+      observed_layer_names = sorted(activation_spans)
+    else:
+      if quantize_config.calibrate_fn is None:
+        raise ValueError("SVDQ W4A4 PTQ requires QuantizeConfig.calibrate_fn or a calibration "
+                         "sidecar via svdq_kwargs['calibration_spans_path']; use the `_dq` variant "
+                         "for data-free quantization.")
+      calibrator = SVDQPTQCalibrator(context)
+      calibrator.register(observation_device=quantize_device)
+      module.eval()
+      try:
+        with torch.inference_mode():
+          _call_with_supported_kwargs(
+            quantize_config.calibrate_fn,
+            model=module,
+            quantize_config=quantize_config,
+            calibrator=calibrator,
+            component_name=getattr(module, "_actual_module_name", module.__class__.__name__),
+            svdq_kwargs=context.svdq_kwargs,
+          )
+      finally:
+        calibrator.remove()
+        module.train(was_training)
+      activation_spans = calibrator.activation_spans
+      observed_layer_names = sorted(activation_spans)
 
-  if is_dq:
+  if is_dq or sidecar_ptq:
     module.eval()
+  fused_applied = False
   try:
     module, quantized_layer_names = _quantize_context_layers(
       module,
@@ -1539,8 +1561,12 @@ def _quantize_svdq_w4a4(module: nn.Module, quantize_config: QuantizeConfig) -> n
       quantize_device=quantize_device,
       activation_spans=activation_spans,
     )
+    if sidecar_ptq and context.svdq_kwargs.get("fused_mlp", False):
+      from .passes import apply_passes
+      apply_passes(module)
+      fused_applied = True
   finally:
-    if is_dq:
+    if is_dq or sidecar_ptq:
       module.train(was_training)
   if observer_refs:
     observer.attach(module, observer_refs)
@@ -1552,7 +1578,7 @@ def _quantize_svdq_w4a4(module: nn.Module, quantize_config: QuantizeConfig) -> n
     raise RuntimeError("SVDQ PTQ completed calibration but no layers were quantized. "
                        f"Skipped layers: {context.skipped_reasons}.")
 
-  if context.svdq_kwargs.get("fused_mlp", False):
+  if context.svdq_kwargs.get("fused_mlp", False) and not fused_applied:
     from .passes import apply_passes
     apply_passes(module)
 
@@ -1569,7 +1595,7 @@ def _quantize_svdq_w4a4(module: nn.Module, quantize_config: QuantizeConfig) -> n
     from ...normalization.pipeline import sync_normalization_record
 
     sync_normalization_record(module, reason="svdq_quantize")
-  if not is_dq or quantize_config.serialize_to is not None:
+  if quantize_config.serialize_to is not None:
     local_shard = bool(getattr(quantize_config, "_tp_baked_local_shards", False))
     writer_rank = _save_quantized_module(
       module,

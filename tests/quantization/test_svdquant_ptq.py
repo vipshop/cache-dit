@@ -1153,7 +1153,14 @@ def test_svdq_ptq_quantize_toy_model_replaces_linear_layers_and_serializes(
   quant_config_snapshot = _load_quant_config_snapshot(config.serialize_to)
   assert quant_config_snapshot["quant_type"] == config.quant_type
   assert quant_config_snapshot["checkpoint_path"] == Path(config.serialize_to).name
-  assert quant_config_snapshot["svdq_kwargs"] == config.get_svdq_kwargs()
+  # calibration_spans_path is never persisted to quant_config.json so legacy strict kwargs
+  # resolvers accept the snapshot; packed_a4_* and all other resolved keys must still match.
+  expected_svdq_kwargs = {
+    key: value
+    for key, value in config.get_svdq_kwargs().items() if key != "calibration_spans_path"
+  }
+  assert quant_config_snapshot["svdq_kwargs"] == expected_svdq_kwargs
+  assert "calibration_spans_path" not in quant_config_snapshot["svdq_kwargs"]
 
   eval_inputs = make_token_batch(
     batch_size=2,

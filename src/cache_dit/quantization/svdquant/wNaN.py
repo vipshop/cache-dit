@@ -21,6 +21,69 @@ def _is_colwise_tp_layer(target: nn.Module) -> tuple[bool, object]:
   return True, target.runtime.tp_group
 
 
+def _localized_activation_span(value: torch.Tensor) -> torch.Tensor:
+  """Return the native-dtype per-input-channel span of one localized activation batch.
+
+  The activation is reduced in its own dtype: these families cast the span to float32 inside
+  their quantizers, so casting before the maximum would round the observation twice and drift
+  from the value the online hook of an earlier release produced.
+
+  :param value: Localized activation tensor whose last dimension indexes the layer input channels.
+  :returns: 1-D non-negative span vector.
+  """
+
+  return value.abs().reshape(-1, value.shape[-1]).amax(dim=0)
+
+
+def _make_activation_span_hook(span_sink: dict[str, torch.Tensor], layer_name: str):
+  from .ptq import _localize_calibration_input
+
+  def hook(_layer, args):
+    if args and isinstance(args[0], torch.Tensor):
+      value = _localize_calibration_input(args[0]).detach()
+      span = _localized_activation_span(value)
+      current = span_sink.get(layer_name)
+      span_sink[layer_name] = span if current is None else torch.maximum(current, span)
+
+  return hook
+
+
+def collect_svdq_activation_spans(
+  module: nn.Module,
+  layer_names: list[str],
+  calibrate_fn,
+) -> dict[str, torch.Tensor]:
+  """Observe one calibration callback and return the per-layer activation spans.
+
+  Both the online PTQ path and the calibration-span sidecar producer call this collector, so a
+  sidecar span and the span an online calibration hook observes are produced by the same
+  arithmetic and stay bitwise identical.
+
+  :param module: Module holding the candidate layers.
+  :param layer_names: Candidate layer names to observe, or ``[""]`` for a root layer.
+  :param calibrate_fn: Calibration callback, invoked with the ``module``/``model`` keywords the
+    SVDQ hook calibration convention uses.
+  :returns: ``layer -> span`` for every layer that observed at least one input.
+  """
+
+  from ...distributed.tensor_parallel.layers import TensorParallelLinear
+  from .ptq import _call_with_supported_kwargs
+  from .ptq import _get_named_submodule
+
+  spans: dict[str, torch.Tensor] = {}
+  handles = []
+  try:
+    for name in layer_names:
+      target = _get_named_submodule(module, name)
+      inner = target.linear if isinstance(target, TensorParallelLinear) else target
+      handles.append(inner.register_forward_pre_hook(_make_activation_span_hook(spans, name)))
+    _call_with_supported_kwargs(calibrate_fn, module=module, model=module)
+  finally:
+    for handle in handles:
+      handle.remove()
+  return spans
+
+
 def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
                         precision: str) -> nn.Module:
   """Share PTQ/DQ, calibration and checkpoint flow across SVDQ weight/activation formats.
@@ -44,7 +107,6 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
   from .ptq import SVDQPTQContext
   from .ptq import _attach_quantization_metadata
   from .ptq import _build_quant_config_snapshot
-  from .ptq import _call_with_supported_kwargs
   from .ptq import _get_named_submodule
   from .ptq import _get_parent_and_child
   from .ptq import _log_quantize_summary
@@ -80,32 +142,18 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
 
   captured: dict[str, torch.Tensor] = {}
   if not is_dq:
-    if quantize_config.calibrate_fn is None:
-      raise ValueError(f"SVDQ-{precision} PTQ requires QuantizeConfig.calibrate_fn; use the `_dq` "
-                       "variant for data-free quantization.")
-
-    def make_hook(layer_name: str):
-      from .ptq import _localize_calibration_input
-
-      def hook(_layer, args):
-        if args and isinstance(args[0], torch.Tensor):
-          value = _localize_calibration_input(args[0]).detach()
-          span = value.abs().reshape(-1, value.shape[-1]).amax(dim=0)
-          captured[layer_name] = span if layer_name not in captured else torch.maximum(
-            captured[layer_name], span)
-
-      return hook
-
-    handles = []
-    for name in context.candidate_layer_names:
-      target = _get_named_submodule(module, name)
-      inner = target.linear if isinstance(target, TensorParallelLinear) else target
-      handles.append(inner.register_forward_pre_hook(make_hook(name)))
-    try:
-      _call_with_supported_kwargs(quantize_config.calibrate_fn, module=module, model=module)
-    finally:
-      for handle in handles:
-        handle.remove()
+    if kwargs.get("calibration_spans_path") is not None:
+      from .calibration_spans import resolve_svdq_sidecar_spans
+      # A sidecar replaces the calibration callback: the spans were observed in an earlier run, so
+      # no forward pass runs here and no hooks are registered. Every candidate layer is verified
+      # before the first layer is quantized, so a bad sidecar cannot leave a half-quantized model.
+      captured = resolve_svdq_sidecar_spans(module, quantize_config, context.candidate_layer_names)
+    else:
+      if quantize_config.calibrate_fn is None:
+        raise ValueError(f"SVDQ-{precision} PTQ requires QuantizeConfig.calibrate_fn; use the "
+                         "`_dq` variant for data-free quantization.")
+      captured = collect_svdq_activation_spans(module, context.candidate_layer_names,
+                                               quantize_config.calibrate_fn)
 
   result = module
   quantized_layer_names: list[str] = []

@@ -9,6 +9,7 @@ from typing import Any, Mapping
 import torch
 from torch import nn
 
+from .auto_precision_plan import _validate_plan_execution
 from .auto_precision_plan import load_auto_precision_plan
 from .auto_precision_plan import validate_auto_precision_plan
 from .auto_precision_plan import validate_auto_precision_plan_data
@@ -49,6 +50,7 @@ def execute_auto_precision_plan(module: nn.Module, config: Any, plan: Mapping[st
   from .auto_precision import _validate_plan_report_for_replay
 
   _validate_plan_report_for_replay(plan)
+  _validate_plan_execution(config, plan)
   low_layers = dict(plan["low_layers"])
   high_layers = dict(plan["high_layers"])
   bf16_high = sorted(name for name, quant_type in high_layers.items() if quant_type == "bf16")
@@ -126,6 +128,7 @@ def prepare_auto_precision_replay(module: nn.Module,
   if plan is None:
     plan = load_auto_precision_plan(auto["plan_path"])
   _validate_plan_report_for_replay(plan)
+  _validate_plan_execution(config, plan)
   quant_types = {plan["low_quant_type"], *plan["high_layers"].values()}
   if config.fp4_kwargs is not None and not any(
       native_family(qtype) == "nvfp4" for qtype in quant_types):

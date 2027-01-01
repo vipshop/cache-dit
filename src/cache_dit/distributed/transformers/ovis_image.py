@@ -33,6 +33,7 @@ from .async_ulysses import AsyncUlyssesRegistry
 from ..config import ParallelismConfig
 from ..tensor_parallel import parallelize_module
 from ..utils import shard_div_attr
+from ..weight_layout import check_weight_layout_available, record_weight_layout
 from .register import (
   ContextParallelismPlanner,
   ContextParallelismPlannerRegister,
@@ -41,6 +42,10 @@ from .register import (
 )
 
 logger = init_logger(__name__)
+
+_PROJ_OUT_LAYOUT = "ovis_image_proj_out"
+_PROJ_MLP_LAYOUT = "ovis_image_proj_mlp"
+_SWIGLU_PROJ_LAYOUT = "ovis_image_swiglu_proj"
 
 
 @ContextParallelismPlannerRegister.register("OvisImageTransformer2DModel")
@@ -159,17 +164,35 @@ class OvisImageTensorParallelismPlanner(TensorParallelismPlanner):
 # proj_out weight because it contains both out and down projection weights in a single matrix.
 def rearrange_proj_out_weight(single_block: OvisImageSingleTransformerBlock, tp_group_size):
   # Rowwise: rearrange the proj_out weight for RowwiseParallel, (M,K)x(K,N), permute at K (in_dim)
+  linear = single_block.proj_out
+  check_weight_layout_available(linear, _PROJ_OUT_LAYOUT)
   hidden_dim = single_block.attn.to_q.weight.shape[0]
-  requires_grad = single_block.proj_out.weight.requires_grad
-  linear2_weight_data = single_block.proj_out.weight.data.T.detach().clone()
+  requires_grad = linear.weight.requires_grad
+  linear2_weight_data = linear.weight.data.T.detach().clone()
   out_weight = linear2_weight_data[:hidden_dim, ...]
   out_weight = rearrange(out_weight, "(G D) C -> G D C", G=tp_group_size)
   down_weight = linear2_weight_data.data[hidden_dim:, ...]
   down_weight = rearrange(down_weight, "(G D) C -> G D C", G=tp_group_size)
   new_linear2_weight = torch.cat([out_weight, down_weight], dim=1)
   new_linear2_weight = rearrange(new_linear2_weight, "G D C -> (G D) C")
-  single_block.proj_out.weight.data.copy_(new_linear2_weight.T)
-  single_block.proj_out.weight.requires_grad_(requires_grad)
+  linear.weight.data.copy_(new_linear2_weight.T)
+  linear.weight.requires_grad_(requires_grad)
+
+  hidden_rows = hidden_dim // tp_group_size
+  out_dim = linear2_weight_data.shape[1]
+
+  def _restore(
+    linear=linear,
+    tp_group_size=tp_group_size,
+    hidden_rows=hidden_rows,
+    out_dim=out_dim,
+  ):
+    chunks = linear.weight.data.T.reshape(tp_group_size, -1, out_dim)
+    out_part = torch.cat([chunks[index, :hidden_rows] for index in range(tp_group_size)], dim=0)
+    down_part = torch.cat([chunks[index, hidden_rows:] for index in range(tp_group_size)], dim=0)
+    linear.weight.data.copy_(torch.cat([out_part, down_part], dim=0).T)
+
+  record_weight_layout(linear, _PROJ_OUT_LAYOUT, _restore)
 
 
 def rearrange_proj_mlp_weight(single_block: OvisImageSingleTransformerBlock, tp_group_size):
@@ -186,9 +209,11 @@ def rearrange_proj_mlp_weight(single_block: OvisImageSingleTransformerBlock, tp_
   #      Expanded form: [..., Hd/4+Gd/4 + Hd/4+Gd/4 + Hd/4+Gd/4 + Hd/4+Gd/4]
   # 2. Perform dimension permutation and rearrangement on the split tensor
   # 3. Reshape the tensor back to the original shape [..., (Hd + Gd)] finally
-  mlp_hidden_dim = single_block.proj_mlp.weight.shape[0] // 2
-  requires_grad = single_block.proj_mlp.weight.requires_grad
-  linear1_weight_data = single_block.proj_mlp.weight.data.T.detach().clone()  # [in_dim, out_dim]
+  linear = single_block.proj_mlp
+  check_weight_layout_available(linear, _PROJ_MLP_LAYOUT)
+  mlp_hidden_dim = linear.weight.shape[0] // 2
+  requires_grad = linear.weight.requires_grad
+  linear1_weight_data = linear.weight.data.T.detach().clone()  # [in_dim, out_dim]
   new_linear1_weight = torch.zeros_like(linear1_weight_data)
   part1_linear1_weight_data = linear1_weight_data[..., :mlp_hidden_dim]
   part2_linear1_weight_data = linear1_weight_data[..., mlp_hidden_dim:]
@@ -201,8 +226,17 @@ def rearrange_proj_mlp_weight(single_block: OvisImageSingleTransformerBlock, tp_
     new_linear1_weight[..., (i * 2 + 1) * split_size:(i * 2 + 2) *
                        split_size] = (part2_linear1_weight_data[..., start_idx:end_idx])
 
-  single_block.proj_mlp.weight.data.copy_(new_linear1_weight.T)  # [out_dim, in_dim]
-  single_block.proj_mlp.weight.requires_grad_(requires_grad)
+  linear.weight.data.copy_(new_linear1_weight.T)  # [out_dim, in_dim]
+  linear.weight.requires_grad_(requires_grad)
+
+  def _restore(linear=linear, tp_group_size=tp_group_size):
+    weight = linear.weight.data.T
+    rows, cols = weight.shape
+    half = cols // 2
+    chunks = weight.reshape(rows, tp_group_size, 2, half // tp_group_size).permute(0, 2, 1, 3)
+    linear.weight.data.copy_(chunks.reshape(rows, cols).T)
+
+  record_weight_layout(linear, _PROJ_MLP_LAYOUT, _restore)
 
 
 # Ovis-Image use SwiGLU: self.proj = nn.Linear(dim_in, dim_out * 2, bias=bias)
@@ -222,6 +256,7 @@ def rearrange_ffn_0_swiglu_proj_weight(proj: torch.nn.Linear, tp_group_size):
   #      Expanded form: [..., Hd/4+Gd/4 + Hd/4+Gd/4 + Hd/4+Gd/4 + Hd/4+Gd/4]
   # 2. Perform dimension permutation and rearrangement on the split tensor
   # 3. Reshape the tensor back to the original shape [..., (Hd + Gd)] finally
+  check_weight_layout_available(proj, _SWIGLU_PROJ_LAYOUT)
   dim_out = proj.weight.shape[0] // 2
   requires_grad = proj.weight.requires_grad
   linear1_weight_data = proj.weight.data.T.detach().clone()  # [in_dim, out_dim]
@@ -239,3 +274,12 @@ def rearrange_ffn_0_swiglu_proj_weight(proj: torch.nn.Linear, tp_group_size):
 
   proj.weight.data.copy_(new_linear1_weight.T)  # [out_dim, in_dim]
   proj.weight.requires_grad_(requires_grad)
+
+  def _restore(proj=proj, tp_group_size=tp_group_size):
+    weight = proj.weight.data.T
+    rows, cols = weight.shape
+    half = cols // 2
+    chunks = weight.reshape(rows, tp_group_size, 2, half // tp_group_size).permute(0, 2, 1, 3)
+    proj.weight.data.copy_(chunks.reshape(rows, cols).T)
+
+  record_weight_layout(proj, _SWIGLU_PROJ_LAYOUT, _restore)

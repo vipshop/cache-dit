@@ -1,7 +1,9 @@
+import copy
 import os
 import dataclasses
 import re
 import warnings
+from collections.abc import Mapping
 from typing import Optional, Dict, Any, List, Union, Callable
 from .backend import QuantizeBackend
 from .observers import QuantizationObserverConfig
@@ -73,7 +75,14 @@ _FP6_QUANT_TYPE_ALIASES = {
   "mxfp6_w6a6": "fp6_w6a6",
   "w6a6": "fp6_w6a6",
 }
-TRANSFORMER_QUANT_TYPES = ONLINE_QUANT_TYPES + SVDQ_DQ_QUANT_TYPES + (
+# Offline conversion whitelist of SVDQ post-training quant types: every family and every rank
+# `QuantizeConfig` accepts. The names are listed in `TRANSFORMER_QUANT_TYPES` so the CLI parameter
+# table can route them to the dedicated PTQ gates, which reject them unless a calibration sidecar
+# makes them convertible; without the names a PTQ request would fail as an unknown quant type
+# before any gate could explain the calibration-sidecar contract.
+SVDQ_PTQ_QUANT_TYPES = tuple(f"svdq_{precision}_r{rank}"
+                             for precision, ranks in SVDQ_FAMILY_RANKS.items() for rank in ranks)
+TRANSFORMER_QUANT_TYPES = ONLINE_QUANT_TYPES + SVDQ_DQ_QUANT_TYPES + SVDQ_PTQ_QUANT_TYPES + (
   "bitsandbytes_4bit",
   "w8a8_npu",
   *_FP6_QUANT_TYPE_ALIASES,
@@ -278,6 +287,14 @@ _SVDQ_KWARGS_DEFAULTS: dict[str, Any] = {
   # 4 is the original layout; 2 doubles the exponent bytes for finer local
   # range and is available for W1/W2 only when packed_a4_stages == 3.
   "packed_a4_inner_group": 4,
+  # Directory of a calibration-span sidecar built by
+  # `cache_dit.quantization.svdquant.calibration_spans.build_svdq_calibration_spans`.
+  # It is the alternative calibration source for SVDQ PTQ: a sidecar carries the per-layer
+  # activation spans of an earlier calibration run, so quantization never runs a calibration
+  # forward pass and can be executed layer by layer from a bounded weight stream. It is mutually
+  # exclusive with `calibrate_fn` and is never serialized into a checkpoint (inference load reads
+  # the packed tensors only).
+  "calibration_spans_path": None,
 }
 
 
@@ -505,6 +522,17 @@ def _resolve_svdq_few_shot_relax_strategy(key: str, value: Any) -> str:
   return normalized
 
 
+def _resolve_svdq_calibration_spans_path(key: str, value: Any) -> str | None:
+  if value is None:
+    return None
+  if not isinstance(value, str):
+    raise TypeError(f"svdq_kwargs[{key!r}] must be a str or None, got {type(value)}.")
+  stripped = value.strip()
+  if not stripped:
+    raise ValueError(f"svdq_kwargs[{key!r}] must be a non-empty sidecar directory path.")
+  return stripped
+
+
 def _resolve_fp4_kwargs(fp4_kwargs: Optional[Dict[str, Any]]) -> Dict[str, Any]:
   if fp4_kwargs is None:
     return dict(_FP4_KWARGS_DEFAULTS)
@@ -727,6 +755,7 @@ def _resolve_svdq_kwargs(svdq_kwargs: Optional[Dict[str, Any]]) -> Dict[str, Any
     "svd_refine_iters": _resolve_svdq_non_negative_int,
     "packed_a4_stages": _resolve_svdq_packed_a4_stages,
     "packed_a4_inner_group": _resolve_svdq_packed_a4_inner_group,
+    "calibration_spans_path": _resolve_svdq_calibration_spans_path,
   }
   for key, value in svdq_kwargs.items():
     resolved[key] = validators[key](key, value)
@@ -759,6 +788,29 @@ _CACHE_DIT_NATIVE_TYPES = (_CACHE_DIT_FP8_TYPES | _CACHE_DIT_FP8_WEIGHT_ONLY_TYP
 _CACHE_DIT_ONLINE_TYPES = (_CACHE_DIT_FP8_TYPES | _CACHE_DIT_FP8_WEIGHT_ONLY_TYPES
                            | {"nvfp4", "mxfp4_weight_only", "fp6_weight_only", "fp6_w6a6"}
                            | _CACHE_DIT_FP4_WEIGHT_ONLY_TYPES)
+# Keys read from each `components_to_quantize[component]` override mapping by
+# `QuantizeConfig.expand_configs`; any other key is rejected instead of being silently dropped.
+_COMPONENT_OVERRIDE_KEYS = frozenset({
+  "auto_precision",
+  "backend",
+  "calibrate_fn",
+  "exclude_layers",
+  "filter_fn",
+  "fp4_fused_mlp",
+  "fp4_kwargs",
+  "fp8_fused_mlp",
+  "mxfp4_block_size",
+  "mxfp4_quantize_device",
+  "observer",
+  "per_tensor_fallback",
+  "precision_plan",
+  "quant_type",
+  "regional_quantize",
+  "repeated_blocks",
+  "serialize_to",
+  "svdq_kwargs",
+  "verbose",
+})
 
 
 @dataclasses.dataclass
@@ -929,10 +981,19 @@ class QuantizeConfig:
   # Internal provenance for an exact auto-precision result whose base type is not NVFP4.
   # This keeps its validated NVFP4 recipe serializable after the transient planner is removed.
   _auto_precision_has_nvfp4: bool = dataclasses.field(default=False, repr=False)
+  # Internal provenance for a config restored from a serialized checkpoint manifest. A checkpoint
+  # snapshot never carries the calibration source of an SVDQ PTQ run (`calibrate_fn` cannot be
+  # serialized and the sidecar path is stripped), so inference load has to rebuild the config
+  # without re-running the PTQ calibration-source requirements. Only explicit loader calls set it,
+  # it is never accepted from an untrusted snapshot, and it is cleared at the end of
+  # `__post_init__` so a restored config can never hand the bypass to a later quantization call.
+  _svdq_inference_load: bool = dataclasses.field(default=False, repr=False)
 
   def __post_init__(self):
     if type(self._auto_precision_has_nvfp4) is not bool:
       raise TypeError("_auto_precision_has_nvfp4 is internal and must be a bool.")
+    if type(self._svdq_inference_load) is not bool:
+      raise TypeError("_svdq_inference_load is internal and must be a bool.")
     # Accept a plain dict from CLI/JSON callers; `None` keeps the feature off.
     if isinstance(self.observer, dict):
       self.observer = QuantizationObserverConfig(**self.observer)
@@ -1142,6 +1203,10 @@ class QuantizeConfig:
       if self.is_svdq_dq():
         if self.calibrate_fn is not None:
           raise ValueError("calibrate_fn is not supported for SVDQuant dynamic quantization.")
+        if self.svdq_kwargs["calibration_spans_path"] is not None:
+          raise ValueError("svdq_kwargs['calibration_spans_path'] is only supported for SVDQuant "
+                           "PTQ (non-_dq) quant types; dynamic quantization needs no calibration "
+                           "data.")
         if isinstance(raw_svdq_kwargs, dict) and "smooth_strategy" in raw_svdq_kwargs:
           requested_smooth_strategy = str(raw_svdq_kwargs["smooth_strategy"]).lower()
           if requested_smooth_strategy not in {"identity", "weight", "weight_inv", "few_shot"}:
@@ -1155,11 +1220,22 @@ class QuantizeConfig:
         if self.svdq_kwargs["smooth_strategy"] != "activation":
           raise ValueError(
             "SVDQuant PTQ currently only supports svdq_kwargs['smooth_strategy'] = 'activation'.")
-        if self.calibrate_fn is None:
-          raise ValueError("calibrate_fn must be set for SVDQuant PTQ workflow.")
-        if self.serialize_to is None and _get_svdq_precision(
-            self.quant_type) not in ("fp8", "w1a4", "w2a4", "w3a4"):
-          raise ValueError("serialize_to must be set for SVDQuant PTQ workflow.")
+        if not self._svdq_inference_load:
+          spans_path = self.svdq_kwargs["calibration_spans_path"]
+          if self.calibrate_fn is not None and spans_path is not None:
+            raise ValueError("calibrate_fn and svdq_kwargs['calibration_spans_path'] are mutually "
+                             "exclusive for SVDQuant PTQ; pick one calibration source.")
+          if self.calibrate_fn is None and spans_path is None:
+            raise ValueError("SVDQuant PTQ requires either calibrate_fn or "
+                             "svdq_kwargs['calibration_spans_path']; build a sidecar with "
+                             "build_svdq_calibration_spans and pass its directory.")
+          if spans_path is not None:
+            from .svdquant.calibration_spans import validate_svdq_calibration_spans_dir
+
+            validate_svdq_calibration_spans_dir(spans_path)
+          if (self.serialize_to is None and spans_path is None
+              and _get_svdq_precision(self.quant_type) not in ("fp8", "w1a4", "w2a4", "w3a4")):
+            raise ValueError("serialize_to must be set for SVDQuant PTQ workflow.")
       if self.serialize_to is not None:
         normalized_filename = f"{self.quant_type}.safetensors"
         if self.serialize_to.endswith(".safetensors"):
@@ -1177,6 +1253,8 @@ class QuantizeConfig:
           self.serialize_to = os.path.join(self.serialize_to, normalized_filename)
     elif self.svdq_kwargs is not None:
       raise ValueError("svdq_kwargs is only valid when quant_type starts with 'svdq'.")
+
+    self._svdq_inference_load = False
 
   def as_dict(self) -> Dict[str, Any]:
     """Return the configuration as a plain dictionary.
@@ -1381,9 +1459,34 @@ class QuantizeConfig:
   def expand_configs(cls, config: "QuantizeConfig") -> List["QuantizeConfig"]:
     """Expand a multi-component config into one config per target component.
 
+    Mutable fields (``exclude_layers``, ``repeated_blocks``, ``precision_plan``, ``svdq_kwargs``,
+    ``fp4_kwargs``, ``auto_precision``, ``observer``) are copied per expanded config, so sibling
+    components, the source config and caller-provided override containers never share mutable
+    state. Callables (``filter_fn``, ``calibrate_fn``, ``auto_precision["calibration_fn"]``) keep
+    their original reference.
+
+    Per-component override mappings accept only the keys read by this method
+    (``_COMPONENT_OVERRIDE_KEYS``): unknown keys raise ``ValueError`` and non-mapping overrides
+    raise ``TypeError``, validated for every component before any expanded config is built.
+
     :param config: Source config that may target multiple components.
     :returns: One derived config per component-specific quantization target.
     """
+
+    def clone(value: Any) -> Any:
+      if callable(value):
+        return value
+      if isinstance(value, dict):
+        return {key: clone(item) for key, item in value.items()}
+      if isinstance(value, list):
+        return [clone(item) for item in value]
+      return copy.deepcopy(value)
+
+    def clone_fields() -> Dict[str, Any]:
+      return {
+        field.name: clone(getattr(config, field.name))
+        for field in dataclasses.fields(config)
+      }
 
     # Transfer components_to_quantize to mutiple simple configs, each
     # with only 1 component to quantize, and the same quantization type.
@@ -1391,12 +1494,23 @@ class QuantizeConfig:
       return [config]
 
     if isinstance(config.components_to_quantize, list):
-      return [
-        dataclasses.replace(config, components_to_quantize=[component])
-        for component in config.components_to_quantize
-      ]
+      expanded = []
+      for component in config.components_to_quantize:
+        fields = clone_fields()
+        fields["components_to_quantize"] = [component]
+        expanded.append(dataclasses.replace(config, **fields))
+      return expanded
 
     if isinstance(config.components_to_quantize, dict):
+      for component, cfg in config.components_to_quantize.items():
+        if not isinstance(cfg, Mapping):
+          raise TypeError(f"components_to_quantize[{component!r}] must be a mapping of "
+                          f"per-component overrides, got {type(cfg).__name__}.")
+        unknown = sorted((key for key in cfg if key not in _COMPONENT_OVERRIDE_KEYS), key=repr)
+        if unknown:
+          raise ValueError(f"Unknown override key(s) {unknown} in "
+                           f"components_to_quantize[{component!r}]; allowed keys are "
+                           f"{sorted(_COMPONENT_OVERRIDE_KEYS)}.")
       expanded = []
       for component, cfg in config.components_to_quantize.items():
         component_quant_type = cfg.get("quant_type", config.quant_type)
@@ -1408,30 +1522,31 @@ class QuantizeConfig:
           config.fp4_kwargs if component_quant_type in ("nvfp4", "nvfp4_weight_only")
           and str(normalized_backend).upper() == "CACHE_DIT" else None,
         )
-        expanded.append(
-          dataclasses.replace(
-            config,
-            backend=cfg.get("backend", config.backend),
-            components_to_quantize=[component],
-            quant_type=component_quant_type,
-            exclude_layers=cfg.get("exclude_layers", config.exclude_layers),
-            regional_quantize=cfg.get("regional_quantize", config.regional_quantize),
-            repeated_blocks=cfg.get("repeated_blocks", config.repeated_blocks),
-            filter_fn=cfg.get("filter_fn", config.filter_fn),
-            per_tensor_fallback=cfg.get("per_tensor_fallback", config.per_tensor_fallback),
-            precision_plan=cfg.get("precision_plan", config.precision_plan),
-            calibrate_fn=cfg.get("calibrate_fn", config.calibrate_fn),
-            serialize_to=cfg.get("serialize_to", config.serialize_to),
-            svdq_kwargs=cfg.get("svdq_kwargs", config.svdq_kwargs),
-            fp8_fused_mlp=cfg.get("fp8_fused_mlp", config.fp8_fused_mlp),
-            fp4_fused_mlp=cfg.get("fp4_fused_mlp", config.fp4_fused_mlp),
-            mxfp4_block_size=cfg.get("mxfp4_block_size", config.mxfp4_block_size),
-            mxfp4_quantize_device=cfg.get("mxfp4_quantize_device", config.mxfp4_quantize_device),
-            verbose=cfg.get("verbose", config.verbose),
-            observer=cfg.get("observer", config.observer),
-            fp4_kwargs=component_fp4_kwargs,
-            auto_precision=cfg.get("auto_precision", config.auto_precision),
-          ))
+        overrides = {
+          "backend": component_backend,
+          "components_to_quantize": [component],
+          "quant_type": component_quant_type,
+          "exclude_layers": cfg.get("exclude_layers", config.exclude_layers),
+          "regional_quantize": cfg.get("regional_quantize", config.regional_quantize),
+          "repeated_blocks": cfg.get("repeated_blocks", config.repeated_blocks),
+          "filter_fn": cfg.get("filter_fn", config.filter_fn),
+          "per_tensor_fallback": cfg.get("per_tensor_fallback", config.per_tensor_fallback),
+          "precision_plan": cfg.get("precision_plan", config.precision_plan),
+          "calibrate_fn": cfg.get("calibrate_fn", config.calibrate_fn),
+          "serialize_to": cfg.get("serialize_to", config.serialize_to),
+          "svdq_kwargs": cfg.get("svdq_kwargs", config.svdq_kwargs),
+          "fp8_fused_mlp": cfg.get("fp8_fused_mlp", config.fp8_fused_mlp),
+          "fp4_fused_mlp": cfg.get("fp4_fused_mlp", config.fp4_fused_mlp),
+          "mxfp4_block_size": cfg.get("mxfp4_block_size", config.mxfp4_block_size),
+          "mxfp4_quantize_device": cfg.get("mxfp4_quantize_device", config.mxfp4_quantize_device),
+          "verbose": cfg.get("verbose", config.verbose),
+          "observer": cfg.get("observer", config.observer),
+          "fp4_kwargs": component_fp4_kwargs,
+          "auto_precision": cfg.get("auto_precision", config.auto_precision),
+        }
+        fields = clone_fields()
+        fields.update({key: clone(value) for key, value in overrides.items()})
+        expanded.append(dataclasses.replace(config, **fields))
       return expanded
 
     raise ValueError("components_to_quantize should be either a list or a dict.")

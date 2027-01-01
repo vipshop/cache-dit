@@ -173,6 +173,22 @@ def _file_index(name: str) -> int:
   return int(match.group(1))
 
 
+_REQUIRED_DIGESTS = ("source", "config", "tp_plan", "jobs", "output")
+# Optional digests. `sidecar` records the calibration-span sidecar (None for DQ, the sidecar content
+# digest for streaming PTQ) and `colwise_spans` records the reduced colwise SVDQ weight spans. Both are absent from
+# journals written before they existed, so a missing key reads as `null` and every older journal
+# stays resumable; native streaming journals record `colwise_spans: null`.
+_OPTIONAL_DIGESTS = ("sidecar", "colwise_spans")
+
+
+def _validate_optional_digest(value: Any, key: str, where: str) -> None:
+  if value is None:
+    return
+  if not isinstance(value, str) or _SHA256_RE.fullmatch(value) is None:
+    raise ValueError(f"Streaming journal {key} digest at {where} must be a 64-character "
+                     f"lowercase hex string or null, got {value!r}.")
+
+
 class StreamingJournal:
   """Persistent journal tracking streaming source digests and completed shards."""
 
@@ -201,7 +217,7 @@ class StreamingJournal:
     return bool(self.payload["completed"])
 
   @property
-  def digests(self) -> dict[str, str]:
+  def digests(self) -> dict[str, str | None]:
     return dict(self.payload["digests"])
 
   @property
@@ -245,6 +261,8 @@ class StreamingJournal:
     tp_rank: int,
     shard_size_bytes: int,
     digests: Mapping[str, str],
+    sidecar_digest: str | None = None,
+    colwise_spans_digest: str | None = None,
   ) -> "StreamingJournal":
     """Create and persist a fresh incomplete journal.
 
@@ -254,6 +272,8 @@ class StreamingJournal:
     :param tp_rank: Rank whose shard is being produced.
     :param shard_size_bytes: Output shard budget.
     :param digests: Source/config/TP-plan/job digests.
+    :param sidecar_digest: Optional digest of the calibration sidecar the run consumed.
+    :param colwise_spans_digest: Optional digest of the reduced colwise weight spans.
     :returns: The new journal.
     """
 
@@ -261,11 +281,15 @@ class StreamingJournal:
       raise ValueError(f"shard_size_bytes must be positive, got {shard_size_bytes!r}.")
     if not 0 <= tp_rank < tp_size:
       raise ValueError(f"tp_rank {tp_rank} is outside [0, {tp_size}).")
-    resolved = {
+    _validate_optional_digest(sidecar_digest, "sidecar", str(component_dir))
+    _validate_optional_digest(colwise_spans_digest, "colwise_spans", str(component_dir))
+    resolved: dict[str, Any] = {
       name: str(digests.get(name, ""))
       for name in ("source", "config", "tp_plan", "jobs")
     }
     resolved["output"] = ""
+    resolved["sidecar"] = sidecar_digest
+    resolved["colwise_spans"] = colwise_spans_digest
     payload: dict[str, Any] = {
       "format_version": STREAMING_FORMAT_VERSION,
       "component": component,
@@ -317,9 +341,10 @@ class StreamingJournal:
                        f"{shard_size!r}.")
     digests = payload.get("digests")
     if not isinstance(digests, dict) or not all(
-        isinstance(digests.get(name), str)
-        for name in ("source", "config", "tp_plan", "jobs", "output")):
+        isinstance(digests.get(name), str) for name in _REQUIRED_DIGESTS):
       raise ValueError(f"Streaming journal at {path} has incomplete digests.")
+    for name in _OPTIONAL_DIGESTS:
+      _validate_optional_digest(digests.get(name), name, str(path))
     if not isinstance(payload.get("completed"), bool):
       raise ValueError(f"Streaming journal at {path} has invalid completed flag.")
     output_bytes = payload.get("output_bytes")
@@ -412,6 +437,8 @@ class StreamingJournal:
     shard_size_bytes: int,
     digests: Mapping[str, str],
     target_specs: Mapping[str, tuple[tuple[int, ...], str]] | None = None,
+    expected_sidecar_digest: str | None = None,
+    expected_colwise_spans_digest: str | None = None,
   ) -> tuple[FileRecord, ...]:
     """Validate every journaled artifact and the recorded digests for resume.
 
@@ -422,6 +449,11 @@ class StreamingJournal:
     :param shard_size_bytes: Requested shard budget; must match the recorded budget.
     :param digests: Current source/config/TP-plan/job digests.
     :param target_specs: Optional expected ``key -> (shape, stored dtype)`` geometry.
+    :param expected_sidecar_digest: Optional calibration-sidecar digest the current run would
+      consume; compared against the recorded ``sidecar`` digest before any per-tensor work.
+    :param expected_colwise_spans_digest: Optional reduced colwise weight-span digest the current
+      run computed; compared against the recorded ``colwise_spans`` digest before any per-tensor
+      work.
     :returns: Verified complete file records.
     """
 
@@ -439,6 +471,14 @@ class StreamingJournal:
       if recorded.get(name) != str(digests.get(name, "")):
         raise ValueError(f"Cannot resume streaming checkpoint at {component_dir}: {name} "
                          "digest changed since the journal was written.")
+    if recorded.get("sidecar") != expected_sidecar_digest:
+      raise ValueError(f"Resume sidecar mismatch at {component_dir}: recorded "
+                       f"{recorded.get('sidecar')!r} != expected "
+                       f"{expected_sidecar_digest!r}.")
+    if recorded.get("colwise_spans") != expected_colwise_spans_digest:
+      raise ValueError(f"Resume colwise smooth span digest mismatch at {component_dir}: recorded "
+                       f"{recorded.get('colwise_spans')!r} != expected "
+                       f"{expected_colwise_spans_digest!r}.")
     records = self.files
     expected_total = 0
     for position, record in enumerate(records):

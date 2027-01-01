@@ -40,6 +40,7 @@ def _maybe_modify_attn_mask_npu(query: torch.Tensor,
   _AttnBackend._NATIVE_NPU,
   constraints=[],
   supports_context_parallel=True,
+  supports_return_lse=False,
 )
 def _native_npu_attention(
   query: torch.Tensor,
@@ -91,6 +92,7 @@ def _native_npu_attention(
   _AttnBackend._NPU_FIA,
   constraints=[],
   supports_context_parallel=True,
+  supports_return_lse=False,
 )
 def _npu_fused_infer_attention(
   query: torch.Tensor,
@@ -152,6 +154,7 @@ if _mindiesd_available:
     _AttnBackend._MINDIESD_LASER,
     constraints=[],
     supports_context_parallel=True,
+    supports_return_lse=False,
   )
   def _mindiesd_laser_attention(
     query: torch.Tensor,

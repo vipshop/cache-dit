@@ -110,6 +110,36 @@ def _run_rank_in_process(rank: int, argv: list[str]) -> None:
   entrypoint()
 
 
+# How long a local launcher waits for a worker to react to SIGTERM before escalating to SIGKILL.
+# A worker stuck in NCCL or DataLoader teardown ignores SIGTERM, and the launcher's shutdown
+# must not hang on it forever.
+_LOCAL_EXIT_GRACE_SECONDS = 10.0
+
+
+def _terminate_pending(pending: list[tuple[int, subprocess.Popen]],
+                       *,
+                       grace_seconds: float = 10.0) -> None:
+  """Stop the workers that have not exited yet, escalating from SIGTERM to SIGKILL.
+
+  SIGTERM alone cannot reclaim a worker that ignores it or is stuck in an uninterruptible
+  teardown, and an unbounded `wait()` would hang the launcher's shutdown forever.
+
+  :param pending: The `(rank, process)` pairs of the workers that have not exited yet, as
+    collected by :func:`_run_local`.
+  :param grace_seconds: How long each worker may take to exit after SIGTERM before it is killed.
+  """
+
+  for _, process in pending:
+    if process.poll() is None:
+      process.terminate()
+  for _, process in pending:
+    try:
+      process.wait(timeout=grace_seconds)
+    except subprocess.TimeoutExpired:
+      process.kill()
+      process.wait(timeout=grace_seconds)
+
+
 def _run_local(
   argv: list[str],
   world_size: int,
@@ -146,11 +176,7 @@ def _run_local(
       if pending:
         time.sleep(0.5)
   finally:
-    for _, process in pending:
-      if process.poll() is None:
-        process.terminate()
-    for _, process in pending:
-      process.wait()
+    _terminate_pending(pending, grace_seconds=_LOCAL_EXIT_GRACE_SECONDS)
 
 
 def _run_ray(

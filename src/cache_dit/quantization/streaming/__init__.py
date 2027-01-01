@@ -1,10 +1,12 @@
-"""Bounded-memory streaming conversion for cache-dit native FP8/NVFP4 checkpoints."""
+"""Bounded-memory streaming conversion for native FP8/NVFP4 and SVDQ checkpoints."""
 
 from __future__ import annotations
 
 from typing import Any
 
 __all__ = [
+  "SUPPORTED_STREAMING_DESCRIPTION",
+  "SVDQ_PTQ_STREAMING_REASON",
   "BindingRecord",
   "ComponentBinding",
   "CopyJob",
@@ -16,13 +18,18 @@ __all__ = [
   "SourceSlice",
   "SourceWeightIndex",
   "StreamingJournal",
+  "SvdqJobContext",
   "TensorRecord",
   "build_binding",
   "plan_tensor_parallel",
+  "quantize_svdq_local_linear",
   "run_streaming_conversion",
+  "streaming_quant_supported",
 ]
 
 _EXPORTS = {
+  "SUPPORTED_STREAMING_DESCRIPTION": (".support", "SUPPORTED_STREAMING_DESCRIPTION"),
+  "SVDQ_PTQ_STREAMING_REASON": (".support", "SVDQ_PTQ_STREAMING_REASON"),
   "BindingRecord": (".binding", "BindingRecord"),
   "ComponentBinding": (".binding", "ComponentBinding"),
   "CopyJob": (".binding", "CopyJob"),
@@ -35,6 +42,9 @@ _EXPORTS = {
   "ShardedSafetensorsWriter": (".writer", "ShardedSafetensorsWriter"),
   "TensorRecord": (".writer", "TensorRecord"),
   "StreamingJournal": (".journal", "StreamingJournal"),
+  "SvdqJobContext": (".svdq", "SvdqJobContext"),
+  "quantize_svdq_local_linear": (".svdq", "quantize_svdq_local_linear"),
+  "streaming_quant_supported": (".support", "streaming_quant_supported"),
   "ResourceMonitor": (".runner", "ResourceMonitor"),
   "SourceReader": (".runner", "SourceReader"),
   "run_streaming_conversion": (".runner", "run_streaming_conversion"),

@@ -5,6 +5,70 @@ from ...forward_pattern import ForwardPattern
 from ...v2.contracts import V2Contract
 from .common import _relaxed_assert
 
+# FLUX.2-Klein-KV replaces every block's attention processor with one of these two classes: they
+# read `kv_cache_mode` / `kv_cache` / `num_ref_tokens` from the forward kwargs and keep per-layer
+# reference-token K/V, so the model's loop contract differs from the plain FLUX.2 transformer.
+_FLUX2_KV_PROCESSORS = frozenset({"Flux2KVAttnProcessor", "Flux2KVParallelSelfAttnProcessor"})
+
+
+def _flux2_kv_processor_types() -> tuple:
+  """Return the FLUX.2 KV attention processor classes when this diffusers build ships them.
+
+  :returns: The processor classes, or an empty tuple on diffusers builds without KV processors.
+  """
+
+  try:
+    from diffusers.models.transformers.transformer_flux2 import (
+      Flux2KVAttnProcessor,
+      Flux2KVParallelSelfAttnProcessor,
+    )
+  except ImportError:
+    return ()
+  return (Flux2KVAttnProcessor, Flux2KVParallelSelfAttnProcessor)
+
+
+def _flux2_uses_kv_cache(transformer) -> bool:
+  """Whether a FLUX.2 transformer runs the FLUX.2-Klein-KV reference-KV attention processors.
+
+  The check looks at the block attention processors themselves (instance type, with a class-name
+  fallback for vendored processors), never at the pipeline class name: plain FLUX.2 and FLUX.2-Klein
+  transformers share the same class and must keep their old contract.
+
+  :param transformer: Candidate FLUX.2 transformer.
+  :returns: True when the transformer carries the FLUX.2 KV-cache attention processors.
+  """
+
+  processor_types = _flux2_kv_processor_types()
+  for blocks_attr in ("transformer_blocks", "single_transformer_blocks"):
+    blocks = getattr(transformer, blocks_attr, None)
+    if not blocks:
+      continue
+    processor = getattr(getattr(blocks[0], "attn", None), "processor", None)
+    if processor_types and isinstance(processor, processor_types):
+      return True
+    if type(processor).__name__ in _FLUX2_KV_PROCESSORS:
+      return True
+  return False
+
+
+def _flux2_kv_v2_contract(base: V2Contract) -> V2Contract:
+  """Add the FLUX.2-Klein-KV extract/cached KV protocol to a FLUX.2 contract.
+
+  `extract` is step 0 of the sampled schedule: every block must compute and the pass must not
+  record its reference-token residual as cache history for the shorter cached passes. The first
+  `cached` pass after an extract refreshes the residual buffers (coordinator default KV protocol),
+  and passes without reference images (`kv_cache_mode=None`) stay cacheable.
+
+  :param base: Contract carrying the shared FLUX.2 inputs.
+  :returns: Contract extended with the KV mode protocol.
+  """
+
+  return V2Contract(
+    force_compute_inputs=base.force_compute_inputs,
+    allowed_kv_modes=frozenset({None, "extract", "cached"}),
+    force_compute_kv_modes=frozenset({"extract"}),
+  )
+
 
 # NOTE: The registry returns the first class-name prefix that matches, so "_Flux3Klein" must be
 # registered before "Flux3". A modular pipeline still resolves through its own class name
@@ -116,6 +180,9 @@ def flux_adapter(pipe, **kwargs) -> BlockAdapter:
       )
   else:
     # Case for Flux2Transformer2DModel and NunchakuFluxTransformer2DModel
+    uses_kv_cache = _flux2_uses_kv_cache(pipe.transformer)
+    if uses_kv_cache:
+      v2_contract = _flux2_kv_v2_contract(v2_contract)
     return BlockAdapter(
       pipe=pipe,
       transformer=pipe.transformer,
@@ -129,6 +196,7 @@ def flux_adapter(pipe, **kwargs) -> BlockAdapter:
       ],
       check_forward_pattern=True,
       v2_contract=v2_contract,
+      required_cache_mode="v2" if uses_kv_cache else None,
       **kwargs,
     )
 
@@ -146,6 +214,9 @@ def flux2_klein_adapter(pipe, **kwargs) -> BlockAdapter:
   # Same policy as the other diffusers-family adapters: diffusers' own class is still checked
   # strictly, a vendored copy that exposes the identical two block stacks is accepted.
   _relaxed_assert(transformer, Flux2Transformer2DModel)
+  if _flux2_uses_kv_cache(transformer):
+    kwargs.setdefault("v2_contract", _flux2_kv_v2_contract(V2Contract()))
+    kwargs.setdefault("required_cache_mode", "v2")
 
   return BlockAdapter(
     pipe=pipe,
