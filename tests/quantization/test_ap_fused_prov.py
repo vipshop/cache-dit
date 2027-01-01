@@ -841,3 +841,134 @@ def test_manifest_execution_tamper_rejected_before_layer_replacement(tmp_path) -
     assert not hasattr(shell, "_is_quantized"), label
     _assert_unchanged(shell, snapshot)
   manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+class _StreamingCheckpointToy(nn.Module):
+  """Unsharded meta toy with one low and one high precision streaming candidate."""
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.col = nn.Linear(8, 12, bias=True, device="meta", dtype=torch.bfloat16)
+    self.rep = nn.Linear(8, 8, bias=True, device="meta", dtype=torch.bfloat16)
+
+
+def _streaming_recorded_plan(source_report: dict | None) -> tuple[dict, dict, dict]:
+  from cache_dit.quantization.precision_plan import LayerMeta
+  from cache_dit.quantization.streaming.exact_plan import (
+    _recorded_checkpoint_plan,
+    validate_streaming_exact_plan,
+  )
+
+  config = QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False)
+  metas = {
+    "col":
+    LayerMeta(full_name="col",
+              candidate_names=("col", ),
+              num_params=12 * 8,
+              leaf_name="col",
+              parent_path="",
+              weight_shape=(12, 8),
+              shard_mode=None,
+              tp_size=1,
+              has_bias=True),
+    "rep":
+    LayerMeta(full_name="rep",
+              candidate_names=("rep", ),
+              num_params=8 * 8,
+              leaf_name="rep",
+              parent_path="",
+              weight_shape=(8, 8),
+              shard_mode=None,
+              tp_size=1,
+              has_bias=True),
+  }
+  class_ref = f"{_StreamingCheckpointToy.__module__}:{_StreamingCheckpointToy.__qualname__}"
+  source_plan = {
+    "format_version": 1,
+    "match": "exact",
+    "model": {
+      "class": class_ref,
+      "candidate_fingerprint": "1" * 64,
+    },
+    "low_quant_type": "float8_per_row",
+    "high_layers": {
+      "rep": "float8_weight_only"
+    },
+    "low_layers": {
+      "col": "float8_per_row"
+    },
+    "candidate_layers": ["col", "rep"],
+    "supported_low_layers": ["col", "rep"],
+    "topology": {
+      "world_size": 1
+    },
+  }
+  if source_report is not None:
+    source_plan["report"] = source_report
+  resolved = validate_streaming_exact_plan(source_plan)
+  recorded = _recorded_checkpoint_plan(resolved,
+                                       metas,
+                                       shell=_StreamingCheckpointToy(),
+                                       config=config,
+                                       tp_size=1)
+  return config, resolved, recorded
+
+
+@pytest.mark.parametrize("flags", [
+  {
+    "fp8_fused_mlp": True,
+    "fp4_fused_mlp": False
+  },
+  {
+    "fp8_fused_mlp": False,
+    "fp4_fused_mlp": True
+  },
+])
+def test_streaming_recorded_plan_rebinds_fused_execution_and_loads(flags: dict) -> None:
+  """Streaming checkpoints record their own unfused execution flags, not the source plan's."""
+
+  from cache_dit.quantization.auto_precision_plan import _validate_plan_execution
+  from cache_dit.quantization.serialization import _config_snapshot, _restore_config
+
+  source_report = {"policy": "fixed_role", "execution": dict(flags)}
+  config, resolved, recorded = _streaming_recorded_plan(source_report)
+  assert resolved["report"]["execution"] == flags
+  assert resolved["report"] == {"policy": "fixed_role", "execution": flags}
+  assert source_report == {"policy": "fixed_role", "execution": flags}
+  assert recorded["report"]["policy"] == "fixed_role"
+  assert recorded["report"]["execution"] == {"fp8_fused_mlp": False, "fp4_fused_mlp": False}
+  assert validate_auto_precision_plan_data(recorded) == recorded
+
+  snapshot = _config_snapshot(config)
+  assert snapshot["fp8_fused_mlp"] is False and snapshot["fp4_fused_mlp"] is False
+  restored = _restore_config(snapshot)
+  _validate_plan_execution(restored, recorded)
+  assert validate_auto_precision_plan_snapshot(_StreamingCheckpointToy(),
+                                               restored,
+                                               recorded,
+                                               topology={"world_size": 1}) == recorded
+  stale = copy.deepcopy(recorded)
+  stale["report"] = copy.deepcopy(resolved["report"])
+  with pytest.raises(ValueError, match="execution mismatch"):
+    _validate_plan_execution(restored, stale)
+
+
+@pytest.mark.parametrize("source_report", [{"policy": "observer"}, None])
+def test_streaming_recorded_plan_without_source_execution_stays_loadable(
+    source_report: dict | None) -> None:
+  """Legacy source plans without execution keep their recorded report and still load."""
+
+  from cache_dit.quantization.auto_precision_plan import _validate_plan_execution
+  from cache_dit.quantization.serialization import _config_snapshot, _restore_config
+
+  config, resolved, recorded = _streaming_recorded_plan(source_report)
+  expected = dict(source_report) if source_report is not None else {}
+  assert resolved.get("report", {}) == expected
+  assert recorded["report"] == expected
+  assert validate_auto_precision_plan_data(recorded) == recorded
+  restored = _restore_config(_config_snapshot(config))
+  _validate_plan_execution(restored, recorded)
+  assert validate_auto_precision_plan_snapshot(_StreamingCheckpointToy(),
+                                               restored,
+                                               recorded,
+                                               topology={"world_size": 1}) == recorded
