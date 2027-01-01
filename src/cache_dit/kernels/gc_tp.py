@@ -29,7 +29,9 @@ __all__ = [
   "gc_tp_fp8_scaled_gemm_allreduce",
   "gc_tp_fp8_scaled_gemm_reducescatter",
   "gc_tp_fp8_weight_only_gemm_allreduce",
+  "gc_tp_nvfp4_allgather_gemm",
   "gc_tp_nvfp4_gemm_allreduce",
+  "gc_tp_nvfp4_gemm_reducescatter",
   "gc_tp_nvfp4_weight_only_gemm_allreduce",
   "gc_tp_svdq_w8a8_allgather_gemm",
   "gc_tp_svdq_w8a8_gemm_allreduce",
@@ -359,6 +361,9 @@ def _rs_row_plans(
   if mode == "svdq_w8a8":
     m_local = ((batch_size * m_local + 127) // 128) * 128
     m_peer = ((batch_size * m_peer + 127) // 128) * 128
+  elif mode == "nvfp4":
+    m_local = batch_size * m_local
+    m_peer = batch_size * m_peer
   local_rows = _select_row_counts(
     mode,
     m_local,
@@ -558,6 +563,39 @@ class _DynamicScaledPlan:
                 wscales: torch.Tensor, gx: torch.Tensor, wglobal_scales: torch.Tensor,
                 out: torch.Tensor) -> None:
     self._plan_for(qx.size(0)).run_nvfp4(qx, weight, sx, wscales, gx, wglobal_scales, out)
+
+  def run_nvfp4_rs(
+    self,
+    qx_local: torch.Tensor,
+    sx_local: torch.Tensor,
+    gx_local: torch.Tensor,
+    qx_peer: torch.Tensor,
+    sx_peer: torch.Tensor,
+    gx_peer: torch.Tensor,
+    weight: torch.Tensor,
+    wscales: torch.Tensor,
+    wglobal_scales: torch.Tensor,
+    out: torch.Tensor,
+    global_m: int,
+    batch_size: int = 1,
+  ) -> None:
+    self._plan_for(global_m, batch_size).run_nvfp4_rs(qx_local, sx_local, gx_local, qx_peer,
+                                                      sx_peer, gx_peer, weight, wscales,
+                                                      wglobal_scales, out, global_m, batch_size)
+
+  def run_nvfp4_ag(
+    self,
+    x_local: torch.Tensor,
+    weight: torch.Tensor,
+    wscales: torch.Tensor,
+    wglobal_scales: torch.Tensor,
+    bias: torch.Tensor | None,
+    out: torch.Tensor,
+    global_m: int,
+    batch_size: int = 1,
+  ) -> None:
+    self._plan_for(global_m, batch_size).run_nvfp4_ag(x_local, weight, wscales, wglobal_scales,
+                                                      bias, out, global_m, batch_size)
 
   def run_fp8_weight_only(self, x: torch.Tensor, weight: torch.Tensor, wscales: torch.Tensor,
                           out: torch.Tensor) -> None:
@@ -932,7 +970,7 @@ def _validate_sp_collective(
   if tp_size != 2:
     # TODO(tp-sp): extend RS/AG gc_tp beyond TP2 (e.g. TP4 Copy Engine).
     return f"tp_overlap with {collective!r} requires TP2, got TP{tp_size}"
-  if mode not in ("per_row", "per_block", "bf16", "svdq_w8a8"):
+  if mode not in ("per_row", "per_block", "bf16", "svdq_w8a8", "nvfp4"):
     return f"Unsupported mode {mode!r} for {collective!r} gc_tp"
   if collective == "all_gather" and mode == "bf16" and k_pad % 8:
     return f"BF16 all_gather gc_tp requires K multiple of 8, got K={k_pad}"
@@ -990,8 +1028,9 @@ def open_gc_tp_session(
   """Open a group-scoped dynamic gc_tp session for TP AR/RS/AG FP8, NVFP4, SVDQ W8A8, and BF16
   layers.
 
-  TP4 and TP8 dynamic sessions support AllReduce overlap for ``bf16``, scaled FP8 modes, and
-  ``nvfp4``; TP4 sessions also overlap ``svdq_w8a8``.
+  TP2 dynamic sessions support AllReduce/ReduceScatter/AllGather overlap for ``bf16``, scaled FP8
+  modes, ``svdq_w8a8``, and ``nvfp4``. TP4 and TP8 dynamic sessions support AllReduce overlap for
+  ``bf16``, scaled FP8 modes, and ``nvfp4``; TP4 sessions also overlap ``svdq_w8a8``.
 
   :param group: TP2, TP4, or TP8 process group.
   :param layer_specs: Per-layer ``(Npad, Kpad, mode[, collective])`` tuples in module order.
@@ -1128,8 +1167,9 @@ def gc_tp_plans(
 
   Each request is ``((M, Npad, Kpad), mode, row_counts[, collective[, batch_size]])``. Native FP8
   scale modes (``per_row``, ``per_tensor``, ``per_block``), ``bf16``, ``nvfp4`` (AllReduce on
-  TP2/TP4/TP8), and ``svdq_w8a8`` produce BF16; ``mode=None`` selects unit-scale E4M3. TP8 CE
-  plans use 128-aligned non-last row segments sized to the 27-slot staging ring.
+  TP2/TP4/TP8; ReduceScatter/AllGather on TP2), and ``svdq_w8a8`` produce BF16; ``mode=None``
+  selects unit-scale E4M3. TP8 CE plans use 128-aligned non-last row segments sized to the
+  27-slot staging ring.
 
   :param group: Tensor-parallel process group (TP2, TP4, or TP8).
   :param requests: Sequence of static plan requests per rank.
@@ -1212,8 +1252,12 @@ def gc_tp_plans(
   need_whole_bytes = []
   for shape, mode, _, collective, batch_size in unique_parsed:
     if collective != "all_gather":
-      rows_need = (max(128, ((batch_size * ((shape[0] + 1) // 2) + 127) // 128) *
-                       128) if collective == "reduce_scatter" and mode == "svdq_w8a8" else shape[0])
+      if collective == "reduce_scatter" and mode == "svdq_w8a8":
+        rows_need = max(128, ((batch_size * ((shape[0] + 1) // 2) + 127) // 128) * 128)
+      elif collective == "reduce_scatter" and mode == "nvfp4":
+        rows_need = max(128, batch_size * ((shape[0] + 1) // 2))
+      else:
+        rows_need = shape[0]
       need_whole_bytes.append(rows_need * shape[1] * _MODE_SPECS[mode].elem_bytes)
       continue
     m_half = (shape[0] + 1) // 2
@@ -1867,6 +1911,191 @@ def _fake_nvfp4(
   return qx.new_empty((qx.size(0), weight.size(0)), dtype=torch.bfloat16)
 
 
+def _check_nvfp4_rs_operands(
+  qx_local: torch.Tensor,
+  sx_local: torch.Tensor,
+  gx_local: torch.Tensor,
+  qx_peer: torch.Tensor,
+  sx_peer: torch.Tensor,
+  gx_peer: torch.Tensor,
+  weight: torch.Tensor,
+  wscales: torch.Tensor,
+  wglobal_scales: torch.Tensor,
+  global_m: int,
+  batch_size: int,
+  local_m: int,
+) -> None:
+  torch._check(qx_local.dim() == 2 and qx_peer.dim() == 2 and weight.dim() == 2)
+  torch._check(qx_local.device == weight.device and qx_local.device.type == "cuda")
+  torch._check(qx_local.dtype == qx_peer.dtype == weight.dtype == torch.float4_e2m1fn_x2)
+  torch._check(qx_local.is_contiguous() and qx_peer.is_contiguous() and weight.is_contiguous())
+  torch._check(batch_size > 0 and global_m >= 2 and local_m > 0)
+  torch._check(local_m == (global_m + 1) // 2 or local_m == global_m - (global_m + 1) // 2)
+  peer_m = global_m - local_m
+  packed_k = weight.size(1)
+  n_pad = weight.size(0)
+  k_pad = packed_k * 2
+  torch._check(k_pad % 256 == 0 and n_pad % 128 == 0)
+  torch._check(qx_local.size(0) == batch_size * local_m)
+  torch._check(qx_peer.size(0) == batch_size * peer_m)
+  torch._check(qx_local.size(1) == packed_k and qx_peer.size(1) == packed_k)
+  for qx, sx, gx, rows in ((qx_local, sx_local, gx_local, batch_size * local_m),
+                           (qx_peer, sx_peer, gx_peer, batch_size * peer_m)):
+    torch._check(sx.device == qx.device and gx.device == qx.device)
+    torch._check(qx.dtype == torch.float4_e2m1fn_x2 and qx.is_contiguous())
+    torch._check(sx.dtype == torch.float8_e4m3fn and sx.is_contiguous())
+    torch._check(sx.numel() == ((rows + 127) // 128) * (k_pad // 64) * 512)
+    torch._check(gx.dtype == torch.float32 and gx.dim() == 1 and gx.is_contiguous())
+    torch._check(gx.numel() == rows)
+  torch._check(wscales.device == weight.device and wscales.dtype == torch.float8_e4m3fn)
+  torch._check(wscales.is_contiguous())
+  torch._check(wscales.numel() == (n_pad // 128) * (k_pad // 64) * 512)
+  torch._check(wglobal_scales.device == weight.device)
+  torch._check(wglobal_scales.dtype == torch.float32 and wglobal_scales.dim() == 1)
+  torch._check(wglobal_scales.is_contiguous() and wglobal_scales.numel() == n_pad)
+
+
+def _check_nvfp4_ag_operands(
+  x_local: torch.Tensor,
+  weight: torch.Tensor,
+  wscales: torch.Tensor,
+  wglobal_scales: torch.Tensor,
+  bias: torch.Tensor | None,
+  global_m: int,
+  batch_size: int,
+) -> None:
+  torch._check(x_local.dim() == 2 and weight.dim() == 2)
+  torch._check(x_local.device == weight.device and x_local.device.type == "cuda")
+  torch._check(x_local.dtype == torch.bfloat16 and x_local.is_contiguous())
+  torch._check(weight.dtype == torch.float4_e2m1fn_x2 and weight.is_contiguous())
+  packed_k = weight.size(1)
+  n_pad = weight.size(0)
+  k_pad = packed_k * 2
+  torch._check(global_m >= 2 and batch_size > 0 and x_local.size(1) == k_pad)
+  torch._check(k_pad % 256 == 0 and n_pad % 128 == 0)
+  _check_ag_local_rows(x_local.size(0), global_m, batch_size)
+  torch._check(wscales.device == weight.device and wscales.dtype == torch.float8_e4m3fn)
+  torch._check(wscales.is_contiguous())
+  torch._check(wscales.numel() == (n_pad // 128) * (k_pad // 64) * 512)
+  torch._check(wglobal_scales.device == weight.device)
+  torch._check(wglobal_scales.dtype == torch.float32 and wglobal_scales.dim() == 1)
+  torch._check(wglobal_scales.is_contiguous() and wglobal_scales.numel() == n_pad)
+  if bias is not None:
+    torch._check(bias.device == weight.device and bias.dtype == torch.bfloat16)
+    torch._check(bias.dim() == 1 and bias.is_contiguous() and bias.numel() == n_pad)
+
+
+@torch.library.custom_op("cache_dit_cuda_ops::gc_tp_nvfp4_gemm_reducescatter",
+                         mutates_args=(),
+                         device_types="cuda")
+def gc_tp_nvfp4_gemm_reducescatter(
+  qx_local: torch.Tensor,
+  sx_local: torch.Tensor,
+  gx_local: torch.Tensor,
+  qx_peer: torch.Tensor,
+  sx_peer: torch.Tensor,
+  gx_peer: torch.Tensor,
+  weight: torch.Tensor,
+  wscales: torch.Tensor,
+  wglobal_scales: torch.Tensor,
+  plan: int,
+  global_m: int,
+  batch_size: int = 1,
+  local_m: int = -1,
+) -> torch.Tensor:
+  """Compute TP2 two-level NVFP4 GEMM + BF16 ReduceScatter for this rank's sequence shard.
+
+  :param qx_local: Packed E2M1 activation for this rank's shard ``[B * m_local, Kpad / 2]``.
+  :param sx_local: Canonical UE4M3 block scales for ``qx_local``.
+  :param gx_local: Per-row FP32 global scales for ``qx_local`` ``[B * m_local]``.
+  :param qx_peer: Packed E2M1 activation for the peer shard ``[B * m_peer, Kpad / 2]``.
+  :param sx_peer: Canonical UE4M3 block scales for ``qx_peer``.
+  :param gx_peer: Per-row FP32 global scales for ``qx_peer`` ``[B * m_peer]``.
+  :param weight: Packed E2M1 weight ``[Npad, Kpad / 2]`` on CUDA.
+  :param wscales: Canonical UE4M3 weight block scales.
+  :param wglobal_scales: Per-output-channel FP32 weight global scales ``[Npad]``.
+  :param plan: Active NVFP4 ReduceScatter plan id.
+  :param global_m: Global sequence length per batch.
+  :param batch_size: Batch size.
+  :param local_m: Local sequence shard length (negative infers from the plan rank).
+  :returns: Local shard BF16 output ``[B * m_local, Npad]``.
+  """
+  plan_obj = _require_plan(plan, "NVFP4 RS")
+  out_m = _resolve_rs_local_m(batch_size * global_m, batch_size, plan, local_m)
+  out = qx_local.new_empty((batch_size * out_m, weight.size(0)), dtype=torch.bfloat16)
+  plan_obj.run_nvfp4_rs(qx_local, sx_local, gx_local, qx_peer, sx_peer, gx_peer, weight, wscales,
+                        wglobal_scales, out, global_m, batch_size)
+  return out
+
+
+@gc_tp_nvfp4_gemm_reducescatter.register_fake
+def _fake_nvfp4_rs(
+  qx_local: torch.Tensor,
+  sx_local: torch.Tensor,
+  gx_local: torch.Tensor,
+  qx_peer: torch.Tensor,
+  sx_peer: torch.Tensor,
+  gx_peer: torch.Tensor,
+  weight: torch.Tensor,
+  wscales: torch.Tensor,
+  wglobal_scales: torch.Tensor,
+  plan: int,
+  global_m: int,
+  batch_size: int = 1,
+  local_m: int = -1,
+) -> torch.Tensor:
+  out_m = _resolve_rs_local_m(batch_size * global_m, batch_size, plan, local_m)
+  _check_nvfp4_rs_operands(qx_local, sx_local, gx_local, qx_peer, sx_peer, gx_peer, weight, wscales,
+                           wglobal_scales, global_m, batch_size, out_m)
+  return qx_local.new_empty((batch_size * out_m, weight.size(0)), dtype=torch.bfloat16)
+
+
+@torch.library.custom_op("cache_dit_cuda_ops::gc_tp_nvfp4_allgather_gemm",
+                         mutates_args=(),
+                         device_types="cuda")
+def gc_tp_nvfp4_allgather_gemm(
+  x_local: torch.Tensor,
+  weight: torch.Tensor,
+  wscales: torch.Tensor,
+  wglobal_scales: torch.Tensor,
+  bias: torch.Tensor | None,
+  plan: int,
+  global_m: int,
+  batch_size: int = 1,
+) -> torch.Tensor:
+  """Overlap TP2 CE-DMA BF16 AllGather with full-width NVFP4 quantize + GEMM.
+
+  :param x_local: Local BF16 sequence-shard activation ``[B * m_local, Kpad]`` on CUDA.
+  :param weight: Packed E2M1 weight ``[Npad, Kpad / 2]`` on CUDA.
+  :param wscales: Canonical UE4M3 weight block scales.
+  :param wglobal_scales: Per-output-channel FP32 weight global scales ``[Npad]``.
+  :param bias: Optional BF16 output bias ``[Npad]`` applied in the FP32 GEMM epilogue.
+  :param plan: Active NVFP4 AllGather plan id.
+  :param global_m: Global sequence length per batch.
+  :param batch_size: Batch size.
+  :returns: Gathered-sequence BF16 output ``[B * global_m, Npad]``.
+  """
+  plan_obj = _require_plan(plan, "NVFP4 AG")
+  out = x_local.new_empty((batch_size * global_m, weight.size(0)), dtype=torch.bfloat16)
+  plan_obj.run_nvfp4_ag(x_local, weight, wscales, wglobal_scales, bias, out, global_m, batch_size)
+  return out
+
+
+@gc_tp_nvfp4_allgather_gemm.register_fake
+def _fake_nvfp4_ag(
+  x_local: torch.Tensor,
+  weight: torch.Tensor,
+  wscales: torch.Tensor,
+  wglobal_scales: torch.Tensor,
+  bias: torch.Tensor | None,
+  plan: int,
+  global_m: int,
+  batch_size: int = 1,
+) -> torch.Tensor:
+  _check_nvfp4_ag_operands(x_local, weight, wscales, wglobal_scales, bias, global_m, batch_size)
+  return x_local.new_empty((batch_size * global_m, weight.size(0)), dtype=torch.bfloat16)
+
+
 @torch.library.custom_op("cache_dit_cuda_ops::gc_tp_fp8_weight_only_gemm_allreduce",
                          mutates_args=(),
                          device_types="cuda")
@@ -1967,6 +2196,8 @@ if _HAS_ORDERED_EFFECTS:
       gc_tp_bf16_gemm_allreduce,
       gc_tp_fp8_weight_only_gemm_allreduce,
       gc_tp_nvfp4_gemm_allreduce,
+      gc_tp_nvfp4_gemm_reducescatter,
+      gc_tp_nvfp4_allgather_gemm,
       gc_tp_nvfp4_weight_only_gemm_allreduce,
       gc_tp_svdq_w8a8_gemm_allreduce,
       gc_tp_fp8_scaled_gemm_reducescatter,

@@ -2410,7 +2410,8 @@ def test_tp_overlap_spec_is_device_independent() -> None:
   nv = NVFP4Linear(128, 128, bias=False)
   nspec = nv.tp_overlap_spec("all_reduce")
   assert nspec is not None and nspec.mode == "nvfp4"
-  assert nv.tp_overlap_spec("all_gather") is None
+  assert nv.tp_overlap_spec("all_gather") is not None
+  assert nv.tp_overlap_spec("reduce_scatter") is not None
 
   fp8_wo = QW8A16Linear(128, 128, bias=False)
   wo_spec = fp8_wo.tp_overlap_spec("all_reduce")
