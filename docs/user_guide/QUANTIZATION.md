@@ -210,6 +210,8 @@ cache_dit.enable_cache(
 )
 ```
 
+Each per-component mapping is expanded into an independent config whose mutable fields (`exclude_layers`, `repeated_blocks`, `precision_plan`, `svdq_kwargs`, `fp4_kwargs`, `auto_precision`, `observer`) never share state with sibling components or with the source config, and unknown override keys raise `ValueError` instead of being silently ignored.
+
 Or, directly call the <span style="color:#c77dff;">quantize</span> API for more fine-grained control.
 
 ```python

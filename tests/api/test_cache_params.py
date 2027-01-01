@@ -871,3 +871,211 @@ def test_enable_cache_rejects_policy_without_num_inference_steps():
     cache_dit.enable_cache(adapter,
                            cache_config=DBCacheConfig(steps_computation_mask_policy="fast"))
   assert not getattr(transformer, "_is_cached", False)
+
+
+def _allow_all_quant_backends(monkeypatch):
+  """Make `QuantizeConfig` construction independent of optional backend packages."""
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+
+
+_EXPECTED_COMPONENT_OVERRIDE_KEYS = frozenset({
+  "auto_precision",
+  "backend",
+  "calibrate_fn",
+  "exclude_layers",
+  "filter_fn",
+  "fp4_fused_mlp",
+  "fp4_kwargs",
+  "fp8_fused_mlp",
+  "mxfp4_block_size",
+  "mxfp4_quantize_device",
+  "observer",
+  "per_tensor_fallback",
+  "precision_plan",
+  "quant_type",
+  "regional_quantize",
+  "repeated_blocks",
+  "serialize_to",
+  "svdq_kwargs",
+  "verbose",
+})
+
+
+def test_quantize_config_expand_isolates_mutable_fields(monkeypatch):
+  from cache_dit import QuantizeConfig
+
+  _allow_all_quant_backends(monkeypatch)
+  config = QuantizeConfig(
+    quant_type="float8_per_row",
+    exclude_layers=["a"],
+    repeated_blocks=["b"],
+    precision_plan={"to_q": "float8_per_row"},
+    observer={
+      "enabled": False,
+      "json_path": "obs.json",
+      "layer_name_patterns": ["attn"]
+    },
+    components_to_quantize={
+      "transformer": {
+        "quant_type": "float8_per_block"
+      },
+      "text_encoder": {},
+    },
+  )
+  first, second = QuantizeConfig.expand_configs(config)
+  assert first.quant_type == "float8_per_block"
+  assert second.quant_type == "float8_per_row"
+  assert first.exclude_layers is not second.exclude_layers
+  assert first.exclude_layers is not config.exclude_layers
+  assert first.repeated_blocks is not second.repeated_blocks
+  assert first.precision_plan is not second.precision_plan
+  assert first.observer is not second.observer
+  assert first.observer.layer_name_patterns is not config.observer.layer_name_patterns
+  first.exclude_layers.append("mutated")
+  first.repeated_blocks.append("mutated")
+  first.precision_plan["to_k"] = "float8_per_block"
+  first.observer.max_steps = 9
+  assert second.exclude_layers == ["a"]
+  assert config.exclude_layers == ["a"]
+  assert second.repeated_blocks == ["b"]
+  assert config.repeated_blocks == ["b"]
+  assert second.precision_plan == {"to_q": "float8_per_row"}
+  assert config.precision_plan == {"to_q": "float8_per_row"}
+  assert second.observer.max_steps == 1
+  assert config.observer.max_steps == 1
+
+  caller_exclude = ["shared"]
+  override_config = QuantizeConfig(
+    quant_type="float8_per_row",
+    components_to_quantize={"transformer": {
+      "exclude_layers": caller_exclude
+    }},
+  )
+  override_first = QuantizeConfig.expand_configs(override_config)[0]
+  assert override_first.exclude_layers is not caller_exclude
+  override_first.exclude_layers.append("mutated")
+  assert caller_exclude == ["shared"]
+
+  list_config = QuantizeConfig(
+    quant_type="float8_per_row",
+    exclude_layers=["a"],
+    components_to_quantize=["transformer", "text_encoder"],
+  )
+  list_first, list_second = QuantizeConfig.expand_configs(list_config)
+  assert list_first.exclude_layers is not list_second.exclude_layers
+  assert list_first.exclude_layers is not list_config.exclude_layers
+  list_first.exclude_layers.append("mutated")
+  assert list_second.exclude_layers == ["a"]
+  assert list_config.exclude_layers == ["a"]
+
+
+def test_quantize_config_expand_validates_component_overrides(monkeypatch):
+  from cache_dit import QuantizeConfig
+  from cache_dit.quantization.config import _COMPONENT_OVERRIDE_KEYS
+
+  _allow_all_quant_backends(monkeypatch)
+  config = QuantizeConfig(quant_type="float8_per_row")
+  expanded = QuantizeConfig.expand_configs(config)
+  assert len(expanded) == 1
+  assert expanded[0] is config
+
+  assert _COMPONENT_OVERRIDE_KEYS == _EXPECTED_COMPONENT_OVERRIDE_KEYS
+
+  unknown = QuantizeConfig(
+    quant_type="float8_per_row",
+    components_to_quantize={"transformer": {
+      "unknown_subkey_xyz": 1
+    }},
+  )
+  with pytest.raises(ValueError) as excinfo:
+    QuantizeConfig.expand_configs(unknown)
+  message = str(excinfo.value)
+  assert "transformer" in message
+  assert "unknown_subkey_xyz" in message
+  assert "allowed keys" in message
+
+  later_unknown = QuantizeConfig(
+    quant_type="float8_per_row",
+    components_to_quantize={
+      "transformer": {},
+      "text_encoder": {
+        "unknown_subkey_xyz": 1
+      },
+    },
+  )
+  with pytest.raises(ValueError, match="text_encoder"):
+    QuantizeConfig.expand_configs(later_unknown)
+
+  non_mapping = QuantizeConfig(
+    quant_type="float8_per_row",
+    components_to_quantize={"transformer": "float8_per_block"},
+  )
+  with pytest.raises(TypeError, match="transformer") as excinfo:
+    QuantizeConfig.expand_configs(non_mapping)
+  assert "str" in str(excinfo.value)
+
+
+def test_quantize_config_expand_legal_overrides_keep_values(monkeypatch):
+  from cache_dit import QuantizeConfig
+
+  _allow_all_quant_backends(monkeypatch)
+  filter_fn = lambda module, name: True
+  calibrate_fn = lambda model: None
+  config = QuantizeConfig(
+    backend="cache_dit",
+    quant_type="nvfp4",
+    exclude_layers=["base"],
+    repeated_blocks=["base_block"],
+    fp4_kwargs={"weight_scale_search": "4o6"},
+    components_to_quantize={
+      "transformer": {
+        "quant_type": "nvfp4",
+        "backend": "cache_dit",
+        "exclude_layers": ["t"],
+        "regional_quantize": False,
+        "repeated_blocks": ["tb"],
+        "filter_fn": filter_fn,
+        "per_tensor_fallback": False,
+        "fp4_kwargs": {
+          "weight_scale_search": "rtn"
+        },
+        "fp4_fused_mlp": True,
+        "verbose": True,
+        "observer": {
+          "enabled": False,
+          "json_path": "obs.json"
+        },
+      },
+      "text_encoder": {
+        "quant_type": "float8_per_row",
+        "backend": "torchao",
+        "precision_plan": {
+          "to_q": "float8_per_row"
+        },
+        "calibrate_fn": calibrate_fn,
+      },
+    },
+  )
+  by_component = {
+    cfg.components_to_quantize[0]: cfg
+    for cfg in QuantizeConfig.expand_configs(config)
+  }
+  transformer = by_component["transformer"]
+  assert transformer.exclude_layers == ["t"]
+  assert transformer.regional_quantize is False
+  assert transformer.repeated_blocks == ["tb"]
+  assert transformer.filter_fn is filter_fn
+  assert transformer.per_tensor_fallback is False
+  assert transformer.fp4_kwargs == {"weight_scale_search": "rtn"}
+  assert transformer.fp4_fused_mlp is True
+  assert transformer.verbose is True
+  assert transformer.observer.json_path == "obs.json"
+  assert transformer.component_quant_types() == {"transformer": "nvfp4"}
+  text_encoder = by_component["text_encoder"]
+  assert text_encoder.quant_type == "float8_per_row"
+  assert text_encoder.precision_plan == {"to_q": "float8_per_row"}
+  assert text_encoder.calibrate_fn is calibrate_fn
+  assert text_encoder.fp4_kwargs is None
+  assert text_encoder.component_quant_types() == {"text_encoder": "float8_per_row"}
