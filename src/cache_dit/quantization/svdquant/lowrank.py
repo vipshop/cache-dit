@@ -83,18 +83,17 @@ def _run_full_svd(
   svd_dtype: torch.dtype,
   driver: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.dtype]:
+  # torch.linalg.svd has no float16/bfloat16 kernel, so promote those inputs
+  # directly instead of issuing a call that always raises and retrying.
+  if svd_dtype in (torch.float16, torch.bfloat16):
+    svd_dtype = torch.float32
+
   svd_kwargs = {"full_matrices": False}
   if driver is not None:
     svd_kwargs["driver"] = driver
 
-  try:
-    u, s, vh = torch.linalg.svd(weight.to(dtype=svd_dtype), **svd_kwargs)
-    factor_dtype = svd_dtype
-  except (NotImplementedError, RuntimeError):
-    if svd_dtype not in (torch.float16, torch.bfloat16):
-      raise
-    u, s, vh = torch.linalg.svd(weight.to(dtype=torch.float32), full_matrices=False)
-    factor_dtype = torch.float32
+  u, s, vh = torch.linalg.svd(weight.to(dtype=svd_dtype), **svd_kwargs)
+  factor_dtype = svd_dtype
 
   up = u[:, :rank] * s[:rank]
   down = vh[:rank]
@@ -118,8 +117,15 @@ def decompose_lowrank_residual(
   :param output_dtype: Output dtype for the returned tensors. Defaults to the
     input `weight.dtype`.
   :param svd_precision: Precision mode for the low-rank decomposition.
-    `"low"` uses randomized `torch.svd_lowrank`, `"medium"` uses the default
-    full SVD route, and `"high"` uses float64 SVD with CUDA `gesvd`.
+    `"low"` uses the seeded randomized `torch.svd_lowrank` and is the default
+    fast path. `"medium"` uses the full LAPACK/cuSOLVER SVD and promotes
+    float16/bfloat16 inputs to float32 before the call. `"high"` runs the full
+    SVD in float64 with `driver="gesvd"` on CUDA: `driver=None` makes
+    `torch.linalg.svd` try the Jacobi `gesvdj` solver first, while `gesvd` is
+    the QR-based solver requested by issue `#964`; CPU inputs use the default
+    float64 SVD driver. The `"high"` route is much slower than the randomized
+    split (over two orders of magnitude on a full diffusion transformer) and
+    is intended for offline diagnostics rather than default PTQ.
 
   :returns: A tuple `(down, up, residual)` where `up @ down` is the rank-`rank`
   approximation of `weight`, `down` has shape `[rank, in_features]`, `up` has

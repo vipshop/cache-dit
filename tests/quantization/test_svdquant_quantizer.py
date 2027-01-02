@@ -958,7 +958,10 @@ def test_decompose_lowrank_residual_medium_retries_in_float32(
     svd_precision="medium",
   )
 
-  assert calls == [(torch.bfloat16, None), (torch.float32, None)]
+  # fp16/bf16 weights are promoted to float32 before `torch.linalg.svd`, so the
+  # simulated bf16 failure above must never fire; a regression back to trying
+  # bf16 first would add a bfloat16 entry to `calls` and fail this exact check.
+  assert calls == [(torch.float32, None)]
   assert torch.isfinite(down).all()
   assert torch.isfinite(up).all()
   assert torch.isfinite(residual).all()
@@ -1267,3 +1270,288 @@ def test_svdquant_streaming_memory_peak_is_lower() -> None:
       )],
     ))
   assert savings_pct >= _STREAMING_MEMORY_THRESHOLD_PCT
+
+
+# QN11: SVD refinement knob passthrough, calibrate_precision driver routing, and the
+# `_run_full_svd` float32 promotion contract.
+
+
+class _FakeCudaTensor:
+  """Wrap a real CPU tensor so `.device` reports CUDA.
+
+  Lets CPU-only lanes exercise the CUDA `driver="gesvd"` routing branch without a GPU:
+  `.device.type` selects the CUDA path while every compute op still runs on the real
+  CPU tensor.
+  """
+
+  def __init__(self, tensor: torch.Tensor) -> None:
+    self._tensor = tensor
+
+  @property
+  def device(self) -> torch.device:
+    return torch.device("cuda", 0)
+
+  @property
+  def dtype(self) -> torch.dtype:
+    return self._tensor.dtype
+
+  @property
+  def ndim(self) -> int:
+    return self._tensor.ndim
+
+  @property
+  def shape(self) -> torch.Size:
+    return self._tensor.shape
+
+  def to(self, *args, **kwargs) -> torch.Tensor:
+    return self._tensor.to(*args, **kwargs)
+
+  def __sub__(self, other):
+    other_tensor = other._tensor if isinstance(other, _FakeCudaTensor) else other
+    return _FakeCudaTensor(self._tensor - other_tensor)
+
+
+def _spy_svd_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[torch.dtype, str | None]]:
+  original = torch.linalg.svd
+  calls: list[tuple[torch.dtype, str | None]] = []
+
+  def wrapped(matrix: torch.Tensor, *args, **kwargs):
+    calls.append((matrix.dtype, kwargs.get("driver")))
+    # CPU LAPACK rejects `driver=`; strip it so the wrapped call still computes the
+    # reference while the spy records what production requested.
+    if kwargs.get("driver") is not None:
+      kwargs = {**kwargs, "driver": None}
+    return original(matrix, *args, **kwargs)
+
+  monkeypatch.setattr(torch.linalg, "svd", wrapped)
+  return calls
+
+
+def test_qn11_refine_knobs_reach_lowrank_split(monkeypatch: pytest.MonkeyPatch) -> None:
+  calls: list[dict[str, object]] = []
+  original = svdq_quantizer._refine_lowrank_split
+
+  def spy(smoothed_weight, rank, **kwargs):
+    calls.append({"rank": rank, **kwargs})
+    return original(smoothed_weight, rank, **kwargs)
+
+  monkeypatch.setattr(svdq_quantizer, "_refine_lowrank_split", spy)
+  torch.manual_seed(0)
+  linear = nn.Linear(128, 256, bias=False, dtype=torch.bfloat16)
+  representative = torch.randn(4, 8, 128, dtype=torch.bfloat16)
+  state_dict = _quantize_svdq_w4a4_layer(
+    linear,
+    representative,
+    rank=32,
+    precision="nvfp4",
+    device="cpu",
+    torch_dtype=torch.bfloat16,
+    return_state_dict=True,
+    calibrate_precision="medium",
+    svd_refine_iters=2,
+    streaming=False,
+  )
+
+  assert len(calls) == 1
+  assert calls[0]["rank"] == 32
+  assert calls[0]["refine_iters"] == 2
+  assert calls[0]["calibrate_precision"] == "medium"
+  assert calls[0]["precision"] == "nvfp4"
+  assert state_dict["proj_down"].shape == (128, 32)
+  assert state_dict["proj_up"].shape == (256, 32)
+
+
+def test_qn11_quantize_config_resolves_svdq_refine_knobs(monkeypatch: pytest.MonkeyPatch, ) -> None:
+  import cache_dit.kernels as cdit_kernels
+  from cache_dit.quantization.config import QuantizeConfig
+
+  # CPU-only lanes lack the compiled `_C_ops` extension; patch the backend probe so
+  # config resolution can still be validated here.
+  monkeypatch.setattr(cdit_kernels, "cuda_ext_is_available", lambda: True)
+
+  defaults = QuantizeConfig(quant_type="svdq_nvfp4_r64_dq").get_svdq_kwargs()
+  assert defaults["svd_refine_iters"] == 0
+  assert defaults["calibrate_precision"] == "low"
+
+  resolved = QuantizeConfig(
+    quant_type="svdq_nvfp4_r64_dq",
+    svdq_kwargs={
+      "svd_refine_iters": 2,
+      "calibrate_precision": "Medium"
+    },
+  ).get_svdq_kwargs()
+  assert resolved["svd_refine_iters"] == 2
+  assert resolved["calibrate_precision"] == "medium"
+
+
+@pytest.mark.parametrize(
+  ("svdq_kwargs", "error_type"),
+  [
+    ({
+      "svd_refine_iters": -1
+    }, ValueError),
+    ({
+      "svd_refine_iters": True
+    }, TypeError),
+    ({
+      "svd_refine_iters": 1.5
+    }, TypeError),
+    ({
+      "calibrate_precision": "ultra"
+    }, ValueError),
+    ({
+      "calibrate_precision": 1
+    }, TypeError),
+  ],
+)
+def test_qn11_quantize_config_rejects_invalid_svdq_refine_knobs(
+  monkeypatch: pytest.MonkeyPatch,
+  svdq_kwargs: dict[str, object],
+  error_type: type[BaseException],
+) -> None:
+  import cache_dit.kernels as cdit_kernels
+  from cache_dit.quantization.config import QuantizeConfig
+
+  monkeypatch.setattr(cdit_kernels, "cuda_ext_is_available", lambda: True)
+  with pytest.raises(error_type):
+    QuantizeConfig(quant_type="svdq_nvfp4_r64_dq", svdq_kwargs=svdq_kwargs)
+
+
+@pytest.mark.parametrize("low_dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_qn11_medium_full_svd_promotes_once_to_float32(
+  monkeypatch: pytest.MonkeyPatch,
+  low_dtype: torch.dtype,
+) -> None:
+  torch.manual_seed(0)
+  weight = torch.randn(64, 48, dtype=low_dtype)
+  rank = 16
+
+  # Reference: the same split computed through an explicit float32 full SVD.
+  u, s, vh = torch.linalg.svd(weight.to(torch.float32), full_matrices=False)
+  up_ref = (u[:, :rank] * s[:rank]).to(low_dtype)
+  down_ref = vh[:rank].to(low_dtype)
+  residual_ref = (weight.to(torch.float32) -
+                  up_ref.to(torch.float32) @ down_ref.to(torch.float32)).to(low_dtype)
+
+  calls = _spy_svd_calls(monkeypatch)
+  down, up, residual = decompose_lowrank_residual(
+    weight,
+    rank=rank,
+    output_dtype=low_dtype,
+    svd_precision="medium",
+  )
+
+  assert calls == [(torch.float32, None)]
+  assert torch.equal(down, down_ref)
+  assert torch.equal(up, up_ref)
+  assert torch.equal(residual, residual_ref)
+
+
+def test_qn11_low_precision_keeps_randomized_svd(monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.svdquant import lowrank as svdq_lowrank
+
+  seeded_calls: list[tuple[torch.dtype, int]] = []
+  full_svd_calls: list[tuple[tuple[int, ...], torch.dtype]] = []
+  original_seeded = svdq_lowrank._run_seeded_svd_lowrank
+  original_full = svdq_lowrank._run_full_svd
+
+  def seeded_spy(weight, *, svd_dtype, q):
+    seeded_calls.append((svd_dtype, q))
+    return original_seeded(weight, svd_dtype=svd_dtype, q=q)
+
+  def full_spy(weight, rank, **kwargs):
+    full_svd_calls.append((tuple(weight.shape), kwargs.get("svd_dtype")))
+    return original_full(weight, rank, **kwargs)
+
+  # `torch.svd_lowrank` internally runs a small `torch.linalg.svd` on its projected
+  # matrix, so the contract is that the randomized path routes through
+  # `_run_seeded_svd_lowrank`, never through `_run_full_svd`, and never hands the full
+  # weight matrix to `torch.linalg.svd`.
+  svd_calls: list[tuple[tuple[int, ...], torch.dtype, str | None]] = []
+  original_svd = torch.linalg.svd
+
+  def svd_spy(matrix: torch.Tensor, *args, **kwargs):
+    svd_calls.append((tuple(matrix.shape), matrix.dtype, kwargs.get("driver")))
+    return original_svd(matrix, *args, **kwargs)
+
+  monkeypatch.setattr(svdq_lowrank, "_run_seeded_svd_lowrank", seeded_spy)
+  monkeypatch.setattr(svdq_lowrank, "_run_full_svd", full_spy)
+  monkeypatch.setattr(torch.linalg, "svd", svd_spy)
+
+  weight = torch.randn(64, 48, dtype=torch.bfloat16)
+  down, up, residual = decompose_lowrank_residual(
+    weight,
+    rank=16,
+    output_dtype=torch.bfloat16,
+    svd_precision="low",
+  )
+
+  assert full_svd_calls == []
+  assert len(seeded_calls) >= 1
+  assert all(shape != tuple(weight.shape) for shape, _, _ in svd_calls)
+  assert down.shape == (16, 48)
+  assert up.shape == (64, 16)
+  assert residual.shape == (64, 48)
+
+
+def test_qn11_high_precision_cpu_uses_float64_default_driver(
+  monkeypatch: pytest.MonkeyPatch, ) -> None:
+  weight = torch.randn(64, 48, dtype=torch.float32)
+  calls = _spy_svd_calls(monkeypatch)
+
+  down, up, residual = decompose_lowrank_residual(
+    weight,
+    rank=16,
+    output_dtype=torch.bfloat16,
+    svd_precision="high",
+  )
+
+  assert calls == [(torch.float64, None)]
+  assert down.shape == (16, 48)
+  assert up.shape == (64, 16)
+  assert residual.shape == (64, 48)
+
+
+def test_qn11_high_precision_cuda_requests_gesvd_float64(monkeypatch: pytest.MonkeyPatch, ) -> None:
+  weight = _FakeCudaTensor(torch.randn(64, 48, dtype=torch.float32))
+  calls = _spy_svd_calls(monkeypatch)
+
+  down, up, residual = decompose_lowrank_residual(
+    weight,
+    rank=16,
+    output_dtype=torch.bfloat16,
+    svd_precision="high",
+  )
+
+  assert calls == [(torch.float64, "gesvd")]
+  assert down.shape == (16, 48)
+  assert up.shape == (64, 16)
+  assert residual.shape == (64, 48)
+  assert torch.isfinite(down).all()
+  assert torch.isfinite(up).all()
+  assert torch.isfinite(residual).all()
+
+
+def test_qn11_high_precision_refit_rounds_all_request_gesvd(
+  monkeypatch: pytest.MonkeyPatch, ) -> None:
+  weight = _FakeCudaTensor(torch.randn(128, 96, dtype=torch.float32))
+  calls = _spy_svd_calls(monkeypatch)
+
+  down, up, residual = svdq_quantizer._refine_lowrank_split(
+    weight,
+    32,
+    refine_iters=2,
+    precision="nvfp4",
+    calibrate_precision="high",
+    math_dtype=torch.float32,
+    torch_dtype=torch.bfloat16,
+  )
+
+  # One initial decomposition plus one refit per refinement round.
+  assert calls == [(torch.float64, "gesvd")] * 3
+  assert down.shape == (32, 96)
+  assert up.shape == (128, 32)
+  assert residual.shape == (128, 96)
+  assert torch.isfinite(down).all()
+  assert torch.isfinite(up).all()
+  assert torch.isfinite(residual).all()
