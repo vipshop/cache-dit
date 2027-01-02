@@ -495,7 +495,8 @@ def execute_groups(module: nn.Module,
   """Execute one or more native family passes and finalize mixed metadata.
 
   :param module: Root module mutated in place.
-  :param config: Original config carrying fused-MLP pass switches.
+  :param config: Original config carrying fused-MLP pass switches; ``filter_fn`` is cleared on the
+      per-group copy passed to ``run_group`` because ``groups`` already holds the resolved names.
   :param effective_config: Resolved config stored on the quantized root.
   :param groups: Mapping from native quant_type to requested exact layer names.
   :param auto_result: Optional auto-precision result attached to the root.
@@ -503,6 +504,10 @@ def execute_groups(module: nn.Module,
   :returns: The mutated root module.
   """
 
+  import dataclasses
+
+  group_config = (config if config.filter_fn is None else dataclasses.replace(config,
+                                                                              filter_fn=None))
   fp8_layers: list[str] = []
   fp8_skipped: dict[str, str] = {}
   fp4_layers: list[str] = []
@@ -510,7 +515,7 @@ def execute_groups(module: nn.Module,
   for quant_type, names in groups.items():
     if not names:
       continue
-    quantized, skipped = run_group(module, config, quant_type, names)
+    quantized, skipped = run_group(module, group_config, quant_type, names)
     if strict:
       require_exact_quantized_layers(f"fixed_role {native_family(quant_type)}", names, quantized)
     if native_family(quant_type) == "fp8":
