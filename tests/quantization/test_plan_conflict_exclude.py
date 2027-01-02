@@ -601,3 +601,237 @@ def test_native_fp4_plan_conflict_and_exclude_gpu(monkeypatch: pytest.MonkeyPatc
     assert type(conflict_model.attn.to_k) is nn.Linear
     assert type(conflict_model.attn.x_to_q) is nn.Linear
     assert not hasattr(conflict_model, "_is_quantized")
+
+
+def _counting_filter(drop_name: str = ""):
+  counts: dict[str, int] = {}
+
+  def _filter(_inner, name):
+    counts[name] = counts.get(name, 0) + 1
+    return drop_name not in name
+
+  return _filter, counts
+
+
+def test_mixed_plan_filter_fn_is_evaluated_once_per_candidate(monkeypatch) -> None:
+  _patch_fake_native(monkeypatch)
+  filter_fn, counts = _counting_filter("x_to_q")
+  model = _PlanToy(with_prefix=True)
+  quantize(
+    model,
+    _config(quant_type="nvfp4",
+            exclude_layers=[],
+            precision_plan={"attn.to_q": "float8_weight_only"},
+            filter_fn=filter_fn))
+  assert counts == {
+    "attn.to_q": 1,
+    "attn.to_k": 1,
+    "attn.x_to_q": 1,
+    "proj_out": 1,
+    "mod_proj": 1,
+  }
+  assert getattr(model, "_fp8_quantized_layers", ()) == ("attn.to_q", )
+  assert sorted(getattr(model, "_fp4_quantized_layers",
+                        ())) == ["attn.to_k", "mod_proj", "proj_out"]
+  assert type(model.attn.x_to_q) is nn.Linear
+  assert model._fp8_skipped_layers == {}
+  assert model._fp4_skipped_layers == {}
+  assert model._is_quantized is True
+  assert model._quantize_type == "nvfp4"
+
+  pure_model = _PlanToy(with_prefix=True)
+  quantize(
+    pure_model,
+    _config(quant_type="nvfp4",
+            exclude_layers=[],
+            precision_plan={"attn.to_q": "float8_weight_only"},
+            filter_fn=lambda _inner, name: "x_to_q" not in name))
+  assert getattr(pure_model, "_fp8_quantized_layers", ()) == getattr(model, "_fp8_quantized_layers")
+  assert (getattr(pure_model, "_fp4_quantized_layers", ()) == getattr(model,
+                                                                      "_fp4_quantized_layers"))
+  assert pure_model._fp8_skipped_layers == model._fp8_skipped_layers
+  assert pure_model._fp4_skipped_layers == model._fp4_skipped_layers
+  assert pure_model._quantize_type == model._quantize_type
+  assert pure_model._exclude_layers == model._exclude_layers
+  assert pure_model.attn.to_q.tag == model.attn.to_q.tag
+  for name in ("attn.to_k", "mod_proj", "proj_out"):
+    assert pure_model.get_submodule(name).tag == model.get_submodule(name).tag
+
+
+def test_mixed_plan_stateful_filter_fn_raises_on_second_call(monkeypatch) -> None:
+  _patch_fake_native(monkeypatch)
+  seen: set[str] = set()
+
+  def _filter(_inner, name):
+    if name in seen:
+      raise RuntimeError("filter_fn must be evaluated once per layer")
+    seen.add(name)
+    return True
+
+  model = _PlanToy(with_prefix=True)
+  quantize(
+    model,
+    _config(quant_type="nvfp4",
+            exclude_layers=[],
+            precision_plan={"attn.to_q": "float8_weight_only"},
+            filter_fn=_filter))
+  assert seen == {"attn.to_q", "attn.to_k", "attn.x_to_q", "proj_out", "mod_proj"}
+  assert getattr(model, "_fp8_quantized_layers", ()) == ("attn.to_q", )
+  assert sorted(getattr(model, "_fp4_quantized_layers",
+                        ())) == ["attn.to_k", "attn.x_to_q", "mod_proj", "proj_out"]
+  assert model._is_quantized is True
+
+
+def test_mixed_plan_one_shot_generator_filter_fn_runs_to_completion(monkeypatch) -> None:
+  _patch_fake_native(monkeypatch)
+  answers = iter([True] * 5)
+
+  def _filter(_inner, name):
+    del name
+    return next(answers)
+
+  model = _PlanToy(with_prefix=True)
+  quantize(
+    model,
+    _config(quant_type="nvfp4",
+            exclude_layers=[],
+            precision_plan={"attn.to_q": "float8_weight_only"},
+            filter_fn=_filter))
+  assert list(answers) == []
+  assert getattr(model, "_fp8_quantized_layers", ()) == ("attn.to_q", )
+  assert sorted(getattr(model, "_fp4_quantized_layers",
+                        ())) == ["attn.to_k", "attn.x_to_q", "mod_proj", "proj_out"]
+  assert model._is_quantized is True
+
+
+def test_execute_groups_passes_filter_free_config_to_run_group(monkeypatch) -> None:
+  import inspect
+
+  _patch_fake_native(monkeypatch)
+  calls = []
+  original_run_group = precision_plan.run_group
+
+  def _spy_run_group(module, config, quant_type, names):
+    calls.append((quant_type, list(names), config.filter_fn))
+    return original_run_group(module, config, quant_type, names)
+
+  monkeypatch.setattr(precision_plan, "run_group", _spy_run_group)
+  filter_fn, counts = _counting_filter("x_to_q")
+  model = _PlanToy(with_prefix=True)
+  config = _config(quant_type="nvfp4",
+                   exclude_layers=[],
+                   precision_plan={"attn.to_q": "float8_weight_only"},
+                   filter_fn=filter_fn)
+  quantize(model, config)
+  assert len(calls) == 2
+  assert all(group_filter is None for _quant_type, _names, group_filter in calls)
+  assert sum(counts.values()) == 5
+  assert config.filter_fn is filter_fn
+
+  params = list(inspect.signature(precision_plan.run_group).parameters)
+  assert params == ["module", "config", "quant_type", "names"]
+
+  direct_model = _PlanToy(with_prefix=True)
+  direct_calls = []
+
+  def _direct_filter(_inner, name):
+    direct_calls.append(name)
+    return "x_to_q" not in name
+
+  direct_config = _config(quant_type="nvfp4", exclude_layers=[], filter_fn=_direct_filter)
+  quantized, _skipped = precision_plan.run_group(direct_model, direct_config, "nvfp4",
+                                                 ["attn.to_k", "attn.x_to_q"])
+  assert quantized == ["attn.to_k"]
+  assert direct_calls == ["attn.to_k", "attn.x_to_q"]
+  assert type(direct_model.attn.x_to_q) is nn.Linear
+
+
+def test_execute_groups_fixed_role_config_keeps_single_filter_evaluation(monkeypatch) -> None:
+  import dataclasses
+
+  _patch_fake_native(monkeypatch)
+  filter_fn, counts = _counting_filter("x_to_q")
+  model = _PlanToy(with_prefix=True)
+  auto_cfg = _config(quant_type="nvfp4",
+                     exclude_layers=[],
+                     auto_precision={
+                       "policy": "fixed_role",
+                       "high_quant_type": "float8_per_row"
+                     },
+                     filter_fn=filter_fn)
+  metas = precision_plan.collect_auto_meta(model, auto_cfg, "nvfp4", "float8_per_row")
+  assert sorted(metas) == ["attn.to_k", "attn.to_q", "mod_proj", "proj_out"]
+  assert counts == {
+    "attn.to_q": 1,
+    "attn.to_k": 1,
+    "attn.x_to_q": 1,
+    "proj_out": 1,
+    "mod_proj": 1,
+  }
+
+  calls = []
+  original_run_group = precision_plan.run_group
+
+  def _spy_run_group(module, config, quant_type, names):
+    calls.append((quant_type, list(names), config.filter_fn))
+    return original_run_group(module, config, quant_type, names)
+
+  monkeypatch.setattr(precision_plan, "run_group", _spy_run_group)
+  groups = {
+    "nvfp4": ["attn.to_k", "mod_proj", "proj_out"],
+    "float8_per_row": ["attn.to_q"],
+  }
+  effective = dataclasses.replace(auto_cfg,
+                                  auto_precision=None,
+                                  precision_plan=None,
+                                  exclude_layers=[])
+  precision_plan.execute_groups(model, auto_cfg, effective, groups, None, strict=True)
+  assert counts == {
+    "attn.to_q": 1,
+    "attn.to_k": 1,
+    "attn.x_to_q": 1,
+    "proj_out": 1,
+    "mod_proj": 1,
+  }
+  assert len(calls) == 2
+  assert all(group_filter is None for _quant_type, _names, group_filter in calls)
+  assert getattr(model, "_fp8_quantized_layers", ()) == ("attn.to_q", )
+  assert sorted(getattr(model, "_fp4_quantized_layers",
+                        ())) == ["attn.to_k", "mod_proj", "proj_out"]
+  assert type(model.attn.x_to_q) is nn.Linear
+  assert model._is_quantized is True
+  assert model._quantize_config is effective
+
+
+def test_mixed_plan_filter_exclude_warnings_and_metadata_stable(monkeypatch) -> None:
+  _patch_fake_native(monkeypatch)
+  plan_warnings = _spy_logger(monkeypatch, precision_plan.logger, "warning")
+  select_warnings = _spy_logger(monkeypatch, native_select.logger, "warning")
+  filter_fn, counts = _counting_filter("x_to_q")
+  model = _PlanToy(with_prefix=True)
+  config = _config(quant_type="nvfp4",
+                   precision_plan={
+                     "attn.to_q": "float8_weight_only",
+                     "attn.x_to_q": "nvfp4_weight_only",
+                     "mod_proj": "nvfp4_weight_only",
+                   },
+                   filter_fn=filter_fn)
+  quantize(model, config)
+  assert counts == {"attn.to_q": 1, "attn.to_k": 1, "attn.x_to_q": 1, "proj_out": 1}
+  matched_msgs = [msg for msg in plan_warnings if "matched layer(s)" in msg]
+  assert len(matched_msgs) == 2, plan_warnings
+  assert any("'mod_proj'" in msg and "excluded by exclude_layers/filter_fn" in msg
+             for msg in matched_msgs)
+  assert any("'attn.x_to_q'" in msg and "excluded by exclude_layers/filter_fn" in msg
+             for msg in matched_msgs)
+  assert not any("matched only layers removed" in msg for msg in select_warnings), select_warnings
+  assert getattr(model, "_fp8_quantized_layers", ()) == ("attn.to_q", )
+  assert sorted(getattr(model, "_fp4_quantized_layers", ())) == ["attn.to_k", "proj_out"]
+  assert type(model.attn.x_to_q) is nn.Linear
+  assert type(model.mod_proj) is nn.Linear
+  assert model._is_quantized is True
+  assert model._quantize_config is config
+  assert model._quantize_type == "nvfp4"
+  assert model._exclude_layers == list(config.exclude_layers or [])
+  assert model._fp8_skipped_layers == {}
+  assert model._fp4_skipped_layers == {}
