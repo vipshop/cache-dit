@@ -542,23 +542,123 @@ def dequantize_torchao_weights(module: torch.nn.Module) -> int:
   return count
 
 
+def _full_name(prefix: str, local_name: str) -> str:
+  return f"{prefix}.{local_name}" if prefix and local_name else (local_name or prefix)
+
+
 def iter_quantizable_linears(
   region: torch.nn.Module,
   prefix: str,
   seen_linears: set[int],
 ) -> Iterator[tuple[str, str, torch.nn.Module, torch.nn.Linear, tuple[str, ...]]]:
-  """Yield ``(local_name, full_name, target, inner_linear, candidate_names)`` once per linear."""
+  """Yield ``(local_name, full_name, target, inner_linear, candidate_names)`` once per linear.
+
+  PEFT LoRA adapter factors (the ``lora_A``/``lora_B``/``lora_embedding_*`` modules under a
+  structural LoRA wrapper) are never yielded: only the wrapper's ``base_layer`` stays a candidate,
+  with names such as ``transformer_blocks.0.attn.to_q.base_layer``. Substring patterns like
+  ``to_q`` still match that name, while explicit ``@glob``/``=regex`` patterns have to include
+  ``.base_layer``.
+  """
   from ..distributed.tensor_parallel.layers import TensorParallelLinear
 
+  lora_factor_ids = collect_lora_factor_module_ids(region)
   for local_name, child in list(region.named_modules()):
     is_tp = isinstance(child, TensorParallelLinear)
     inner = child.linear if is_tp else child
-    if not isinstance(inner, torch.nn.Linear) or id(inner) in seen_linears:
+    if (not isinstance(inner, torch.nn.Linear) or id(inner) in lora_factor_ids
+        or id(inner) in seen_linears):
       continue
     seen_linears.add(id(inner))
-    full_name = f"{prefix}.{local_name}" if prefix and local_name else (local_name or prefix)
+    full_name = _full_name(prefix, local_name)
     candidate_names = (full_name, *child._source_layer_names) if is_tp else (full_name, )
     yield local_name, full_name, child, inner, candidate_names
+
+
+_LORA_ADAPTER_FACTOR_CONTAINERS = (
+  "lora_A",
+  "lora_B",
+  "lora_embedding_A",
+  "lora_embedding_B",
+)
+
+
+def is_peft_lora_wrapper(module: torch.nn.Module) -> bool:
+  """Return whether ``module`` is a PEFT LoRA tuner wrapper, identified by structure only.
+
+  The predicate reads ``nn.Module._modules`` only, so it never imports ``peft``: a LoRA wrapper
+  owns a ``base_layer`` module plus ``lora_A`` and ``lora_B`` module dictionaries.
+
+  :param module: Candidate submodule.
+  :returns: True when ``module`` has the structural shape of a PEFT LoRA wrapper.
+  """
+
+  if not isinstance(module, torch.nn.Module):
+    return False
+  children = module._modules
+  return (isinstance(children.get("base_layer"), torch.nn.Module)
+          and isinstance(children.get("lora_A"), torch.nn.ModuleDict)
+          and isinstance(children.get("lora_B"), torch.nn.ModuleDict))
+
+
+def collect_lora_factor_module_ids(module: torch.nn.Module) -> set[int]:
+  """Return the ``id`` of every module under a PEFT LoRA wrapper's adapter-factor containers.
+
+  ``base_layer`` is never included: only the adapter factors (``lora_A``, ``lora_B`` and any
+  ``lora_embedding_A``/``lora_embedding_B`` modules) must keep their original precision.
+
+  :param module: Root module to scan.
+  :returns: Set of ``id()`` values for adapter-factor modules.
+  """
+
+  factor_ids: set[int] = set()
+  for child in module.modules():
+    if not is_peft_lora_wrapper(child):
+      continue
+    for container_name in _LORA_ADAPTER_FACTOR_CONTAINERS:
+      container = child._modules.get(container_name)
+      if not isinstance(container, torch.nn.Module):
+        continue
+      factor_ids.add(id(container))
+      factor_ids.update(id(sub) for sub in container.modules())
+  return factor_ids
+
+
+def lora_factor_module_names(module: torch.nn.Module, prefix: str = "") -> set[str]:
+  """Return full names of every module under a PEFT LoRA wrapper's adapter-factor containers.
+
+  Names follow the :func:`iter_quantizable_linears` convention (``prefix.local_name``), so they can
+  be compared directly with ``only_layers`` entries.
+
+  :param module: Region or root module to scan.
+  :param prefix: Region prefix prepended to local names.
+  :returns: Full names of the factor containers and their submodules.
+  """
+
+  names: set[str] = set()
+  for local_name, child in module.named_modules():
+    if not is_peft_lora_wrapper(child):
+      continue
+    base = _full_name(prefix, local_name)
+    for container_name in _LORA_ADAPTER_FACTOR_CONTAINERS:
+      container = child._modules.get(container_name)
+      if not isinstance(container, torch.nn.Module):
+        continue
+      container_path = f"{base}.{container_name}" if base else container_name
+      names.add(container_path)
+      for sub_name, _ in container.named_modules():
+        if sub_name:
+          names.add(f"{container_path}.{sub_name}")
+  return names
+
+
+def has_peft_lora_wrapper(module: torch.nn.Module) -> bool:
+  """Return whether any submodule of ``module`` is a PEFT LoRA wrapper.
+
+  :param module: Root module to scan.
+  :returns: True when at least one structural LoRA wrapper exists.
+  """
+
+  return any(is_peft_lora_wrapper(child) for child in module.modules())
 
 
 @functools.lru_cache(maxsize=512)
@@ -659,13 +759,17 @@ __all__ = [
   "ShardSpec",
   "TpShardLinearMixin",
   "clear_tp_hooks",
+  "collect_lora_factor_module_ids",
   "dequantize_native_weights",
   "dequantize_torchao_weights",
   "finalize_non_rowwise_output",
+  "has_peft_lora_wrapper",
   "install_sharded_linear",
+  "is_peft_lora_wrapper",
   "is_torchao_quantized_weight",
   "iter_quantizable_linears",
   "localize_linear",
+  "lora_factor_module_names",
   "prepare_non_rowwise_input",
   "reject_tp_sp_per_tensor_fp8",
   "requantize_native_shards",

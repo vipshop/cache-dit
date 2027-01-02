@@ -156,6 +156,17 @@ def select_native_targets(
 
   from ..distributed.tensor_parallel.layers import TensorParallelLinear
   from .shard import _resolve_plan_type_for_names, iter_quantizable_linears
+  from .shard import lora_factor_module_names
+  if only_layers is not None:
+    lora_names = set()
+    for prefix, region in regions:
+      lora_names.update(lora_factor_module_names(region, prefix))
+    explicit_lora = sorted(lora_names & only_layers)
+    if explicit_lora:
+      raise ValueError(
+        f"only_layers names LoRA adapter factor modules {explicit_lora}; cache-dit keeps LoRA "
+        "factors in their original precision and only quantizes the wrapper's base_layer "
+        "(e.g. '<module>.base_layer'). Remove the LoRA factor names from only_layers.")
 
   targets: list[NativeTarget] = []
   skipped_layers: dict[str, str] = {}

@@ -61,7 +61,7 @@ cache-dit-generate [task] [model] [options]
 | `--model-path` | Override the model path | Path or repo id; default None |
 | `--transformer-path` | Override the transformer checkpoint | Path; default None |
 | `--controlnet-path` | Override ControlNet weights | Path; default None |
-| `--lora-path` | Override LoRA weights | Path; default None |
+| `--lora-path` | Override LoRA weights for models with a preset adapter; the `flux` model (`flux`, not `flux_nunchaku`) also attaches this adapter directly | Path; default None |
 | `--model-summary`, `--msummary` | Log the model configuration before running; `--example-summary` / `--esummary` are deprecated aliases | Flag; default False |
 
 `list` prints every registered model. An exact registered name wins; otherwise the selector is
@@ -125,7 +125,7 @@ has been renamed.
 | `--profile-activities` | Profiler activities | One or more of `CPU`, `GPU`, `MEM`; default `CPU GPU` |
 | `--profile-with-stack` | Record stacks | Boolean; default True |
 | `--profile-record-shapes` | Record tensor shapes | Boolean; default True |
-| `--disable-fuse-lora` | Skip `fuse_lora` even when LoRA weights are supplied | Flag; default False |
+| `--disable-fuse-lora` | Skip `fuse_lora` even when LoRA weights are supplied; online quantization then quantizes only each PEFT `base_layer` and keeps `lora_A`/`lora_B` in their original precision (not supported with tensor parallelism) | Flag; default False |
 
 ### Cache and calibrator
 
