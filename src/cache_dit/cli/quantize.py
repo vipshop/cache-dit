@@ -18,6 +18,7 @@ from ..quantization.components import quantize_text_encoder
 from ..quantization.config import DEFAULT_EXCLUDE_LAYERS
 from ..quantization.config import _resolve_svdq_kwargs
 from ..quantization.config import TEXT_ENCODER_QUANT_TYPES
+from ..quantization.coverage_report import maybe_report_transformer_quant_coverage
 from ..quantization.svdquant.deferred import (
   maybe_finalize_deferred_svdq_pipe_move as maybe_finalize_deferred_svdq_pipe_move,
   register_deferred_few_shot_pipeline_move_callbacks as _register_shared_move_callbacks,
@@ -615,6 +616,7 @@ def maybe_quantize_text_encoder(
   args,
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
 ) -> DiffusionPipeline | BlockAdapter:
+  maybe_report_transformer_quant_coverage(args, pipe_or_adapter)
   text_encoder_type = _quantize_fields(args).get("text_encoder")
   if text_encoder_type is None:
     return pipe_or_adapter

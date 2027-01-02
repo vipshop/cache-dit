@@ -215,6 +215,31 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "cache_dit FP8/NVFP4 quantization; the report never changes the selected layers.",
   )
   parser.add_argument(
+    "--quant-coverage-report",
+    nargs="?",
+    const=True,
+    default=None,
+    metavar="PATH",
+    help="Write a JSON report of the actual quantized transformer linears to PATH, or to "
+    "quant_coverage_report.json next to --save-path (or ./quant_coverage_report.json) when "
+    "PATH is omitted. The report contains layer_coverage (layer count ratio) and "
+    "param_coverage (weight-element ratio). Requires --quantize-config with transformer "
+    "quantization. Supports local single-process runs including --cache-config; Ray and "
+    "multi-process parallel runs are rejected.",
+  )
+  parser.add_argument(
+    "--quant-min-coverage",
+    type=float,
+    default=None,
+    metavar="FLOAT",
+    help="Fail-closed gate on the report's param_coverage (min_param_coverage field): after "
+    "writing the coverage report, raise an error when param_coverage is below this finite "
+    "threshold in [0, 1]. Requires --quantize-config with transformer quantization and "
+    "automatically enables the default quant_coverage_report.json report when "
+    "--quant-coverage-report is omitted. Supports local single-process runs including "
+    "--cache-config; Ray and multi-process parallel runs are rejected.",
+  )
+  parser.add_argument(
     "--svdq-config",
     "--svdq-params",
     dest="svdq_params",
@@ -373,6 +398,8 @@ def maybe_postprocess_args(args: argparse.Namespace) -> argparse.Namespace:
   _resolve_cli_cache_params(args)
   _resolve_cli_parallelism(args)
   _resolve_cli_quantization(args)
+  from ..quantization.coverage_report import validate_quant_coverage_args
+  validate_quant_coverage_args(args)
   validate_tp_compatibility(
     tp_overlap=args.tp_overlap,
     tp_sequence_parallel=args.tp_sequence_parallel,

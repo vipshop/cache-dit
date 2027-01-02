@@ -1644,6 +1644,44 @@ Limitations:
   production path may call `filter_fn` more than once per layer).
 - In multi-rank runs only rank 0 atomically writes `quant_plan_report.json`.
 
+## Actual Quantization Coverage Report and Gate
+
+`--quant-coverage-report [PATH]` reports what online quantization actually replaced in the
+primary transformer, after quantization completes and before inference or output saving. The
+optional `--quant-min-coverage FLOAT` gate is a fail-closed floor on **`param_coverage`**. Both
+flags require `--quantize-config` with transformer quantization, and both support local
+single-process runs, including `--cache-config`; Ray and multi-process parallel runs are
+rejected. The report is written to PATH, or to `quant_coverage_report.json` next to
+`--save-path` (or `./quant_coverage_report.json`); passing only `--quant-min-coverage` enables the
+default report so failures stay diagnosable. Neither flag changes `quant_plan_report.json`, the
+`QuantizeConfig` fields, serialized metadata or the plan snapshot.
+
+| Metric | Definition |
+|---|---|
+| `layer_coverage` | `quantized_linears / scanned_linears` over the transformer's quantization scope |
+| `param_coverage` | `quantized_linear_weight_numel / total_linear_weight_numel` (logical `in_features * out_features` weights) |
+
+Report fields: `report_version`, `scope` (`"transformer"`), `component`, `component_class`,
+`backend`, `quant_type`, `coverage_details_complete`, `scanned_linears`, `quantized_linears`,
+`unquantized_linears`, `layer_coverage`, `total_linear_weight_numel`,
+`quantized_linear_weight_numel`, `param_coverage`, `by_quant_type`, `excluded_layers`,
+`excluded_patterns`, `skipped_layers`, `skipped` (reason histogram), `fallback` (TorchAO
+per-tensor fallback layers, otherwise `null`) and `gate`. The `gate` block records
+`metric: "param_coverage"`, `min_param_coverage`, `enforced`, `passed`, `actual_param_coverage`
+and `failure_reason`. If a denominator is zero the corresponding ratio is `null`; backends whose
+per-layer type, skip or fallback metadata is unavailable report `null` for those fields with
+`coverage_details_complete: false` instead of a misleading zero.
+
+When `param_coverage` is below the threshold, the report (with `gate.passed: false`) is written
+first and the command raises an error naming `min_param_coverage`, the actual `param_coverage`,
+the threshold and the main skipped reasons, so the non-zero exit happens before any `--save-path`
+image is produced:
+
+```bash
+cache-dit-generate flux --quantize-config 'float8_per_row,backend=cache_dit' \
+  --quant-coverage-report --quant-min-coverage 0.95 --save-path out.png
+```
+
 ## Per-Layer Accuracy Observers (diagnostics, OFF by default)
 
 When a quantized model loses precision and you need to know *which* layers are

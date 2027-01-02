@@ -354,6 +354,14 @@ cache-dit-generate flux --quantize-config \
   --warmup 0 --repeat 1 --save-path out/out.png    # writes out/quant_plan_report.json
 ```
 
+The post-quantization coverage flags report the actual quantized transformer linears and can
+enforce a parameter-weighted floor:
+
+| Option | Meaning | Values (default) |
+|---|---|---|
+| `--quant-coverage-report [PATH]` | Write a post-quantization coverage report to PATH, or `quant_coverage_report.json` next to `--save-path` (or `./quant_coverage_report.json`) when PATH is omitted; reports `layer_coverage` (layer count ratio) and `param_coverage` (weight-element ratio), `by_quant_type`, skipped reasons, `coverage_details_complete`, plus the gate block; supports local single-process runs including `--cache-config` | Optional path; default None (off) |
+| `--quant-min-coverage` | Fail-closed gate on `param_coverage` (`gate.metric` = `param_coverage`, `min_param_coverage` field): writes the report first, then raises with a non-zero exit code when `param_coverage` is below this threshold; automatically enables the default report when `--quant-coverage-report` is omitted; requires `--quantize-config` with transformer quantization and rejects Ray/multi-process parallel runs | Float in `[0, 1]`; default None (off) |
+
 `--svdq-config` requires an `svdq_*` transformer type:
 
 ```bash
