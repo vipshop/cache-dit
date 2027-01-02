@@ -9,9 +9,13 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
+from ..config import TEXT_ENCODER_QUANT_TYPES
 from ..native_select import NATIVE_QUANT_TYPES
 
 NATIVE_STREAMING_KINDS = frozenset({"native_fp8", "native_fp4"})
+# Text-encoder quant types that are both text-encoder types and native streaming kinds. The
+# intersection is the only set of text-encoder types a bounded-memory conversion can emit.
+STREAMING_TEXT_ENCODER_QUANT_TYPES = frozenset(TEXT_ENCODER_QUANT_TYPES) & NATIVE_QUANT_TYPES
 _FP8_STREAMING_QUANT_TYPES = frozenset({
   "float8_per_row",
   "float8_per_tensor",
@@ -164,6 +168,29 @@ def streaming_quant_supported(
     return (False, f"Streaming conversion requires a native FP8/NVFP4 checkpoint kind, got "
             f"{kind!r}.")
   return True, ""
+
+
+def streaming_text_encoder_supported(config: Any) -> tuple[bool, str]:
+  """Return whether one text-encoder config can be converted under ``--streaming``.
+
+  The text encoder is converted as one atomic component through the non-streaming native
+  serialization, so it is limited to the conservative intersection of text-encoder types and
+  native quant types under ``backend='cache_dit'``.
+
+  :param config: Text-encoder quantization config to test.
+  :returns: ``(supported, reason)``; ``reason`` is empty when supported.
+  """
+
+  supported_types = sorted(STREAMING_TEXT_ENCODER_QUANT_TYPES)
+  if config.quant_type not in STREAMING_TEXT_ENCODER_QUANT_TYPES:
+    return (False, f"streaming text-encoder quantization supports quant_type in "
+            f"{supported_types} with backend=cache_dit; got quant_type={config.quant_type!r}.")
+  backend = getattr(config.backend, "name", str(config.backend))
+  if backend != "CACHE_DIT":
+    return (False, f"streaming text-encoder quantization supports quant_type in "
+            f"{supported_types} with backend=cache_dit; got quant_type={config.quant_type!r} "
+            f"with backend={backend!r}; pass backend=cache_dit in --quantize-config.")
+  return streaming_quant_supported(config)
 
 
 def parse_non_persistent_buffer_names(raw: str | None) -> tuple[str, ...] | None:

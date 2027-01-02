@@ -682,7 +682,7 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev \
 | `--parallel-config` | Bake a tensor-parallel layout into the checkpoint | `tp=N`; CP/VAE/text-encoder degrees are runtime-only and rejected |
 | `--launcher` | How TP workers start when the command is not under torchrun | `auto`, `local`; default `auto` |
 | `--svdq-config` | SVDQ algorithm options | `k=v,k=v`; for `--streaming` SVDQ PTQ pass `calibration_spans_path=<dir>`; default None |
-| `--streaming` | Bounded-memory streaming conversion with journals | Flag; default False; requires `--save-dir` equal to `MODEL_DIR` and `--torch-dtype bfloat16` |
+| `--streaming` | Bounded-memory streaming conversion with journals | Flag; default False; requires `--save-dir` equal to `MODEL_DIR` and `--torch-dtype bfloat16`; an optional primary text encoder is converted as one atomic component when its type is in the streaming text-encoder whitelist |
 | `--allow-non-persistent-buffers` | Opt in to constructor-generated non-persistent buffer and tensor-attribute constants during `--streaming` | Comma-separated exact full names (e.g. `time_text_embed.time_proj.freqs,pos_embed.freqs`); requires `--streaming`; only meta (unmaterialized) non-persistent state is a candidate and concrete constructor values need no opt-in; without it any meta non-persistent state fails closed; unknown, concrete or unlisted names are rejected; every name must match on every streamed component |
 | `--resume` | Resume an interrupted streaming conversion after journal/digest checks | Flag; requires `--streaming`; default False |
 | `--verbose` | Print detailed quantization information | Flag; default False |
@@ -697,7 +697,13 @@ sidecar-less streaming PTQ, TorchAO INT8/INT4, MXFP4, and SVDQ few-shot are reje
 `generate` and `serve` also reject SVDQ PTQ quant types fail-fast before model load; use
 `cache-dit-convert --streaming` with a sidecar instead. Loaded streaming PTQ checkpoints are
 self-contained and run without the sidecar directory. SVDQ FP8, W4A8, W1A4, W2A4, and W3A4 require
-`--torch-dtype bfloat16`.
+`--torch-dtype bfloat16`. With `--streaming`, the primary text encoder is converted as one atomic
+component when its `quant_type` is in `float8_per_row`, `float8_per_tensor`, `float8_per_block`,
+`float8_weight_only` or `nvfp4_weight_only` with `backend=cache_dit` (for example
+`--quantize-config 'nvfp4,backend=cache_dit,text:nvfp4_weight_only'`). Unsupported text-encoder
+types, `--parallel-config tp>1`, `precision_plan` and text-encoder-only requests are rejected with
+exit 2 before conversion; see
+[Quantized Pipeline Converter CLI](QUANTIZATION.md#quantized-pipeline-converter-cli).
 
 With a different `--save-dir`, the converter checks disk space and copies the complete `MODEL_DIR`
 before quantization. It verifies every copied source file byte-for-byte, removes the copied float

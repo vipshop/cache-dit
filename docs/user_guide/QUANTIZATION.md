@@ -212,7 +212,7 @@ cache_dit.enable_cache(
 )
 ```
 
-Users can also specify different quantization configs for different components. For example, quantize the <span style="color:#c77dff;">transformer</span> to <span style="color:#c77dff;">float8_per_row</span> and the <span style="color:#c77dff;">text encoder</span> to <span style="color:#c77dff;">float8_weight_only</span>. Text encoders accept the online FP8 types, `float8_weight_only`, INT8/INT4 weight-only types, and `nvfp4_weight_only` (native NVFP4 weight-only needs `backend="cache_dit"`, BF16 weights, and an SM120 GPU; `AUTO` still routes plain `nvfp4_weight_only` to TorchAO). `fp6_weight_only` and `mxfp4_weight_only` remain transformer-only: FP6 weight-only currently dequantizes to BF16 and calls `F.linear` instead of a native weight-only collective, so it has no dedicated text-encoder path.
+Users can also specify different quantization configs for different components. For example, quantize the <span style="color:#c77dff;">transformer</span> to <span style="color:#c77dff;">float8_per_row</span> and the <span style="color:#c77dff;">text encoder</span> to <span style="color:#c77dff;">float8_weight_only</span>. Text encoders accept the online FP8 types, `float8_weight_only`, INT8/INT4 weight-only types, and `nvfp4_weight_only` (native NVFP4 weight-only needs `backend="cache_dit"`, BF16 weights, and an SM120 GPU; `AUTO` still routes plain `nvfp4_weight_only` to TorchAO). `fp6_weight_only` and `mxfp4_weight_only` remain transformer-only: FP6 weight-only currently dequantizes to BF16 and calls `F.linear` instead of a native weight-only collective, so it has no dedicated text-encoder path. Native quantization replaces quantized `nn.Linear` layers with cache-dit wrapper modules that do not expose a `.weight` attribute, so a text encoder whose Transformers `forward` reads a projection's `.weight` directly (some T5 dense layers do this for a dtype cast) cannot run native text-encoder quantization; keep such an encoder unquantized or use a non-native backend.
 
 ```python
 import cache_dit
@@ -1455,8 +1455,10 @@ measured quality or latency claim for it.
   or with an `exact_targets` mapping. Like all streaming conversions, it requires
   a CUDA device (compute capability major `12` / SM120 checked when
   `torch.cuda.is_available()`) and `--torch-dtype bfloat16`, and
-  `--streaming` does not support `--workflow`/Modular sources, text-encoder
-  quantization, fused MLP post-passes or quantization observers.
+  `--streaming` does not support `--workflow`/Modular sources, fused MLP
+  post-passes or quantization observers. Text-encoder quantization under
+  `--streaming` is limited to the atomic primary text encoder described under
+  [Bounded-memory streaming conversion](#bounded-memory-streaming-conversion-streaming).
 - The source plan must target exactly one transformer component in
   `model_index.json` and its `model.class` (`"module:qualname"`) must match that
   component class. `low_quant_type` must equal the conversion `quant_type`, and
@@ -2738,7 +2740,7 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev \
 | `--parallel-config` | no | — | Bake a tensor-parallel layout into the checkpoint, for example `tp=2`. Only `tp` is accepted here; `ulysses`/`ring` and the VAE/text-encoder degrees are runtime-only. Turned into a per-rank checkpoint that must be served with the same `tp`. |
 | `--launcher` | no | `auto` | How TP conversion workers start when the command is not already under `torchrun`: `auto` and `local` both spawn one process per rank. |
 | `--svdq-config` | no | — | SVDQ options as `k=v,k=v`. DQ needs no sidecar; `--streaming` PTQ accepts `calibration_spans_path=<dir>` from `build_svdq_calibration_spans`. Non-streaming PTQ and `few_shot` are not supported. |
-| `--streaming` | no | `false` | Convert bounded-memory from safetensors slices with journals (supports SVDQ DQ and sidecar SVDQ PTQ). Requires `--save-dir` equal to `MODEL_DIR` and `--torch-dtype bfloat16`. |
+| `--streaming` | no | `false` | Convert bounded-memory from safetensors slices with journals (supports SVDQ DQ and sidecar SVDQ PTQ). Requires `--save-dir` equal to `MODEL_DIR` and `--torch-dtype bfloat16`. An optional primary text encoder is converted as one atomic component when its type is in the streaming text-encoder whitelist. |
 | `--resume` | no | `false` | With `--streaming`, resume an incomplete conversion after journal/digest validation (including `sidecar` digest for PTQ). |
 | `--verbose` | no | `false` | Print detailed per-layer quantization information. |
 
@@ -2800,6 +2802,16 @@ Supported inputs:
   `svdq_fp8_r*`/`svdq_w8a8_r*`, `svdq_w4a8_r*`, `svdq_w6a6_r*`/`svdq_fp6_r*`, `svdq_w1a4_r*`,
   `svdq_w2a4_r*`, `svdq_w3a4_r*`) whose activation spans come from a calibration-span sidecar; see
   [Streaming SVDQ PTQ from a calibration sidecar](#streaming-svdq-ptq-from-a-calibration-sidecar).
+- The primary text encoder (`text_encoder`, or `text_encoder_2`/`text_encoder_3`/
+  `vision_language_encoder` following the online selection order) as one atomic component, with a
+  `quant_type` in `float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`
+  or `nvfp4_weight_only` under `backend=cache_dit` (for example
+  `--quantize-config 'nvfp4,backend=cache_dit,text:nvfp4_weight_only'`). The encoder is loaded,
+  quantized and saved as one non-streaming unit in the standard `cache_dit_quant/<component>/`
+  layout (`component_manifest.json`, `config.json`, `weights.safetensors`), listed in the pipeline
+  manifest `components` block and not under `streaming.components`. It keeps its own
+  `text_encoder_journal.json`, so `--resume` skips a completed encoder or redoes an interrupted one
+  without touching transformer journals.
 
 Boundaries of this release:
 
@@ -2836,6 +2848,16 @@ Boundaries of this release:
   Qwen-Image-2.1, whose `time_text_embed.time_proj.freqs` buffer and `pos_embed.freqs` tensor
   attribute are fixed constructor constants. Only opt in for constants that are pure functions
   of the component config, never values derived from loaded checkpoint weights or random state.
+- Streaming text-encoder quantization is limited to the whitelist above with `backend=cache_dit`.
+  Any other text-encoder type (TorchAO INT8/INT4/FP8 aliases, `nvfp4`, `bitsandbytes_4bit`, SVDQ),
+  a text-encoder-only request without a transformer `quant_type`, an explicit `precision_plan`,
+  or `--parallel-config tp>1` fails at the converter gate with `parser.error` (exit status 2, no
+  traceback) naming the supported quant types. On `--resume` a completed encoder is skipped only
+  when its journal is complete, its quantize-config digest matches and every recorded artifact
+  matches; an encoder journal marked `complete: false` is redone after its partial artifacts are
+  cleared, while encoder artifacts without a journal fail closed. `text_encoder_journal.json` is
+  an internal marker that the loader ignores, and the recorded artifact digest excludes the
+  journal file itself.
 
 An SVDQ streaming component stores the quantized tensors of every layer in the streaming shards,
 so direct loading never densifies, re-quantizes or replays a planner. `component_manifest.json`

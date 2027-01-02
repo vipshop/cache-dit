@@ -725,3 +725,429 @@ def test_prepare_component_magi2_base_concrete_bands_default(tmp_path,
   assert "tensor_attributes" not in manifest
   assert "nonpersistent_buffers" not in manifest
   assert not (component_dir / "attributes.safetensors").exists()
+
+
+def test_streaming_text_encoder_supported_whitelist_matrix(allow_quant_backends) -> None:
+  from cache_dit.quantization.streaming.support import STREAMING_TEXT_ENCODER_QUANT_TYPES
+  from cache_dit.quantization.streaming.support import streaming_text_encoder_supported
+
+  assert set(STREAMING_TEXT_ENCODER_QUANT_TYPES) == {
+    "float8_per_row", "float8_per_tensor", "float8_per_block", "float8_weight_only",
+    "nvfp4_weight_only"
+  }
+  for quant_type in sorted(STREAMING_TEXT_ENCODER_QUANT_TYPES):
+    config = QuantizeConfig(backend="cache_dit", quant_type=quant_type, regional_quantize=False)
+    supported, reason = streaming_text_encoder_supported(config)
+    assert supported is True and reason == ""
+  for quant_type in ("int8_per_row", "int8_weight_only", "int4_weight_only", "nvfp4"):
+    fake = SimpleNamespace(quant_type=quant_type, backend=QuantizeBackend.TORCHAO)
+    supported, reason = streaming_text_encoder_supported(fake)
+    assert supported is False
+    assert "float8_per_row" in reason and "nvfp4_weight_only" in reason
+    assert "backend=cache_dit" in reason and repr(quant_type) in reason
+  torchao_config = QuantizeConfig(backend="torchao",
+                                  quant_type="float8_weight_only",
+                                  regional_quantize=False)
+  supported, reason = streaming_text_encoder_supported(torchao_config)
+  assert supported is False
+  assert "backend='TORCHAO'" in reason and "pass backend=cache_dit" in reason
+  assert "float8_weight_only" in reason
+
+
+def test_streaming_cli_gate_accepts_whitelisted_text_encoder(tmp_path,
+                                                             allow_quant_backends) -> None:
+  import importlib
+
+  converter = importlib.import_module("cache_dit.quantization.converter")
+  root = tmp_path / "model"
+  root.mkdir()
+  base = [str(root), "--save-dir", str(root), "--streaming"]
+  cases = [
+    ("nvfp4,backend=cache_dit,text:nvfp4_weight_only", "nvfp4_weight_only"),
+    ("float8_per_row,backend=cache_dit,text:float8_weight_only", "float8_weight_only"),
+    ("float8_per_row,backend=cache_dit,text:float8_wo", "float8_weight_only"),
+    ("float8_weight_only,backend=cache_dit,text_encoder=true", "float8_weight_only"),
+    ("nvfp4,backend=cache_dit,text:float8_per_row", "float8_per_row"),
+  ]
+  for quantize_config, expected_type in cases:
+    args = converter._get_args(base + ["--quantize-config", quantize_config])
+    assert args.quantize is True
+    assert args.quantize_fields["text_encoder"] == expected_type
+    assert args.streaming is True
+
+
+def test_streaming_cli_gate_rejects_unsupported_text_encoder_combinations(
+    tmp_path, allow_quant_backends, capsys) -> None:
+  import importlib
+
+  converter = importlib.import_module("cache_dit.quantization.converter")
+  root = tmp_path / "model"
+  root.mkdir()
+  base = [str(root), "--save-dir", str(root), "--streaming"]
+  cases = [
+    ("nvfp4,backend=cache_dit,text:int4_weight_only",
+     ["float8_per_row", "nvfp4_weight_only", "backend=cache_dit", "'int4_weight_only'"]),
+    ("float8_per_row,backend=cache_dit,text:int8_per_row",
+     ["float8_per_block", "backend=cache_dit", "'int8_per_row'"]),
+    ("nvfp4,text:nvfp4_weight_only",
+     ["backend=cache_dit", "nvfp4_weight_only", "TORCHAO", "pass backend=cache_dit"]),
+    ("text_encoder=float8_weight_only", ["transformer quant_type", "text-encoder-only"]),
+    ("nvfp4,backend=cache_dit,text:float8_per_row,precision_plan=proj:float8_per_row",
+     ["uniform quant_type", "precision_plan"]),
+  ]
+  for quantize_config, expected_parts in cases:
+    with pytest.raises(SystemExit) as excinfo:
+      converter._get_args(base + ["--quantize-config", quantize_config])
+    assert excinfo.value.code == 2
+    stderr = capsys.readouterr().err
+    for part in expected_parts:
+      assert part in stderr, (quantize_config, part, stderr)
+  with pytest.raises(SystemExit) as excinfo:
+    converter._get_args(base + [
+      "--quantize-config", "nvfp4,backend=cache_dit,text:float8_weight_only", "--parallel-config",
+      "tp=2"
+    ])
+  assert excinfo.value.code == 2
+  assert "single-rank" in capsys.readouterr().err
+  assert not (root / "cache_dit_quant").exists()
+  assert not (root / "quant_manifest.json").exists()
+  non_stream = converter._get_args(
+    [str(root), "--save-dir",
+     str(root), "--quantize-config", "nvfp4,text:int4_weight_only"])
+  assert non_stream.quantize_fields["text_encoder"] == "int4_weight_only"
+
+
+def test_primary_text_encoder_selection_matches_parse_text_encoder() -> None:
+  from cache_dit.quantization.streaming.text_encoder import resolve_primary_text_encoder_name
+  from cache_dit.utils import parse_text_encoder
+
+  def make_pipe(class_name: str, names: tuple[str, ...]):
+    return type(class_name, (), {name: None for name in names})()
+
+  cases = [
+    ("FluxPipeline", ("text_encoder", "text_encoder_2"), "text_encoder_2"),
+    ("QwenImage21Pipeline", ("text_encoder", ), "text_encoder"),
+    ("HunyuanVideoPipeline", ("text_encoder", "text_encoder_2"), "text_encoder"),
+    ("Kandinsky5Pipeline", ("text_encoder", "text_encoder_2"), "text_encoder"),
+    ("HiDreamImagePipeline", ("text_encoder", "text_encoder_3"), "text_encoder_3"),
+    ("GlmImagePipeline", ("vision_language_encoder", "text_encoder"), "vision_language_encoder"),
+    ("Flux2KleinPipeline", ("text_encoder", "vision_language_encoder"), "text_encoder"),
+    ("SchedulerOnlyPipeline", (), None),
+  ]
+  for class_name, names, expected in cases:
+    model_index = {"_class_name": class_name}
+    for name in names:
+      model_index[name] = ["transformers", "DummyEncoder"]
+    resolved = resolve_primary_text_encoder_name(model_index)
+    _, parsed = parse_text_encoder(make_pipe(class_name, names))
+    assert resolved == expected, (class_name, resolved, expected)
+    assert parsed == expected, (class_name, parsed, expected)
+
+
+def _journal_writer(component_dir: Path,
+                    *,
+                    payload: bytes,
+                    calls: list | None = None,
+                    stale_file: bool = False,
+                    interrupt: bool = False):
+
+  def write() -> dict:
+    if calls is not None:
+      calls.append(payload)
+    (component_dir / "component_manifest.json").write_text('{"native_layers": {"a": {}, "b": {}}}',
+                                                           encoding="utf-8")
+    (component_dir / "config.json").write_text("{}", encoding="utf-8")
+    (component_dir / "weights.safetensors").write_bytes(payload)
+    if stale_file:
+      (component_dir / "stale.bin").write_bytes(b"stale")
+    if interrupt:
+      raise RuntimeError("simulated interruption")
+    return {"quantized_layers": 2}
+
+  return write
+
+
+def _te_config(quant_type: str = "nvfp4_weight_only") -> QuantizeConfig:
+  return QuantizeConfig(backend="cache_dit", quant_type=quant_type, regional_quantize=False)
+
+
+class _FakeTextEncoder(nn.Module):
+  pass
+
+
+def test_text_encoder_journal_state_machine_interruption_and_tamper(tmp_path,
+                                                                    allow_quant_backends) -> None:
+  import json
+
+  from cache_dit.quantization.streaming.journal import canonical_digest
+  from cache_dit.quantization.streaming.text_encoder import TEXT_ENCODER_JOURNAL
+  from cache_dit.quantization.streaming.text_encoder import clear_text_encoder_component_dir
+  from cache_dit.quantization.streaming.text_encoder import convert_text_encoder_component
+
+  def convert(component_dir: Path, *, config=None, resume: bool, writer):
+    return convert_text_encoder_component(component="text_encoder",
+                                          source_dir=tmp_path / "source",
+                                          component_dir=component_dir,
+                                          cls=_FakeTextEncoder,
+                                          config=config or _te_config(),
+                                          device=torch.device("cpu"),
+                                          resume=resume,
+                                          convert_fn=writer)
+
+  def read_journal(component_dir: Path):
+    return json.loads((component_dir / TEXT_ENCODER_JOURNAL).read_text(encoding="utf-8"))
+
+  component_dir = tmp_path / "cache_dit_quant" / "text_encoder"
+  calls: list = []
+  stats = convert(component_dir,
+                  resume=False,
+                  writer=_journal_writer(component_dir, payload=b"v1", calls=calls))
+  assert stats["resumed"] is False and stats["recomputed"] is False
+  assert stats["quantized_layers"] == 2 and stats["output_files"] == 3
+  journal = read_journal(component_dir)
+  assert journal["format"] == "cache_dit_streaming_text_encoder_journal"
+  assert journal["complete"] is True and journal["quant_type"] == "nvfp4_weight_only"
+  recorded = journal["artifacts"]["files"]
+  assert set(recorded) == {"component_manifest.json", "config.json", "weights.safetensors"}
+  assert TEXT_ENCODER_JOURNAL not in recorded
+  assert journal["artifacts"]["output_digest"] == canonical_digest(recorded)
+
+  skip_calls: list = []
+  skipped = convert(component_dir,
+                    resume=True,
+                    writer=_journal_writer(component_dir, payload=b"never", calls=skip_calls))
+  assert skipped["resumed"] is True and skipped["recomputed"] is False
+  assert skip_calls == [] and skipped["artifact_digest"] == stats["artifact_digest"]
+
+  interrupted_dir = tmp_path / "cache_dit_quant" / "interrupted" / "text_encoder"
+  with pytest.raises(RuntimeError, match="simulated interruption"):
+    convert(interrupted_dir,
+            resume=False,
+            writer=_journal_writer(interrupted_dir,
+                                   payload=b"partial",
+                                   stale_file=True,
+                                   interrupt=True))
+  pending = read_journal(interrupted_dir)
+  assert pending["complete"] is False and pending["artifacts"] is None
+  assert (interrupted_dir / "stale.bin").is_file()
+  redo_calls: list = []
+  redone = convert(interrupted_dir,
+                   resume=True,
+                   writer=_journal_writer(interrupted_dir, payload=b"v2", calls=redo_calls))
+  assert redone["recomputed"] is True and redone["resumed"] is False
+  assert len(redo_calls) == 1
+  assert not (interrupted_dir / "stale.bin").exists()
+  assert (interrupted_dir / "weights.safetensors").read_bytes() == b"v2"
+  assert set(read_journal(interrupted_dir)["artifacts"]["files"]) == {
+    "component_manifest.json", "config.json", "weights.safetensors"
+  }
+
+  tampered_dir = tmp_path / "tampered"
+  convert(tampered_dir, resume=False, writer=_journal_writer(tampered_dir, payload=b"good"))
+  (tampered_dir / "weights.safetensors").write_bytes(b"bad")
+  with pytest.raises(ValueError, match="digest changed"):
+    convert(tampered_dir, resume=True, writer=_journal_writer(tampered_dir, payload=b"x"))
+
+  extra_dir = tmp_path / "extra"
+  convert(extra_dir, resume=False, writer=_journal_writer(extra_dir, payload=b"good"))
+  (extra_dir / "unexpected.bin").write_bytes(b"x")
+  with pytest.raises(ValueError, match="unexpected"):
+    convert(extra_dir, resume=True, writer=_journal_writer(extra_dir, payload=b"x"))
+
+  missing_dir = tmp_path / "missing"
+  convert(missing_dir, resume=False, writer=_journal_writer(missing_dir, payload=b"good"))
+  (missing_dir / "weights.safetensors").unlink()
+  with pytest.raises(ValueError, match="missing"):
+    convert(missing_dir, resume=True, writer=_journal_writer(missing_dir, payload=b"x"))
+
+  reconfig_dir = tmp_path / "reconfig"
+  convert(reconfig_dir, resume=False, writer=_journal_writer(reconfig_dir, payload=b"good"))
+  with pytest.raises(ValueError, match="quant_type"):
+    convert(reconfig_dir,
+            config=_te_config("float8_weight_only"),
+            resume=True,
+            writer=_journal_writer(reconfig_dir, payload=b"x"))
+  digest_dir = tmp_path / "digest"
+  convert(digest_dir, resume=False, writer=_journal_writer(digest_dir, payload=b"good"))
+  changed_excludes = QuantizeConfig(backend="cache_dit",
+                                    quant_type="nvfp4_weight_only",
+                                    exclude_layers=["custom_exclude"],
+                                    regional_quantize=False)
+  with pytest.raises(ValueError, match="config_digest"):
+    convert(digest_dir,
+            config=changed_excludes,
+            resume=True,
+            writer=_journal_writer(digest_dir, payload=b"x"))
+
+  foreign_dir = tmp_path / "foreign"
+  foreign_dir.mkdir()
+  (foreign_dir / "weights.safetensors").write_bytes(b"foreign")
+  with pytest.raises(FileExistsError):
+    convert(foreign_dir, resume=False, writer=_journal_writer(foreign_dir, payload=b"x"))
+  with pytest.raises(ValueError, match="text_encoder_journal.json not found"):
+    convert(foreign_dir, resume=True, writer=_journal_writer(foreign_dir, payload=b"x"))
+
+  empty_dir = tmp_path / "empty"
+  empty_dir.mkdir()
+  empty_stats = convert(empty_dir,
+                        resume=False,
+                        writer=_journal_writer(empty_dir, payload=b"fresh"))
+  assert empty_stats["resumed"] is False and empty_stats["recomputed"] is False
+
+  sibling = tmp_path / "sibling.txt"
+  sibling.write_text("keep", encoding="utf-8")
+  (empty_dir / "nested").mkdir()
+  (empty_dir / "nested" / "file.bin").write_bytes(b"x")
+  clear_text_encoder_component_dir(empty_dir)
+  assert list(empty_dir.iterdir()) == []
+  assert sibling.read_text(encoding="utf-8") == "keep"
+
+
+def test_text_encoder_manifest_entry_and_pipeline_manifest_merge(tmp_path, monkeypatch) -> None:
+  import json
+
+  from transformers import Qwen3Config, Qwen3ForCausalLM
+
+  from cache_dit.quantization.serialization import _class_ref
+  from cache_dit.quantization.serialization import detect_quantized_pipeline
+  from cache_dit.quantization.serialization import load_quantized_pipeline_components
+  from cache_dit.quantization.streaming.runner import _top_manifest
+  from cache_dit.quantization.streaming.text_encoder import text_encoder_manifest_entry
+
+  root = tmp_path / "ckpt"
+  te_class_ref = _class_ref(Qwen3ForCausalLM)
+  transformer_dir = root / "cache_dit_quant" / "transformer"
+  te_dir = root / "cache_dit_quant" / "text_encoder"
+  transformer_dir.mkdir(parents=True)
+  te_dir.mkdir(parents=True)
+  (root / "text_encoder").mkdir()
+  (root / "transformer").mkdir()
+  component_manifest = {
+    "format": "cache_dit_quantized_component",
+    "version": 1,
+    "component": "transformer",
+    "backend": "CACHE_DIT",
+    "quant_type": "nvfp4",
+    "serialization": "native_fp4",
+    "class": te_class_ref,
+    "quantize_config": {},
+  }
+  for component_dir in (transformer_dir, te_dir):
+    (component_dir / "component_manifest.json").write_text(json.dumps(component_manifest),
+                                                           encoding="utf-8")
+    Qwen3Config(hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=1,
+                vocab_size=64).save_pretrained(component_dir)
+  (te_dir / "text_encoder_journal.json").write_text("{}", encoding="utf-8")
+
+  te_entry = text_encoder_manifest_entry(save_dir=root,
+                                         component_dir=te_dir,
+                                         class_ref=te_class_ref,
+                                         serialization="native_fp4")
+  assert set(te_entry) == {"manifest", "config", "class", "serialization", "tp_sharded"}
+  assert te_entry["tp_sharded"] is False
+  assert te_entry["manifest"] == "cache_dit_quant/text_encoder/component_manifest.json"
+  assert te_entry["config"] == "cache_dit_quant/text_encoder/config.json"
+
+  model_index = {
+    "_class_name": "QwenImage21Pipeline",
+    "transformer": ["diffusers", "FluxTransformer2DModel"],
+    "text_encoder": ["transformers", "Qwen3ForCausalLM"],
+  }
+  rank_stats = [{
+    "transformer": {
+      "component_dir_rel": "cache_dit_quant/transformer",
+      "class": te_class_ref,
+      "serialization": "native_fp4",
+      "output_digest": "a" * 64,
+    }
+  }]
+  manifest = _top_manifest(save_dir=root,
+                           source_model=str(root),
+                           model_index=model_index,
+                           component_names=["transformer"],
+                           rank_stats=rank_stats,
+                           tp_size=1,
+                           text_encoder_entry=("text_encoder", te_entry))
+  assert set(manifest["components"]) == {"transformer", "text_encoder"}
+  assert set(manifest["streaming"]["components"]) == {"transformer"}
+  assert manifest["components"]["text_encoder"] == te_entry
+  assert "text_encoder" in manifest["local_components"]
+  plain = _top_manifest(save_dir=root,
+                        source_model=str(root),
+                        model_index=model_index,
+                        component_names=["transformer"],
+                        rank_stats=rank_stats,
+                        tp_size=1)
+  assert set(plain["components"]) == {"transformer"}
+  assert "text_encoder" not in plain["components"]
+  (root / "quant_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+  parsed = detect_quantized_pipeline(root)
+  assert parsed is not None and parsed["components"]["text_encoder"]["tp_sharded"] is False
+
+  import cache_dit.quantization.serialization as serialization_module
+
+  loaded = {}
+
+  def fake_load(module,
+                component_dir,
+                *,
+                svdq_overrides=None,
+                assign_local=False,
+                tp_rank=0,
+                device=None):
+    loaded[str(component_dir)] = {
+      "svdq_overrides": svdq_overrides,
+      "assign_local": assign_local,
+      "tp_rank": tp_rank,
+    }
+    return module
+
+  monkeypatch.setattr(serialization_module, "load_quantized_component", fake_load)
+  load_quantized_pipeline_components(root)
+  te_key = str(te_dir.resolve())
+  assert te_key in loaded
+  assert loaded[te_key] == {
+    "svdq_overrides": None,
+    "assign_local": False,
+    "tp_rank": 0,
+  }
+  assert loaded[str(transformer_dir.resolve())]["assign_local"] is False
+
+
+def test_text_encoder_config_builder_matches_non_streaming_te_config(tmp_path,
+                                                                     allow_quant_backends) -> None:
+  import importlib
+
+  converter = importlib.import_module("cache_dit.quantization.converter")
+  from cache_dit.cli.quantize import _text_encoder_exclude_layers
+  from cache_dit.cli.quantize import _text_encoder_fp4_kwargs
+  from cache_dit.cli.quantize import build_quantize_config
+  from cache_dit.quantization.streaming.text_encoder import text_encoder_quantize_config
+
+  root = tmp_path / "model"
+  root.mkdir()
+  cases = [
+    ("nvfp4,backend=cache_dit,text:nvfp4_weight_only", "nvfp4_weight_only"),
+    ("float8_per_row,backend=cache_dit,text:float8_weight_only", "float8_weight_only"),
+  ]
+  for quantize_config, text_type in cases:
+    args = converter._get_args(
+      [str(root), "--save-dir",
+       str(root), "--streaming", "--quantize-config", quantize_config])
+    actual = text_encoder_quantize_config(args, text_type)
+    expected = build_quantize_config(args,
+                                     quant_type=text_type,
+                                     svdq_kwargs=None,
+                                     fp8_fused_mlp=False,
+                                     fp4_fused_mlp=False,
+                                     fp4_kwargs=_text_encoder_fp4_kwargs(args, text_type),
+                                     exclude_layers=_text_encoder_exclude_layers())
+    for field in ("quant_type", "backend", "exclude_layers", "fp4_kwargs", "regional_quantize",
+                  "per_tensor_fallback"):
+      assert getattr(actual, field) == getattr(expected, field), field
+    assert actual.exclude_layers == _text_encoder_exclude_layers()
+    assert "mod" not in actual.exclude_layers

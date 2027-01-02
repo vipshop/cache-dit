@@ -62,6 +62,7 @@ from .support import (
   resolve_non_persistent_state_allowlist,
   streaming_dtype_error,
   streaming_quant_supported,
+  streaming_text_encoder_supported,
 )
 from .svdq import (
   SVDQ_PRECISION_ALIASES,
@@ -77,6 +78,16 @@ from .svdq import (
   svdq_quant_type_details,
   svdq_rowwise_bias_record,
   svdq_serialize_prefix,
+)
+from .text_encoder import (
+  convert_text_encoder_component,
+  resolve_primary_text_encoder_name,
+  text_encoder_disk_requirement,
+  text_encoder_expected_identity,
+  text_encoder_manifest_entry,
+  text_encoder_quantize_config,
+  text_encoder_report,
+  text_encoder_resume_action,
 )
 
 logger = init_logger(__name__)
@@ -2167,6 +2178,7 @@ def _top_manifest(
   component_names: list[str],
   rank_stats: list[dict[str, Any]],
   tp_size: int,
+  text_encoder_entry: tuple[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
   components: dict[str, Any] = {}
   streaming_components: dict[str, Any] = {}
@@ -2191,6 +2203,9 @@ def _top_manifest(
       "digest": canonical_digest(digests),
       "rank_digests": digests,
     }
+  if text_encoder_entry is not None:
+    te_name, te_entry = text_encoder_entry
+    components[te_name] = dict(te_entry)
   local_components = [
     name for name, entry in model_index.items()
     if not name.startswith("_") and isinstance(entry, (list, tuple)) and (save_dir / name).is_dir()
@@ -2301,6 +2316,32 @@ def run_streaming_conversion(
     if capability[0] != 12:
       raise RuntimeError(f"Streaming conversion kernels require sm120, got sm"
                          f"{capability[0]}{capability[1]}.")
+  text_encoder: dict[str, Any] | None = None
+  quantize_fields = getattr(args, "quantize_fields", None) or {}
+  text_type = quantize_fields.get("text_encoder")
+  if text_type is not None:
+    if tp_size > 1:
+      raise ValueError("Streaming text-encoder quantization supports a single-rank conversion "
+                       "only; drop --parallel-config or the text encoder.")
+    te_config = text_encoder_quantize_config(args, text_type)
+    supported, reason = streaming_text_encoder_supported(te_config)
+    if not supported:
+      raise ValueError(f"--streaming text-encoder quantization rejected {text_type!r}: {reason}")
+    te_name = resolve_primary_text_encoder_name(model_index)
+    if te_name is None:
+      raise ValueError("Text-encoder quantization was requested, but no primary text encoder "
+                       "exists.")
+    raw = model_index[te_name]
+    te_source_dir = save_dir / te_name
+    if not te_source_dir.is_dir():
+      raise FileNotFoundError(f"Text-encoder component directory not found: {te_source_dir}")
+    text_encoder = {
+      "name": te_name,
+      "cls": _resolve_component_class(raw[0], raw[1]),
+      "config": te_config,
+      "source_dir": te_source_dir,
+      "component_dir": component_checkpoint_dir(save_dir, te_name, 1, 0),
+    }
   resume = bool(getattr(args, "resume", False))
   # Streaming writes one checkpoint per TP rank, so a multi-rank conversion is always the native
   # topology; `tp_size == 1` is topology-free regardless of whether `--parallel-config tp=1` was
@@ -2662,6 +2703,17 @@ def run_streaming_conversion(
         "existing_keys": len(state["existing_keys"]),
         "adopted_files": adopted_files,
       }
+    if text_encoder is not None and rank == 0:
+      expected = text_encoder_expected_identity(
+        component=text_encoder["name"],
+        class_ref=_class_ref(text_encoder["cls"]),
+        config=text_encoder["config"],
+      )
+      te_state = text_encoder_resume_action(text_encoder["component_dir"],
+                                            expected=expected,
+                                            resume=resume)
+      required_total += text_encoder_disk_requirement(text_encoder["source_dir"],
+                                                      te_state["action"])
     free_bytes = int(shutil.disk_usage(_nearest_existing_path(save_dir)).free)
     return {
       "components": summary,
@@ -2730,11 +2782,29 @@ def run_streaming_conversion(
       stats["serialization"] = getattr(binding, "serialization", _serialization_kind(config))
       stats["component_dir_rel"] = _component_dir_rel(save_dir, component_dir)
       component_stats[name] = stats
+    te_stats = None
+    if text_encoder is not None and rank == 0:
+      te_stats = convert_text_encoder_component(
+        component=text_encoder["name"],
+        source_dir=text_encoder["source_dir"],
+        component_dir=text_encoder["component_dir"],
+        cls=text_encoder["cls"],
+        config=text_encoder["config"],
+        device=device,
+        resume=resume,
+      )
     conversion_result["components"] = component_stats
-    return {"components": component_stats}
+    return {"components": component_stats, "text_encoder": te_stats}
 
   _, gathered_e = _sync_phase(dist, world_size, "conversion", _phase_e)
   rank_stats = [item["value"]["components"] for item in gathered_e]
+  text_encoder_stats: dict[str, Any] | None = None
+  if text_encoder is not None:
+    for item in gathered_e:
+      candidate = item["value"].get("text_encoder")
+      if candidate is not None:
+        text_encoder_stats = candidate
+        break
   resource_report = _aggregate_conversion_reports(rank_stats, component_names)
 
   # Phase F: publish the top-level manifest after all ranks complete.
@@ -2744,6 +2814,17 @@ def run_streaming_conversion(
   top_manifest = None
   if rank == 0:
     try:
+      text_encoder_entry = None
+      if text_encoder is not None and text_encoder_stats is not None:
+        text_encoder_entry = (
+          text_encoder["name"],
+          text_encoder_manifest_entry(
+            save_dir=save_dir,
+            component_dir=text_encoder["component_dir"],
+            class_ref=text_encoder_stats["class"],
+            serialization=text_encoder_stats["serialization"],
+          ),
+        )
       top_manifest = _top_manifest(
         save_dir=save_dir,
         source_model=source_root.as_posix(),
@@ -2751,8 +2832,12 @@ def run_streaming_conversion(
         component_names=component_names,
         rank_stats=rank_stats,
         tp_size=tp_size,
+        text_encoder_entry=text_encoder_entry,
       )
-      write_json_atomic(save_dir / "streaming_report.json", resource_report)
+      report_payload = dict(resource_report)
+      if text_encoder_stats is not None:
+        report_payload["text_encoder"] = text_encoder_report(text_encoder_stats)
+      write_json_atomic(save_dir / "streaming_report.json", report_payload)
       top_manifest["streaming_report"] = "streaming_report.json"
       write_json_atomic(save_dir / _PIPELINE_MANIFEST, top_manifest)
     except Exception as exc:
@@ -2779,6 +2864,8 @@ def run_streaming_conversion(
     "resource_report": resource_report,
     "top_manifest": top_manifest if top_manifest is not None else None,
   }
+  if text_encoder is not None:
+    summary["text_encoder"] = text_encoder_stats
   if rank == 0:
     logger.info("Streaming conversion complete: %s", summary["manifest"])
   return summary
