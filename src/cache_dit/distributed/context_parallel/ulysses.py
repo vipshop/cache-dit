@@ -19,6 +19,47 @@ __all__ = [
   "UlyssesAttentionHeadChunk",
 ]
 
+_QUANT_COMM_GQA_STRATEGY_DETAILS = {
+  "group_aligned_flash_varlen":
+  "it exchanges Q/K/V and O as BF16 all-to-all tensors and never calls the quantized collectives",
+  "replicate_kv_sequence":
+  "it quantizes only Q and O and gathers K/V as BF16 via all_gather, so quantize_k and V "
+  "quantization are ignored",
+}
+
+
+def _reject_quantized_comm_gqa_strategy(
+  _cp_config: "_ContextParallelConfig",
+  cp_gqa_strategy: Optional[str],
+) -> None:
+  """Reject CP GQA strategies while low-precision Ulysses communication is enabled.
+
+  The CP GQA strategies bypass the quantized all-to-all used by the standard, UAA, async
+  Ulysses, and head-chunk paths, so enabling quantization together with them would silently
+  move the transfer back to BF16 while the configuration still reports quantized
+  communication. The check runs locally on every rank before the communicator is created or
+  any collective is issued, so all ranks fail symmetrically instead of entering NCCL.
+
+  :param _cp_config: Runtime context parallel config carrying the communication options.
+  :param cp_gqa_strategy: CP GQA strategy selected for this attention call, or ``None``.
+  :raises ValueError: If quantized communication is enabled with a CP GQA strategy.
+  """
+  if cp_gqa_strategy is None:
+    return
+  quant = normalize_quant_communicate_kwargs(getattr(_cp_config, "quant_communicate_kwargs", {}))
+  bits = quant.get("bits", 0)
+  if bits not in (4, 6, 8):
+    return
+  detail = _QUANT_COMM_GQA_STRATEGY_DETAILS.get(
+    cp_gqa_strategy,
+    "it does not use the quantized Ulysses all-to-all path",
+  )
+  raise ValueError(
+    f"quant_communicate_kwargs (bits={bits}) is not supported with "
+    f"cp_gqa_strategy='{cp_gqa_strategy}': {detail}. Remove --quant-communicate-config / "
+    "quant_communicate_kwargs, or avoid the CP GQA strategy so the standard quantized Ulysses "
+    "all-to-all path is used.")
+
 
 class UlyssesAttention(torch.autograd.Function):
   """Ulysses attention with cache-dit's async all-to-all kernels."""
@@ -42,6 +83,7 @@ class UlyssesAttention(torch.autograd.Function):
   ):
     if _cp_config is None:
       raise ValueError("Context parallel config must be provided for Ulysses attention.")
+    _reject_quantized_comm_gqa_strategy(_cp_config, cp_gqa_strategy)
 
     ctx.forward_op = forward_op
     ctx.backward_op = backward_op
