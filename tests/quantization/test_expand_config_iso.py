@@ -548,3 +548,183 @@ def _mock_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _mock_quant_backend_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
   _mock_platform_support(monkeypatch)
+
+
+# Shared-input activation quantization contracts. Prescreen measurements on diffusers attention
+# projections (separate quantized to_q/to_k/to_v reading one hidden_states tensor, with QK-norm
+# applied after projection) show the removable duplicate QKV activation quantization is far below
+# the 3% denoise-step GPU budget, so no cross-linear activation-quantization reuse is enabled.
+# These CPU contracts pin the properties any such reuse would depend on: quantize_input is a
+# deterministic, non-mutating function of the input tensor, forward_quant consumes the quantized
+# pair without mutating it, and two quantized linears sharing one input tensor remain stateless.
+def test_qw8a8_quantize_input_deterministic_and_alias_free(monkeypatch) -> None:
+  import torch
+
+  import cache_dit.quantization.fp8.linear as fp8_linear
+  from cache_dit.kernels.fp8 import fp8_quantize_torch
+
+  monkeypatch.setattr(fp8_linear, "fp8_quantize", fp8_quantize_torch)
+  torch.manual_seed(0)
+  cases = {
+    "per_row": 24,
+    "per_tensor": 24,
+    "per_block": 128,
+  }
+  for mode, k in cases.items():
+    layer = fp8_linear.QW8A8Linear(in_features=k, out_features=16, mode=mode, bias=True)
+    for leading in ((4, ), (2, 3)):
+      x = torch.randn(*leading, k, dtype=torch.bfloat16)
+      x_ref = x.clone()
+      q1, s1 = layer.quantize_input(x)
+      q2, s2 = layer.quantize_input(x)
+      assert torch.equal(q1, q2)
+      assert torch.equal(s1, s2)
+      assert torch.equal(x, x_ref)
+      rows = x.numel() // k
+      assert q1.shape == (rows, layer.quantized_in_features)
+      assert q1.dtype == torch.float8_e4m3fn
+      assert s1.dtype == torch.float32
+      expected_scale_shape = {
+        "per_row": (rows, ),
+        "per_tensor": (1, ),
+        "per_block": (rows, layer.quantized_in_features // 128),
+      }[mode]
+      assert tuple(s1.shape) == expected_scale_shape
+      x.add_(1.0)
+      q3, s3 = layer.quantize_input(x)
+      assert not torch.equal(q1, q3)
+      assert not torch.equal(s1, s3)
+    empty = torch.empty(0, k, dtype=torch.bfloat16)
+    qe, se = layer.quantize_input(empty)
+    assert qe.shape == (0, layer.quantized_in_features)
+    assert qe.dtype == torch.float8_e4m3fn
+    expected_empty_scale_shape = {
+      "per_row": (0, ),
+      "per_tensor": (1, ),
+      "per_block": (0, layer.quantized_in_features // 128),
+    }[mode]
+    assert tuple(se.shape) == expected_empty_scale_shape
+
+
+def test_qw8a8_forward_matches_quantize_input_and_forward_quant(monkeypatch) -> None:
+  import torch
+
+  import cache_dit.quantization.fp8.linear as fp8_linear
+  from cache_dit.kernels.fp8 import fp8_quantize_torch
+
+  monkeypatch.setattr(fp8_linear, "fp8_quantize", fp8_quantize_torch)
+
+  def fake_fp8_gemm(qx, wq, sx, sw, bias=None, mode="per_row", activation=None):
+    assert mode == "per_row"
+    assert activation is None
+    act = qx.float() * sx.reshape(-1, 1)
+    weight = wq.float() * sw.reshape(-1, 1)
+    out = act @ weight.t()
+    if bias is not None:
+      out = out + bias.float()
+    return out.to(torch.bfloat16)
+
+  monkeypatch.setattr(fp8_linear, "fp8_gemm", fake_fp8_gemm)
+  torch.manual_seed(1)
+  weight = torch.randn(16, 32, dtype=torch.bfloat16)
+  bias = torch.randn(16, dtype=torch.bfloat16)
+  layer = fp8_linear.QW8A8Linear(in_features=32, out_features=16, mode="per_row", bias=True)
+  qweight, wscales = fp8_quantize_torch(weight, mode="per_row", is_weight=True)
+  layer.qweight.copy_(qweight)
+  layer.wscales.copy_(wscales)
+  layer.bias.data.copy_(bias)
+  layer.mark_native_buffers_ready()
+
+  x = torch.randn(2, 3, 32, dtype=torch.bfloat16)
+  x_ref = x.clone()
+  qx, sx = layer.quantize_input(x)
+  qx_ref, sx_ref = qx.clone(), sx.clone()
+  y_forward = layer(x)
+  y_quant = layer.forward_quant(qx, sx, x.shape[:-1])
+  y_quant_repeat = layer.forward_quant(qx, sx, x.shape[:-1])
+  assert torch.equal(qx, qx_ref)
+  assert torch.equal(sx, sx_ref)
+  assert torch.equal(x, x_ref)
+  assert torch.equal(y_forward, y_quant)
+  assert torch.equal(y_quant, y_quant_repeat)
+  assert y_forward.shape == (2, 3, 16)
+  assert y_forward.dtype == torch.bfloat16
+
+
+def test_nvfp4_quantize_input_and_forward_contract_cpu(monkeypatch) -> None:
+  import torch
+
+  import cache_dit.quantization.fp4.linear as fp4_linear
+
+  seen_shapes = []
+
+  def fake_fp4_quantize(flat):
+    seen_shapes.append(tuple(flat.shape))
+    gx = flat.float().abs().amax(dim=1) / 6.0 + 1.0
+    qx = flat.float().div(gx.reshape(-1, 1)).to(torch.bfloat16)
+    sx = torch.ones((flat.shape[0], flat.shape[1] // 16), dtype=torch.float32)
+    return qx, sx, gx
+
+  def fake_fp4_gemm(qx, wq, sx, ws, gx, wgs, bias=None, activation=None):
+    assert activation is None
+    out = qx.float().narrow(1, 0, wq.shape[1]) * gx.reshape(-1, 1)
+    if bias is not None:
+      out = out + bias.float()
+    return out.reshape(qx.shape[0], wq.shape[0]).to(torch.bfloat16)
+
+  monkeypatch.setattr(fp4_linear, "fp4_quantize", fake_fp4_quantize)
+  monkeypatch.setattr(fp4_linear, "fp4_gemm", fake_fp4_gemm)
+  torch.manual_seed(2)
+  layer = fp4_linear.NVFP4Linear(in_features=24, out_features=16, bias=True)
+  assert layer.bias.shape == (layer.quantized_out_features, )
+  layer.bias.data.normal_()
+  x = torch.randn(2, 3, 24, dtype=torch.bfloat16)
+  x_ref = x.clone()
+  q1, s1, g1 = layer.quantize_input(x)
+  q2, s2, g2 = layer.quantize_input(x)
+  assert seen_shapes == [(6, layer.quantized_in_features), (6, layer.quantized_in_features)]
+  assert layer.quantized_in_features == 256
+  assert torch.equal(q1, q2)
+  assert torch.equal(s1, s2)
+  assert torch.equal(g1, g2)
+  assert torch.equal(x, x_ref)
+  q_ref, s_ref, g_ref = q1.clone(), s1.clone(), g1.clone()
+  y_forward = layer(x)
+  y_quant = layer.forward_quant(q1, s1, g1, x.shape[:-1])
+  assert torch.equal(q1, q_ref)
+  assert torch.equal(s1, s_ref)
+  assert torch.equal(g1, g_ref)
+  assert torch.equal(y_forward, y_quant)
+  assert y_forward.shape == (2, 3, 16)
+  assert y_forward.dtype == torch.bfloat16
+  x.add_(1.0)
+  q3, _, _ = layer.quantize_input(x)
+  assert not torch.equal(q1, q3)
+
+
+def test_shared_input_quantized_linear_pair_is_stateless(monkeypatch) -> None:
+  import torch
+
+  import cache_dit.quantization.fp8.linear as fp8_linear
+  from cache_dit.kernels.fp8 import fp8_quantize_torch
+
+  monkeypatch.setattr(fp8_linear, "fp8_quantize", fp8_quantize_torch)
+  torch.manual_seed(3)
+  dim_in = 32
+  x = torch.randn(1, 5, dim_in, dtype=torch.bfloat16)
+  x_ref = x.clone()
+  version_before = x._version
+  q_layer = fp8_linear.QW8A8Linear(dim_in, 16, mode="per_row", bias=False)
+  k_layer = fp8_linear.QW8A8Linear(dim_in, 16, mode="per_row", bias=False)
+  t_layer = fp8_linear.QW8A8Linear(dim_in, 16, mode="per_tensor", bias=False)
+  q_qx, q_sx = q_layer.quantize_input(x)
+  k_qx, k_sx = k_layer.quantize_input(x)
+  t_qx, t_sx = t_layer.quantize_input(x)
+  assert torch.equal(q_qx, k_qx)
+  assert torch.equal(q_sx, k_sx)
+  assert not torch.equal(q_qx, t_qx)
+  assert torch.equal(x, x_ref)
+  assert x._version == version_before
+  ref_qx, ref_sx = fp8_quantize_torch(x.reshape(-1, dim_in), mode="per_row")
+  assert torch.equal(q_qx, ref_qx)
+  assert torch.equal(q_sx, ref_sx)
