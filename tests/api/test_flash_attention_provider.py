@@ -1,7 +1,9 @@
 """FlashAttention provider selection tests that do not require accelerator hardware."""
 
 import sys
+import tomllib
 import types
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
@@ -21,6 +23,16 @@ def test_musa_flash_attention_uses_mate_wrapper(monkeypatch):
 
   assert platform.MusaPlatform.supports_flash_attention() is True
   assert platform.get_flash_attention_varlen_func() is provider
+
+
+def test_musa_extra_declares_provider_distributions():
+  project_root = Path(__file__).parents[2]
+  with (project_root / "pyproject.toml").open("rb") as pyproject:
+    musa_requirements = tomllib.load(pyproject)["project"]["optional-dependencies"][
+      "musa"
+    ]
+  assert "mate==0.2.9" in musa_requirements
+  assert "flash_attn_3==0.2.9+musa" in musa_requirements
 
 
 def test_musa_flash_attention_fails_closed_when_wrapper_is_missing(monkeypatch):
@@ -73,3 +85,4 @@ def test_magi2_accepts_mate_output_and_lse_tuple(monkeypatch):
 
   torch.testing.assert_close(output, q)
   assert calls[0]["return_attn_probs"] is True
+  assert "dropout_p" not in calls[0]
