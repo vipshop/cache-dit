@@ -1,15 +1,24 @@
-import torch
 import importlib
 from typing import TYPE_CHECKING
+
+import torch
+
 from .platform import (  # noqa: F401
-  BasePlatform, CudaPlatform, CpuPlatform, MusaPlatform, NPUPlatform, is_cuda_alike_device,
+  BasePlatform,
+  CpuPlatform,
+  CudaPlatform,
+  MusaPlatform,
+  NPUPlatform,
+  get_flash_attention_varlen_func,
+  is_cuda_alike_device,
 )
 
 
 def resolve_obj_by_qualname(qualname: str) -> BasePlatform:
   """Resolve an object by its fully-qualified class name.
 
-  :param qualname: Fully-qualified object path such as `cache_dit.platforms.platform.CudaPlatform`.
+  :param qualname: Fully-qualified object path such as
+    `cache_dit.platforms.platform.CudaPlatform`.
   :returns: The resolved platform class or object.
   """
   module_name, obj_name = qualname.rsplit(".", 1)
@@ -65,4 +74,9 @@ def __setattr__(name: str, value):
     raise AttributeError(f"No attribute named '{name}' exists in {__name__}.")
 
 
-__all__ = ["BasePlatform", "current_platform", "is_cuda_alike_device"]
+__all__ = [
+  "BasePlatform",
+  "current_platform",
+  "get_flash_attention_varlen_func",
+  "is_cuda_alike_device",
+]

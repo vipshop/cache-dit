@@ -33,6 +33,23 @@ pip install -U "cache-dit[core]" # core: cache, parallelism, quantization and se
 # cu13 wheel: CUDA extensions (SVDQuant-W{2,3,4,6,8}-A{4,6,8}, FP8/FP6/FP4 communication, etc).
 pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
 ```
+
+For MUSA, the `musa` extra declares `torchada`, `mate`, and the MATE-backed
+`flash_attn_3` wrapper. Configure the Moore Threads package index in the
+installer because Python project metadata names distributions but does not
+select a private index:
+
+```bash
+# Install MUSA-only wheels from the Moore Threads index.
+python -m pip install "mate==0.2.9" "flash_attn_3==0.2.9+musa" \
+  --index-url https://dl.mthreads.com/repo/api/pypi/pypi/simple
+
+# Install Cache-DiT and public dependencies from the normal index.
+python -m pip install -U "cache-dit[musa]"
+```
+
+Cache-DiT probes `flash_attn_interface.flash_attn_varlen_func` lazily on MUSA.
+If the MATE wrapper is unavailable, MAGI-2 keeps its SDPA/reference fallback.
 <div align="center">
   <img src=docs/assets/parallel_speedup_flux_h3.png >
 </div>

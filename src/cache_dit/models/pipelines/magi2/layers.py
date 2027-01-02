@@ -24,7 +24,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ....platforms import current_platform, is_cuda_alike_device
+from ....platforms import (
+  current_platform,
+  get_flash_attention_varlen_func,
+  is_cuda_alike_device,
+)
 from .parallel import Magi2ParallelGroup, ep_dispatch, ep_undispatch, get_magi2_ep_group
 
 __all__ = [
@@ -45,12 +49,6 @@ __all__ = [
   "torch_varlen_attention_with_sink",
   "varlen_attention_with_sink",
 ]
-
-try:  # pragma: no cover - exercised on GPU hosts only
-  from flash_attn import flash_attn_varlen_func as _flash_attn_varlen_func
-except Exception:  # noqa: BLE001 - the reference kernel is the documented fallback
-  _flash_attn_varlen_func = None
-
 
 def swiglu7(x: torch.Tensor, alpha: float = 1.702, limit: float = 7.0) -> torch.Tensor:
   """Clamped SwiGLU7 over packed ``[..., gate_0, up_0, gate_1, up_1, ...]`` columns.
@@ -921,15 +919,19 @@ def varlen_attention_with_sink(
   :returns: ``[tokens, heads, head_dim]`` attention output.
   """
 
-  if (_flash_attn_varlen_func is not None and current_platform.supports_flash_attention()
+  if (current_platform.supports_flash_attention()
       and q.dtype in (torch.float16, torch.bfloat16) and is_cuda_alike_device(q)):
+    flash_attn_varlen_func = get_flash_attention_varlen_func()
+  else:
+    flash_attn_varlen_func = None
+  if flash_attn_varlen_func is not None:
     if max_seqlen_q is None:
       max_seqlen_q = int(torch.diff(cu_seqlens_q).max().item()) if cu_seqlens_q.numel() > 1 else 0
     if max_seqlen_k is None:
       max_seqlen_k = int(torch.diff(cu_seqlens_k).max().item()) if cu_seqlens_k.numel() > 1 else 0
     # flash-attn requires the bounds on the compute device; the packing helper already places them
     # there, this only pins it for direct callers that keep them on the host.
-    out, lse, _ = _flash_attn_varlen_func(
+    result = flash_attn_varlen_func(
       q,
       k,
       v,
@@ -942,6 +944,9 @@ def varlen_attention_with_sink(
       softcap=float(softcap) if softcap and softcap > 0 else 0.0,
       return_attn_probs=True,
     )
+    if not isinstance(result, (tuple, list)) or len(result) < 2:
+      raise RuntimeError("FlashAttention provider must return output and softmax LSE")
+    out, lse = result[:2]
     out, _ = correct_out_lse_with_sink(out, lse, sink)
     return out.to(q.dtype)
   return torch_varlen_attention_with_sink(

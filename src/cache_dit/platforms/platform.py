@@ -1,13 +1,38 @@
 # Adapted from: https://github.com/vllm-project/vllm/tree/main/vllm/platforms
 from abc import ABC
-from typing import Union
+from collections.abc import Callable
 
 import torch
 
 CUDA_ALIKE_DEVICE_TYPES = ("cuda", "musa")
 
 
-def is_cuda_alike_device(device: Union[torch.Tensor, torch.device, str]) -> bool:
+FlashAttentionVarlenFunc = Callable[..., object]
+
+
+def _musa_flash_attention_provider() -> FlashAttentionVarlenFunc | None:
+  """Return the MATE FA3 varlen callable when it is installed and importable."""
+  if getattr(torch.version, "musa", None) is None:
+    return None
+  try:
+    from flash_attn_interface import flash_attn_varlen_func
+  except (ImportError, AttributeError, OSError, RuntimeError):
+    return None
+  return flash_attn_varlen_func if callable(flash_attn_varlen_func) else None
+
+
+def get_flash_attention_varlen_func() -> FlashAttentionVarlenFunc | None:
+  """Resolve the platform-specific varlen FlashAttention provider lazily."""
+  if getattr(torch.version, "musa", None) is not None:
+    return _musa_flash_attention_provider()
+  try:
+    from flash_attn import flash_attn_varlen_func
+  except (ImportError, AttributeError, OSError, RuntimeError):
+    return None
+  return flash_attn_varlen_func if callable(flash_attn_varlen_func) else None
+
+
+def is_cuda_alike_device(device: torch.Tensor | torch.device | str) -> bool:
   """Whether a tensor, device or device string targets CUDA or MUSA.
 
   This is a device-family test, not a capability check: it does not imply CUDA-only extensions or
@@ -97,7 +122,9 @@ class BasePlatform(ABC):
 
   @classmethod
   def supports_flash_attention(cls) -> bool:
-    """Whether a CUDA-alike FlashAttention provider is available."""
+    """Whether the platform has a usable FlashAttention provider."""
+    if cls.device_type == "musa":
+      return _musa_flash_attention_provider() is not None
     return cls.device_type == "cuda"
 
   @classmethod
