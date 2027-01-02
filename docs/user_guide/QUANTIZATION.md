@@ -2002,6 +2002,20 @@ pipe.transformer = cache_dit.quantize(pipe.transformer, quant_config)
 
 In practice the PSNR values are almost the same, so <span style="color:green;">low</span> is the recommended production default. It keeps the best PTQ throughput while preserving the same loaded-model behavior seen from medium and high.
 
+The three routes differ in solver and dtype rather than in the outer API: `low` uses seeded randomized `torch.svd_lowrank`; `medium` runs the full `torch.linalg.svd` in float32 and promotes float16/bfloat16 inputs to float32 before the call instead of issuing a low-precision call that always raises; `high` runs the full SVD in float64 with CUDA `driver="gesvd"` (the default `driver=None` lets cuSOLVER try the Jacobi `gesvdj` solver first, while `gesvd` is the QR-based solver requested by issue #964) and uses the default float64 solver on CPU.
+
+A deterministic calibration of the three routes on **FLUX.1-dev** (`svdq_nvfp4_r64_dq` / `svdq_nvfp4_r32_dq`, `smooth_strategy="identity"`, 494 quantized linears) confirms the same picture. Because the runtime W4A4 GEMM is not bit-deterministic at M >= 512 (three independent CLI runs of the same default config give an A/A PSNR floor of 29.8 dB mean / 28.1 dB min), the table reports two deterministic metrics instead of a single-run CLI PSNR: the weight reconstruction metric `PSNR_w = -10*log10(sum||W - W_hat||^2 / sum||W||^2)` over all 494 layers, and a simulated end-to-end PSNR/SSIM that replaces the weights with `W_hat` in BF16 (4 prompts, 1024x1024, 28 steps, seed 42; the BF16 simulation is byte-identical to the BF16 CLI image). CLI inference (`Inference Time:` log field) and PTQ wall times (log timestamp span from `Quantizing transformer module` to `Model Init Config Summary`) are measured on the same GPU. `W-metric compute (s)` measures the full `W_hat` computation window for all 494 layers (`_refine_lowrank_split` + residual quantize/dequantize simulation + float64 reconstruction error accumulation + bf16 `W_hat` copy to CPU), not pure SVD alone:
+
+| calibrate_precision | rank | PSNR_w (dB) | sim PSNR mean / min (dB) | sim SSIM mean | W-metric compute (s) | CLI inference (s) | CLI PTQ wall (s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| low | 64 | 22.565 | 20.83 / 18.16 | 0.8410 | 17.2 | 8.22 | 245 |
+| medium | 64 | 22.588 | 21.57 / 20.56 | 0.8510 | 316.2 | 8.44 | 517 |
+| high | 64 | 22.588 | 21.50 / 19.71 | 0.8555 | 2113.8 | 8.34 | 2352 |
+| low | 32 | 22.268 | 23.93 / 21.06 | 0.8817 | 15.3 | 8.05 | 250 |
+| medium | 32 | 22.282 | 22.83 / 19.09 | 0.8702 | 315.5 | 8.28 | 537 |
+
+`medium` buys +0.02 dB on the weight metric over `low` at roughly 18x the W-metric compute window; `high` adds nothing measurable over `medium` while costing 2113.8 s in that W-metric compute window (about 123x `low`; a pure-SVD-only estimate gives a larger ~731x ratio, 2046.8 s vs 2.8 s on the 494 layers) and pushing the full-model CLI PTQ from 245 s to 2352 s (~9.6x). The simulated end-to-end differences swing by ±1 dB in both directions between ranks and do not track the tiny weight-metric gain, so `low` stays the production default. `medium` and `high` remain opt-in diagnostics; `calibrate_precision="high"` is the route that exercises the CUDA float64 `driver="gesvd"` solver. On an ill-conditioned 128x96 synthetic matrix with singular values spanning 1e-6..1, both `gesvd` and the default solver route reach the same float64 reconstruction error (~9.5e-3), so `high` is about explicit solver routing and robustness rather than a measured accuracy gain on well-behaved weights.
+
 <span style="color:green;">svd_refine_iters</span> (default <span style="color:green;">0</span>) enables alternating SVD refinement of the low-rank/residual split. The one-shot split picks the low-rank branch from the smoothed weight's singular directions alone, so it cannot know what the residual quantizer will get wrong. Each refinement round simulates quantizing the current residual, re-decomposes `weight - dequant(quantize(residual))`, and re-anchors the residual on `weight`, letting the low-rank branch absorb the residual quantizer's error pattern. `0` keeps the original one-shot behavior.
 
 Each round adds one SVD per layer, so `svd_refine_iters=N` costs roughly `N+1` times the low-rank portion of PTQ time (the `quantization_s` column above). The table below is the relative L2 error of the reconstruction the runtime actually evaluates, `up @ down + dequant(quantize(residual))`, on a single **256x128** spectral-decay weight at **rank=32** (`make_spectral_decay_weight` from the test helpers, `calibrate_precision="low"`, **bfloat16**):
@@ -2018,17 +2032,18 @@ The returns flatten quickly, and they survive on real weights: averaged over 14 
 
 These are still single-layer reconstruction numbers, not end-to-end image metrics. Treat them as a guide to where the returns flatten rather than as an expected PSNR gain, and measure PSNR on your own model before committing to a round count.
 
-End-to-end guidance from the same probe on FLUX.1-dev (496 layers,
-`svdq_nvfp4_r32_dq`, `smooth_strategy="identity"`, fixed 5-timestep velocity
-relative L2 against BF16): `svd_refine_iters` 0 / 1 / 2 / 3 gives `0.08814` /
-`0.08584` (-2.61%) / `0.08559` (-2.89%) / `0.08346` (-5.31%), while quantization
-time grows from 9.2s to 15.6s / 22.1s / 29.0s. The default stays `0`, so behavior
-is unchanged unless requested. `svd_refine_iters=1` is the recommended
-low-overhead accuracy option (~1.7x quantization time for -2.6% single-step
-error); `svd_refine_iters=3` is reasonable when the offline quantization budget
-allows (~3.15x time). The option is currently valid only for INT4 and NVFP4
-SVDQuant types (`svdq_int4_*` / `svdq_nvfp4_*`); other SVDQ precisions reject a
-non-zero value in `QuantizeConfig` validation.
+The same alternating refinement was calibrated end-to-end on **FLUX.1-dev** (494 quantized linears, `svdq_nvfp4_r{64,32}_dq`, `calibrate_precision="low"`, 4 prompts, 1024x1024, 28 steps, seed 42) with the same deterministic metrics as above. The adoption bar was pre-registered at +0.5 dB on both `PSNR_w` and the simulated end-to-end PSNR versus the same-rank `svd_refine_iters=0`, with SSIM not lower and the worst prompt within 0.20 dB of the baseline:
+
+| svd_refine_iters | rank | PSNR_w (dB) | dPSNR_w | sim PSNR mean / min (dB) | dPSNR_sim | sim SSIM mean | W-metric compute (s) | CLI PTQ wall (s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 0 | 64 | 22.565 | - | 20.83 / 18.16 | - | 0.8410 | 17.2 | 245 |
+| 1 | 64 | 22.769 | +0.20 | 23.43 / 21.29 | +2.61 | 0.8853 | 24.8 | 198 |
+| 2 | 64 | 22.911 | +0.35 | 22.18 / 21.19 | +1.35 | 0.8772 | 32.9 | 225 |
+| 0 | 32 | 22.268 | - | 23.93 / 21.06 | - | 0.8817 | 15.3 | 250 |
+| 1 | 32 | 22.375 | +0.11 | 21.78 / 20.56 | -2.15 | 0.8493 | 22.1 | 272 |
+| 2 | 32 | 22.455 | +0.19 | 20.65 / 19.92 | -3.28 | 0.8316 | 28.9 | 282 |
+
+The weight metric improves monotonically with more rounds, but the gain stays below the 0.5 dB adoption bar at both ranks (+0.11 to +0.35 dB). The simulated end-to-end effect is rank-dependent: at rank 64, `svd_refine_iters=1` raises the simulated PSNR by +2.61 dB and SSIM by +0.044, while at rank 32 both `1` and `2` lower the simulated PSNR by 2.1-3.3 dB. CLI single-run PSNR cannot arbitrate these differences because the A/A noise floor (~28-33 dB between identical runs) is far wider than the effect size. The pre-registered conclusion is therefore **not recommended as a default change**: the default stays `svd_refine_iters=0`, and `svd_refine_iters=1` remains an experimental opt-in knob worth validating on your own model if the rank-64 simulated gain holds for your prompts. Refinement adds one SVD per round (about +8 s for one round / +16 s for two rounds at low precision), which is small next to the rest of end-to-end PTQ; the PTQ wall column is dominated by host-side packing work and varies by ~20% between runs. The option is currently valid only for INT4 and NVFP4 SVDQuant types (`svdq_int4_*` / `svdq_nvfp4_*`); other SVDQ precisions reject a non-zero value in `QuantizeConfig` validation.
 
 ```python
 quant_config = QuantizeConfig(
@@ -2036,7 +2051,7 @@ quant_config = QuantizeConfig(
   calibrate_fn=calibrate_fn,
   serialize_to="./FLUX.2-klein-4B-svdq-nvfp4/",
   svdq_kwargs={
-    "svd_refine_iters": 1,
+    "svd_refine_iters": 1,  # experimental opt-in, not the default
   },
 )
 pipe.transformer = cache_dit.quantize(pipe.transformer, quant_config)
