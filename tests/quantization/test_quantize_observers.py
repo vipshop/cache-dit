@@ -242,3 +242,153 @@ def _mock_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _mock_quant_backend_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
   _mock_platform_support(monkeypatch)
+
+
+# Group-16 Hadamard rotation invariants for low-precision Q/K communication payloads. The probe
+# measured no error reduction on post-RoPE DiT Q/K, so no runtime rotation is enabled; these
+# pure-math contracts remain the correctness baseline if a group-16 rotation option is added.
+def _hadamard16_regular() -> torch.Tensor:
+  h4 = torch.tensor(
+    [[1.0, 1.0, 1.0, -1.0], [1.0, 1.0, -1.0, 1.0], [1.0, -1.0, 1.0, 1.0], [-1.0, 1.0, 1.0, 1.0]],
+    dtype=torch.float64,
+  )
+  return torch.kron(h4, h4) / 4.0
+
+
+def _hadamard16_sylvester() -> torch.Tensor:
+  h = torch.tensor([[1.0]], dtype=torch.float64)
+  while h.shape[0] < 16:
+    h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+  return h / 4.0
+
+
+def _rotate_last_dim_groups(x: torch.Tensor, h16: torch.Tensor) -> torch.Tensor:
+  assert x.shape[-1] % 16 == 0
+  lead = x.shape[:-1]
+  groups = x.shape[-1] // 16
+  return torch.matmul(x.reshape(*lead, groups, 16), h16).reshape(*lead, x.shape[-1])
+
+
+def test_hadamard16_regular_and_sylvester_are_orthonormal() -> None:
+  eye = torch.eye(16, dtype=torch.float64)
+  ones = torch.ones(16, dtype=torch.float64)
+  for h in (_hadamard16_regular(), _hadamard16_sylvester()):
+    assert torch.allclose(h @ h.T, eye, atol=1e-6)
+    assert torch.allclose(h.T @ h, eye, atol=1e-6)
+    assert torch.allclose(h.pow(2).sum(dim=1).sqrt(),
+                          torch.ones(16, dtype=torch.float64),
+                          atol=1e-12)
+    assert torch.allclose(h.pow(2).sum(dim=0).sqrt(),
+                          torch.ones(16, dtype=torch.float64),
+                          atol=1e-12)
+    assert torch.allclose(h.abs(), torch.full_like(h, 0.25), atol=1e-12)
+  # The regular Kronecker matrix preserves the mean direction; Sylvester concentrates it.
+  assert torch.allclose(_hadamard16_regular() @ ones, ones, atol=1e-12)
+  expected_dc = torch.zeros(16, dtype=torch.float64)
+  expected_dc[0] = 4.0
+  assert torch.allclose(_hadamard16_sylvester() @ ones, expected_dc, atol=1e-12)
+
+
+def test_hadamard16_group_rotation_preserves_qk_scores() -> None:
+  torch.manual_seed(0)
+  h_reg = _hadamard16_regular()
+  h_syl = _hadamard16_sylvester()
+  for shape in ((2, 3, 32), (1, 4, 128)):
+    q = torch.randn(*shape, dtype=torch.float64)
+    k = torch.randn(*shape, dtype=torch.float64)
+    ref = q @ k.transpose(-1, -2)
+    for h in (h_reg, h_syl):
+      q_rot = _rotate_last_dim_groups(q, h)
+      k_rot = _rotate_last_dim_groups(k, h)
+      rot = q_rot @ k_rot.transpose(-1, -2)
+      assert (rot - ref).norm() / ref.norm() < 1e-5
+  # Negative controls: one-sided rotation and a non-unitary scale must break invariance.
+  q = torch.randn(2, 3, 128, dtype=torch.float64)
+  k = torch.randn(2, 3, 128, dtype=torch.float64)
+  ref = q @ k.transpose(-1, -2)
+  q_rot = _rotate_last_dim_groups(q, h_reg)
+  k_rot = _rotate_last_dim_groups(k, h_reg)
+  one_sided = q_rot @ k.transpose(-1, -2)
+  scaled = (_rotate_last_dim_groups(q, h_reg / 2.0) @ _rotate_last_dim_groups(
+    k, h_reg / 2.0).transpose(-1, -2))
+  assert (one_sided - ref).norm() / ref.norm() > 0.1
+  assert (scaled - ref).norm() / ref.norm() > 0.1
+
+
+def test_hadamard16_head_dim_128_group_tiling_is_complete() -> None:
+  torch.manual_seed(1)
+  h_reg = _hadamard16_regular()
+  d = 128
+  groups = d // 16
+  block_diag = torch.zeros(d, d, dtype=torch.float64)
+  for g in range(groups):
+    block_diag[g * 16:(g + 1) * 16, g * 16:(g + 1) * 16] = h_reg
+  x = torch.randn(3, d, dtype=torch.float64)
+  grouped = _rotate_last_dim_groups(x, h_reg)
+  assert torch.allclose(grouped, x @ block_diag, atol=1e-10)
+  assert torch.allclose(grouped.norm(dim=-1), x.norm(dim=-1), atol=1e-10)
+  # Each 16-value group mixes only its own lanes; nothing leaks into neighbouring groups.
+  spread = _rotate_last_dim_groups(torch.eye(d, dtype=torch.float64), h_reg)
+  for g in range(groups):
+    rows = spread[g * 16:(g + 1) * 16]
+    if g > 0:
+      assert rows[:, :g * 16].abs().max() < 1e-12
+    if g < groups - 1:
+      assert rows[:, (g + 1) * 16:].abs().max() < 1e-12
+    assert torch.allclose(rows[:, g * 16:(g + 1) * 16].abs(),
+                          torch.full((16, 16), 0.25, dtype=torch.float64),
+                          atol=1e-12)
+
+
+def test_hadamard16_group_rotation_spreads_outlier_energy() -> None:
+  h_reg = _hadamard16_regular()
+  torch.manual_seed(2)
+  group = torch.randn(16, dtype=torch.float64) * 0.25
+  group[0] = 8.0
+  rotated = group @ h_reg
+  assert torch.allclose(rotated.norm(), group.norm(), atol=1e-10)
+  # A spike-dominated group spreads across all 16 lanes and its absmax drops well over 2x.
+  assert float(rotated.abs().max()) < 0.5 * float(group.abs().max())
+  upper = 8.0 / 4.0 + float(group[1:].abs().sum()) / 4.0
+  assert float(rotated.abs().max()) <= upper + 1e-10
+  # For a pure single-lane spike: all 16 lanes carry 2.0 and the scale drops exactly 4x.
+  spike_only = torch.zeros(16, dtype=torch.float64)
+  spike_only[0] = 8.0
+  rotated_spike = spike_only @ h_reg
+  assert int((rotated_spike.abs() > 1.0).sum()) == 16
+  assert torch.allclose(rotated_spike.abs(),
+                        torch.full((16, ), 2.0, dtype=torch.float64),
+                        atol=1e-10)
+  scale_before = spike_only.abs().max() / 6.0
+  scale_after = rotated_spike.abs().max() / 6.0
+  assert torch.allclose(scale_after * 4.0, scale_before, atol=1e-10)
+  # Tiling across D=128 applies the spike spreading to the spike's own group only.
+  full = torch.zeros(128, dtype=torch.float64)
+  full[3 * 16] = 8.0
+  rotated_full = _rotate_last_dim_groups(full, h_reg)
+  assert torch.allclose(rotated_full[:3 * 16].abs().max(),
+                        torch.tensor(0.0, dtype=torch.float64),
+                        atol=1e-12)
+  assert torch.allclose(rotated_full[4 * 16:].abs().max(),
+                        torch.tensor(0.0, dtype=torch.float64),
+                        atol=1e-12)
+  assert torch.allclose(rotated_full[3 * 16:4 * 16].abs(),
+                        torch.full((16, ), 2.0, dtype=torch.float64),
+                        atol=1e-10)
+
+
+def test_hadamard16_rotating_qk_only_preserves_attention_semantics() -> None:
+  torch.manual_seed(3)
+  h_reg = _hadamard16_regular()
+  q = torch.randn(2, 4, 128, dtype=torch.float64)
+  k = torch.randn(2, 4, 128, dtype=torch.float64)
+  v = torch.randn(2, 4, 128, dtype=torch.float64)
+  scores = q @ k.transpose(-1, -2)
+  base_out = scores @ v
+  q_rot = _rotate_last_dim_groups(q, h_reg)
+  k_rot = _rotate_last_dim_groups(k, h_reg)
+  rot_out = (q_rot @ k_rot.transpose(-1, -2)) @ v
+  assert torch.allclose(rot_out, base_out, atol=1e-9)
+  # Rotating V changes the attention output, so V must stay unrotated.
+  v_rot_out = scores @ _rotate_last_dim_groups(v, h_reg)
+  assert (v_rot_out - base_out).norm() / base_out.norm() > 1e-2
