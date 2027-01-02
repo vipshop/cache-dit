@@ -1797,6 +1797,32 @@ def test_flux2_klein_kv_rejects_context_parallelism():
   assert isinstance(plan, dict) and "" in plan and "proj_out" in plan
 
 
+@pytest.mark.parametrize(
+  "stack,processor",
+  [
+    ("single_transformer_blocks", Flux2KVParallelSelfAttnProcessor),
+    ("transformer_blocks", type("Flux2KVAttnProcessor", (), {})),  # vendored processor
+  ])
+@pytest.mark.parametrize("ulysses_async", [False, True])
+def test_flux2_klein_kv_rejects_context_parallelism_before_patching(monkeypatch, stack, processor,
+                                                                    ulysses_async):
+  """Reject single-stream-only and vendored KV processors before patching attention."""
+  from cache_dit.distributed.config import ParallelismConfig
+  from cache_dit.distributed.transformers.async_ulysses import AsyncUlyssesRegistry
+  from cache_dit.distributed.transformers.flux2 import Flux2ContextParallelismPlanner
+
+  transformer = _flux2_transformer(with_kv_processors=False)
+  for block in getattr(transformer, stack):
+    block.attn.set_processor(processor())
+  monkeypatch.setattr(AsyncUlyssesRegistry, "apply", lambda _: pytest.fail("patched KV attention"))
+  with pytest.raises(ValueError, match="context parallelism is not supported"):
+    Flux2ContextParallelismPlanner().apply(
+      transformer=transformer,
+      parallelism_config=ParallelismConfig(ulysses_size=2, ulysses_async=ulysses_async),
+    )
+  assert "_cp_plan" not in vars(transformer)
+
+
 def test_set_mixed_metadata_zero_native_layers_clears_quantized_state(
     monkeypatch: pytest.MonkeyPatch) -> None:
   """Zero native layers means `_is_quantized=False` and no stale quantize metadata."""

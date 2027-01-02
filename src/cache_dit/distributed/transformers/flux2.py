@@ -4,9 +4,6 @@ import torch
 from diffusers import Flux2Transformer2DModel
 from diffusers.models.modeling_utils import ModelMixin
 from diffusers.models.transformers.transformer_flux2 import (
-  Flux2Attention,
-  Flux2KVAttnProcessor,
-  Flux2KVParallelSelfAttnProcessor,
   Flux2SingleTransformerBlock,
   Flux2TransformerBlock,
 )
@@ -52,9 +49,17 @@ class Flux2ContextParallelismPlanner(ContextParallelismPlanner):
     parallelism_config: Optional[ParallelismConfig] = None,
     **kwargs,
   ) -> _ContextParallelModelPlan:
+    from ...caching.block_adapters.model_adapters.common import _flux2_uses_kv_cache
+
+    if _flux2_uses_kv_cache(transformer):
+      raise ValueError(
+        "FLUX.2-Klein-KV context parallelism is not supported: the KV attention processors "
+        "(Flux2KVAttnProcessor / Flux2KVParallelSelfAttnProcessor) run extract/cached attention "
+        "through _flux2_kv_causal_attention without the CP parallel config, so the Ulysses/Ring "
+        "all-to-all is skipped and CP would silently produce wrong images. Use tensor parallelism "
+        "(e.g. --parallel-config 'tp=N') or disable ulysses/ring for this model.")
 
     if parallelism_config.ulysses_async and transformer is not None:
-      assert not _is_klein_kv(transformer), "Async Ulysses is not supported for Klein-KV now."
       applied = AsyncUlyssesRegistry.apply(transformer)
       # The patch above lands on the stock processors' class, which a fused subclass overrides.
       # Restore the stock processors rather than silently running a non-async path.
@@ -73,14 +78,6 @@ class Flux2ContextParallelismPlanner(ContextParallelismPlanner):
         logger.warning("FLUX.2 Klein: `ulysses_async` was requested but no async Ulysses planner "
                        "matched this transformer; the fused operators stay installed.")
 
-    if _is_klein_kv(transformer):
-      raise ValueError(
-        "FLUX.2-Klein-KV context parallelism is not supported: the KV attention processors "
-        "(Flux2KVAttnProcessor / Flux2KVParallelSelfAttnProcessor) run extract/cached attention "
-        "through _flux2_kv_causal_attention without the CP parallel config, so the Ulysses/Ring "
-        "all-to-all is skipped and CP would silently produce wrong images. Use tensor parallelism "
-        "(e.g. --parallel-config 'tp=N') or disable ulysses/ring for this model.")
-
     # Use custom CP plan in cache-dit for better control and flexibility.
     _cp_plan = {
       "": {
@@ -96,12 +93,6 @@ class Flux2ContextParallelismPlanner(ContextParallelismPlanner):
       "proj_out": _ContextParallelOutput(gather_dim=1, expected_dims=3),
     }
     return _cp_plan
-
-
-def _is_klein_kv(transformer: Flux2Transformer2DModel) -> bool:
-  attn: Flux2Attention = transformer.transformer_blocks[0].attn
-  return isinstance(attn.processor, Flux2KVAttnProcessor) or isinstance(
-    attn.processor, Flux2KVParallelSelfAttnProcessor)
 
 
 @TensorParallelismPlannerRegister.register("Flux2Transformer2DModel")
