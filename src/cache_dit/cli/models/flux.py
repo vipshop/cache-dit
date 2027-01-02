@@ -10,6 +10,21 @@ from ._paths import CACHE_DIT_DIR, _force_use_local_data, _path
 logger = init_logger(__name__)
 
 
+def _flux_lora_weights_path(args: argparse.Namespace) -> str | None:
+  """Return the CLI LoRA adapter path for the diffusers FLUX models.
+
+  The ``flux_nunchaku`` variant loads its own NVFP4/INT4 transformer and must stay unwired so an
+  extra ``--lora-path`` keeps its unwired-adapter semantics.
+
+  :param args: Parsed CLI namespace.
+  :returns: ``args.lora_path`` for ``flux``, or ``None`` for ``flux_nunchaku``.
+  """
+
+  if "nunchaku" in args.model.lower():
+    return None
+  return getattr(args, "lora_path", None)
+
+
 @ModelRegistry.register("flux", default="black-forest-labs/FLUX.1-dev", task=TaskType.T2I)
 @ModelRegistry.register("flux_nunchaku",
                         default="nunchaku-tech/nunchaku-flux.1-dev",
@@ -40,6 +55,7 @@ def flux_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
       model_name_or_path=_path("black-forest-labs/FLUX.1-dev"),
       pipeline_class=FluxPipeline,
       transformer=transformer,  # maybe use Nunchaku Flux transformer
+      lora_weights_path=_flux_lora_weights_path(args),
       # `text_encoder_2` will be quantized when `--quantize-config text_encoder=bnb_4bit`
       # is set. Only hints for quantization.
       bnb_4bit_components=["text_encoder_2"],

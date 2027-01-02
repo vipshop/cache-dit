@@ -78,6 +78,32 @@ encoder was quantized by diffusers is still allowed, and the `bitsandbytes_4bit`
 diffusers' `PipelineQuantizationConfig` path. Cache-dit's own already-quantized marker keeps its
 existing repeat-quantization handling.
 
+### LoRA adapters with online quantization
+
+Online quantization supports both the default LoRA fusion and unfused PEFT adapters:
+
+- **Default (fused) path**: LoRA weights are fused into the base weights before quantization, so the
+  quantizer sees a plain model. This behavior is unchanged.
+- **Unfused PEFT adapters** (`--disable-fuse-lora`, or adapters loaded without `fuse_lora`): only the
+  PEFT wrapper's `base_layer` becomes a quantized module (e.g.
+  `transformer_blocks.0.attn.to_q.base_layer`); the wrapper and its `lora_A`/`lora_B` factors stay in
+  their original precision. Runtime adapter switching (`disable_adapters()` / `enable_adapters()` /
+  `set_adapter(...)`) keeps working without re-quantizing the model.
+
+Notes:
+
+- All online backends (native FP8/NVFP4/FP6/MXFP4, SVDQ `_dq`/PTQ, TorchAO) share the same
+  structural LoRA detection, which never imports `peft`; ordinary layers whose names merely contain
+  `lora` are not excluded.
+- `exclude_layers` and `precision_plan` substring patterns such as `attn.to_q` still match the
+  `...to_q.base_layer` candidate; explicit `@glob`/`=regex` patterns must include `.base_layer`.
+- Naming a LoRA factor in `only_layers` raises `ValueError`: LoRA factors are never quantized.
+- Tensor parallelism (`tp > 1`, `tp_overlap=true`, `tp_sequence_parallel=true`) requires fused
+  weights; `--disable-fuse-lora` with TP fails fast on the CLI. Fuse the adapter first or run the
+  unfused adapter on a single device.
+- CLI: `flux` (not `flux_nunchaku`) accepts `--lora-path` directly; combine it with
+  `--disable-fuse-lora --quantize-config ...` to quantize base layers under an unfused adapter.
+
 ## Quantization Backends
 
 The three online FP8 types can run on two independent backends:

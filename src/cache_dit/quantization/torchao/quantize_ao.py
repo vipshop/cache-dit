@@ -386,6 +386,8 @@ class QuantizeAOContext:
   # Maps id(local_linear) -> every TP rank's local (out, in) shape for rank-uniform skip checks.
   tp_local_weight_shapes: dict[int, tuple[tuple[int, int],
                                           ...]] = dataclasses.field(default_factory=dict)
+  # Module ids under PEFT LoRA wrapper adapter-factor containers (never quantized).
+  lora_factor_ids: set[int] = dataclasses.field(default_factory=set)
 
   def __post_init__(self):
     self.quant_type = self.quant_type.lower()
@@ -503,8 +505,10 @@ class QuantizeAOContext:
     # such as checking the quantization type and setting the quantization config for
     # different quantization types.
     if self.module_ref is not None:
+      from ..shard import collect_lora_factor_module_ids
       from ...distributed.tensor_parallel.layers import TensorParallelLinear
 
+      self.lora_factor_ids = collect_lora_factor_module_ids(self.module_ref)
       for parent_name, submod in self.module_ref.named_modules():
         if isinstance(submod, TensorParallelLinear):
           self.tp_linear_names[id(submod.linear)] = (parent_name, *submod._source_layer_names)
@@ -555,7 +559,7 @@ class QuantizeAOContext:
       # `time_embedder`) cannot be quantized there, so those layers have to be excluded rather
       # than crash the whole run: an excluded layer keeps its own dtype and dtype cast.
       for name, submod in self.module_ref.named_modules():
-        if not isinstance(submod, torch.nn.Linear):
+        if not isinstance(submod, torch.nn.Linear) or id(submod) in self.lora_factor_ids:
           continue
         if self.is_exclude_layer(name, submod):
           continue
@@ -868,6 +872,9 @@ def _basic_filter_fn(
     quant_ctx: QuantizeAOContext,
     override_quant_type: Optional[str] = None,  # For precision plan.
 ) -> bool:
+  if id(m) in getattr(quant_ctx, "lora_factor_ids", ()):
+    return False
+
   from torchao.float8.float8_linear import Float8Linear
 
   msg_template = "skip: {name} -> pattern<{pattern}>"
@@ -967,6 +974,9 @@ def _fallback_filter_fn(
   name: str,
   quant_ctx: QuantizeAOContext,
 ) -> bool:
+  if id(m) in getattr(quant_ctx, "lora_factor_ids", ()):
+    return False
+
   from torchao.float8.float8_linear import Float8Linear
 
   msg_template = "fallback: {name} -> pattern<{pattern}>"

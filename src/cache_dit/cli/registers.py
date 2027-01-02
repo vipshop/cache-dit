@@ -673,6 +673,39 @@ class ModelOutput:
     return summary_str
 
 
+def unfused_lora_notice(
+  args: argparse.Namespace,
+  *,
+  trunk_name: str = "transformer",
+  pipeline_quantizes_transformer: bool = False,
+  modular: bool = False,
+) -> str:
+  """Return the notice logged when LoRA weights are kept unfused.
+
+  :param args: Parsed CLI namespace.
+  :param trunk_name: Transformer component that keeps the unfused adapter.
+  :param pipeline_quantizes_transformer: Whether diffusers quantizes the transformer during
+    ``from_pretrained`` through ``PipelineQuantizationConfig``.
+  :param modular: Whether the pipeline follows the modular LoRA loading path.
+  :returns: Warning text matching the actual reason the adapter stays unfused.
+  """
+
+  if getattr(args, "disable_fuse_lora", False):
+    if getattr(args, "quantize", False):
+      text = (f"Keeping the LoRA adapter on {trunk_name} unfused (--disable-fuse-lora): online "
+              "quantization quantizes base_layer modules and keeps the LoRA factors "
+              "(lora_A/lora_B) in their original precision.")
+    else:
+      text = f"Keeping the LoRA adapter on {trunk_name} unfused (--disable-fuse-lora)."
+    if modular:
+      text += " Tensor parallelism requires fused LoRA weights."
+    return text
+  if pipeline_quantizes_transformer:
+    return ("Keeping LoRA weights in memory: the transformer is quantized by "
+            "PipelineQuantizationConfig during from_pretrained.")
+  return f"Keeping the LoRA adapter on {trunk_name} unfused."
+
+
 @dataclasses.dataclass
 class ModelConfig:
   # This class provides default initialization config for models.
@@ -888,7 +921,13 @@ class ModelConfig:
         pipe.unload_lora_weights()
         logger.info("Fused and unloaded LoRA weights into the transformer.")
       else:
-        logger.warning("Keep LoRA weights in memory since transformer is quantized.")
+        logger.warning(
+          unfused_lora_notice(
+            args,
+            pipeline_quantizes_transformer=(
+              pipeline_quantization_config is not None
+              and "transformer" in (pipeline_quantization_config.components_to_quantize or [])),
+          ))
 
     return pipe
 
@@ -970,9 +1009,7 @@ class ModelConfig:
         "was attached.")
 
     if getattr(args, "disable_fuse_lora", False):
-      logger.warning(
-        f"Keeping LoRA adapter on {trunk_name} as unfused PEFT layers (--disable-fuse-lora). "
-        "Tensor parallelism and regional quantization require fused weights.")
+      logger.warning(unfused_lora_notice(args, trunk_name=trunk_name, modular=True))
       return
 
     # Explicit component list avoids fuse_lora silently skipping an unloaded partition;

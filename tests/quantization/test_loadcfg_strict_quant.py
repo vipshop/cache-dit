@@ -605,3 +605,403 @@ def test_yaml_load_configs_to_enable_cache_receives_parsed_quantize_config(
   assert list(pipe.transformer._cached_steps)
   assert cache_dit.strify(pipe.transformer).startswith("DBCache_")
   cache_dit.disable_cache(adapter)
+
+
+class Qn02LoraWrapper(torch.nn.Module):
+  """Minimal structural stand-in for a PEFT LoRA tuner wrapper."""
+
+  def __init__(self, in_features=32, out_features=32, rank=8, adapters=("default", )):
+    super().__init__()
+    self.base_layer = torch.nn.Linear(in_features, out_features, bias=False, dtype=torch.bfloat16)
+    self.lora_A = torch.nn.ModuleDict({
+      name:
+      torch.nn.Linear(in_features, rank, bias=False, dtype=torch.bfloat16)
+      for name in adapters
+    })
+    self.lora_B = torch.nn.ModuleDict({
+      name:
+      torch.nn.Linear(rank, out_features, bias=False, dtype=torch.bfloat16)
+      for name in adapters
+    })
+    self.lora_dropout = torch.nn.ModuleDict({name: torch.nn.Identity() for name in adapters})
+    self.lora_embedding_A = torch.nn.ModuleDict({
+      name:
+      torch.nn.Linear(in_features, rank, bias=False, dtype=torch.bfloat16)
+      for name in adapters
+    })
+    self.scaling = {name: 1.0 for name in adapters}
+
+  def forward(self, x):
+    out = self.base_layer(x)
+    for name in self.lora_A:
+      out = out + self.lora_B[name](self.lora_A[name](x)) * self.scaling[name]
+    return out
+
+
+class Qn02Block(torch.nn.Module):
+
+  def __init__(self, with_lora=True):
+    super().__init__()
+    self.to_q = (Qn02LoraWrapper()
+                 if with_lora else torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16))
+    self.to_k = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
+    self.to_out = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
+
+  def forward(self, x):
+    return self.to_out(self.to_k(self.to_q(x)))
+
+
+class Qn02Model(torch.nn.Module):
+  _repeated_blocks = ["Qn02Block"]
+
+  def __init__(self, with_lora=True):
+    super().__init__()
+    self.blocks = torch.nn.ModuleList([Qn02Block(with_lora=with_lora)])
+    self.final = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
+
+  def forward(self, x):
+    return self.final(self.blocks[0](x))
+
+
+def _qn02_candidate_names(module):
+  from cache_dit.quantization.shard import iter_quantizable_linears
+
+  return [(local_name, full_name)
+          for local_name, full_name, _, _, _ in iter_quantizable_linears(module, "", set())]
+
+
+def _qn02_cli_args(*argv):
+  from cache_dit.cli.entrypoint import get_base_args, maybe_postprocess_args
+
+  parser = get_base_args(parse=False)
+  return maybe_postprocess_args(parser.parse_args(list(argv)))
+
+
+def _qn02_install_spies(monkeypatch):
+  from cache_dit.cli import quantize as cli_quantize_mod
+
+  quantize_calls = []
+  declare_calls = []
+  monkeypatch.setattr(cli_quantize_mod,
+                      "quantize",
+                      lambda module, quantize_config=None: quantize_calls.append(module) or module)
+  monkeypatch.setattr(cli_quantize_mod, "declare_repeated_blocks",
+                      lambda module: declare_calls.append(module))
+  return cli_quantize_mod, quantize_calls, declare_calls
+
+
+def test_qn02_structural_predicate_and_candidate_exclusion():
+  from cache_dit.quantization.shard import (
+    collect_lora_factor_module_ids,
+    has_peft_lora_wrapper,
+    is_peft_lora_wrapper,
+    lora_factor_module_names,
+  )
+
+  model = Qn02Model(with_lora=True)
+  wrapper = model.blocks[0].to_q
+  assert is_peft_lora_wrapper(wrapper)
+  assert has_peft_lora_wrapper(model)
+  assert not is_peft_lora_wrapper(model)
+
+  candidates = _qn02_candidate_names(model)
+  local_names = [local for local, _ in candidates]
+  full_names = [full for _, full in candidates]
+  assert local_names == [
+    "blocks.0.to_q.base_layer",
+    "blocks.0.to_k",
+    "blocks.0.to_out",
+    "final",
+  ]
+  assert full_names == local_names
+  assert not any(".lora_A." in name or ".lora_B." in name or ".lora_embedding_" in name
+                 for name in full_names)
+
+  factor_ids = collect_lora_factor_module_ids(model)
+  for adapter_name in ("default", ):
+    assert id(wrapper.lora_A[adapter_name]) in factor_ids
+    assert id(wrapper.lora_B[adapter_name]) in factor_ids
+    assert id(wrapper.lora_embedding_A[adapter_name]) in factor_ids
+  assert id(wrapper.base_layer) not in factor_ids
+  assert id(wrapper) not in factor_ids
+
+  names = lora_factor_module_names(model)
+  assert "blocks.0.to_q.lora_A" in names
+  assert "blocks.0.to_q.lora_A.default" in names
+  assert "blocks.0.to_q.lora_B.default" in names
+  assert "blocks.0.to_q.base_layer" not in names
+
+  plain = Qn02Model(with_lora=False)
+  assert not has_peft_lora_wrapper(plain)
+  assert [local for local, _ in _qn02_candidate_names(plain)] == [
+    "blocks.0.to_q",
+    "blocks.0.to_k",
+    "blocks.0.to_out",
+    "final",
+  ]
+
+
+def test_qn02_predicate_no_false_positives_and_multiple_adapters():
+  from cache_dit.quantization.shard import is_peft_lora_wrapper
+
+  class _OnlyBase(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.base_layer = torch.nn.Linear(4, 4)
+
+  class _PlainLoraNames(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.lora_proj = torch.nn.Linear(4, 4)
+      self.lora_A = torch.nn.Linear(4, 4)
+      self.lora_B = torch.nn.Linear(4, 4)
+
+  class _NotModuleDict(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.base_layer = torch.nn.Linear(4, 4)
+      self.lora_A = torch.nn.Linear(4, 4)
+      self.lora_B = torch.nn.Linear(4, 4)
+
+  assert not is_peft_lora_wrapper(_OnlyBase())
+  assert not is_peft_lora_wrapper(_PlainLoraNames())
+  assert not is_peft_lora_wrapper(_NotModuleDict())
+
+  class _MultiAdapterModel(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.proj = Qn02LoraWrapper(adapters=("a", "b"))
+      self.plain = torch.nn.Linear(4, 4)
+
+  model = _MultiAdapterModel()
+  assert is_peft_lora_wrapper(model.proj)
+  full_names = [full for _, full in _qn02_candidate_names(model)]
+  assert full_names == ["proj.base_layer", "plain"]
+
+  class _NativeLoraNameModel(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.lora_proj = torch.nn.Linear(4, 4)
+
+  native = _NativeLoraNameModel()
+  assert [full for _, full in _qn02_candidate_names(native)] == ["lora_proj"]
+
+
+def test_qn02_native_and_svdq_selection_exclude_lora_factors(monkeypatch):
+  from types import SimpleNamespace
+
+  from cache_dit.quantization.native_select import select_native_targets
+  from cache_dit.quantization.native_select import select_svdq_targets
+  from cache_dit.quantization.shard import lora_factor_module_names
+
+  model = Qn02Model(with_lora=True)
+  config = QuantizeConfig(
+    quant_type="float8_per_row",
+    backend="cache_dit",
+    regional_quantize=True,
+    exclude_layers=[],
+  )
+  selection = select_native_targets(
+    model,
+    config,
+    allowed_types=frozenset({"float8_per_row"}),
+    label="FP8",
+    log_tag="FP8",
+  )
+  assert [target.full_name for target in selection.targets] == [
+    "blocks.0.to_q.base_layer",
+    "blocks.0.to_k",
+    "blocks.0.to_out",
+  ]
+  assert selection.num_linear == 3
+  assert selection.skipped_layers == {}
+
+  base_only = select_native_targets(
+    model,
+    config,
+    allowed_types=frozenset({"float8_per_row"}),
+    label="FP8",
+    log_tag="FP8",
+    only_layers={"blocks.0.to_q.base_layer"},
+  )
+  assert [target.full_name for target in base_only.targets] == ["blocks.0.to_q.base_layer"]
+
+  factor_names = lora_factor_module_names(model)
+  for explicit in (
+      "blocks.0.to_q.lora_A.default",
+      "blocks.0.to_q.lora_A",
+      "blocks.0.to_q.lora_B.default",
+      "blocks.0.to_q.lora_embedding_A.default",
+  ):
+    assert explicit in factor_names
+    with pytest.raises(ValueError, match="only_layers names LoRA adapter factor modules") as err:
+      select_native_targets(
+        model,
+        config,
+        allowed_types=frozenset({"float8_per_row"}),
+        label="FP8",
+        log_tag="FP8",
+        only_layers={explicit, "blocks.0.to_k"},
+      )
+    assert explicit in str(err.value)
+
+  fake_svdq_config = SimpleNamespace(
+    regional_quantize=True,
+    repeated_blocks=None,
+    exclude_layers=(),
+    filter_fn=None,
+    get_svdq_rank=lambda: 16,
+    get_svdq_precision=lambda: "nvfp4",
+  )
+  svdq_names = select_svdq_targets(model, fake_svdq_config)
+  assert svdq_names == [
+    "blocks.0.to_q.base_layer",
+    "blocks.0.to_k",
+    "blocks.0.to_out",
+  ]
+  assert not any(".lora_" in name for name in svdq_names)
+  _ = monkeypatch
+
+
+def test_qn02_cli_tp_preflight_rejects_unfused_lora_before_mutation(monkeypatch):
+  from types import SimpleNamespace
+
+  cli_quantize_mod, quantize_calls, declare_calls = _qn02_install_spies(monkeypatch)
+  model = Qn02Model(with_lora=True)
+  pipe = SimpleNamespace(transformer=model)
+  base_argv = [
+    "--quantize-config",
+    "float8_per_row,backend=cache_dit",
+    "--disable-fuse-lora",
+  ]
+  for parallel_argv in (
+    ["--parallel-config", "tp=2"],
+    ["--parallel-config", "tp=2,tp_overlap=true"],
+    ["--parallel-config", "tp=2,tp_sequence_parallel=true"],
+  ):
+    args = _qn02_cli_args(*base_argv, *parallel_argv)
+    quantize_calls.clear()
+    declare_calls.clear()
+    with pytest.raises(ValueError, match="not supported with tensor parallelism") as err:
+      cli_quantize_mod.prepare_cli_transformer_quantize_config(args, pipe)
+    assert "--disable-fuse-lora" in str(err.value)
+    assert "single device" in str(err.value)
+    assert quantize_calls == []
+    assert declare_calls == []
+    with pytest.raises(ValueError, match="not supported with tensor parallelism"):
+      cli_quantize_mod.maybe_quantize_transformer(args, pipe)
+    assert quantize_calls == []
+    assert declare_calls == []
+    assert pipe.transformer is model
+
+  no_quantize_args = _qn02_cli_args("--disable-fuse-lora", "--parallel-config", "tp=2")
+  assert no_quantize_args.quantize is False
+  with pytest.raises(ValueError, match="not supported with tensor parallelism"):
+    cli_quantize_mod.maybe_quantize_transformer(no_quantize_args, pipe)
+
+
+def test_qn02_cli_preflight_does_not_block_supported_combinations(monkeypatch):
+  from types import SimpleNamespace
+
+  cli_quantize_mod, quantize_calls, _ = _qn02_install_spies(monkeypatch)
+  with_lora = Qn02Model(with_lora=True)
+  without_lora = Qn02Model(with_lora=False)
+
+  # TP + fused LoRA (default) is allowed.
+  fused_args = _qn02_cli_args("--quantize-config", "float8_per_row,backend=cache_dit",
+                              "--parallel-config", "tp=2")
+  cli_quantize_mod.maybe_quantize_transformer(fused_args, SimpleNamespace(transformer=with_lora))
+  assert quantize_calls == [with_lora]
+
+  # TP + --disable-fuse-lora but no LoRA adapter present is allowed.
+  quantize_calls.clear()
+  no_lora_args = _qn02_cli_args("--quantize-config", "float8_per_row,backend=cache_dit",
+                                "--disable-fuse-lora", "--parallel-config", "tp=2")
+  cli_quantize_mod.maybe_quantize_transformer(no_lora_args,
+                                              SimpleNamespace(transformer=without_lora))
+  assert quantize_calls == [without_lora]
+
+  # Unfused LoRA without TP axes is allowed (single-device path).
+  for parallel_argv in ([], ["--parallel-config", "ulysses=2"], ["--parallel-config", "ring=2"]):
+    quantize_calls.clear()
+    args = _qn02_cli_args("--quantize-config", "float8_per_row,backend=cache_dit",
+                          "--disable-fuse-lora", *parallel_argv)
+    config = cli_quantize_mod.prepare_cli_transformer_quantize_config(
+      args, SimpleNamespace(transformer=with_lora))
+    assert isinstance(config, QuantizeConfig)
+    cli_quantize_mod.maybe_quantize_transformer(args, SimpleNamespace(transformer=with_lora))
+    assert quantize_calls == [with_lora]
+
+
+def test_qn02_unfused_lora_notice_messages():
+  from types import SimpleNamespace
+
+  from cache_dit.cli.registers import unfused_lora_notice
+
+  quantized = unfused_lora_notice(SimpleNamespace(disable_fuse_lora=True, quantize=True),
+                                  trunk_name="transformer")
+  assert "--disable-fuse-lora" in quantized
+  assert "base_layer" in quantized
+  assert "lora_A/lora_B" in quantized
+  assert "original precision" in quantized
+  assert "since transformer is quantized" not in quantized
+  assert "regional quantization" not in quantized
+
+  plain = unfused_lora_notice(SimpleNamespace(disable_fuse_lora=True, quantize=False),
+                              trunk_name="transformer")
+  assert "--disable-fuse-lora" in plain
+  assert "base_layer" not in plain
+  assert "since transformer is quantized" not in plain
+
+  modular = unfused_lora_notice(
+    SimpleNamespace(disable_fuse_lora=True, quantize=True),
+    trunk_name="transformer_ref",
+    modular=True,
+  )
+  assert "transformer_ref" in modular
+  assert "Tensor parallelism requires fused LoRA weights" in modular
+  assert "regional quantization" not in modular
+
+  pipeline_quantized = unfused_lora_notice(
+    SimpleNamespace(disable_fuse_lora=False, quantize=False),
+    pipeline_quantizes_transformer=True,
+  )
+  assert "PipelineQuantizationConfig" in pipeline_quantized
+  assert "transformer is quantized" in pipeline_quantized
+
+  default_notice = unfused_lora_notice(
+    SimpleNamespace(disable_fuse_lora=False, quantize=False),
+    trunk_name="transformer",
+  )
+  assert "unfused" in default_notice
+  assert "quantiz" not in default_notice
+
+
+def test_qn02_flux_preset_lora_path_wiring_only_for_diffusers_flux():
+  from types import SimpleNamespace
+
+  from cache_dit.cli.models.flux import _flux_lora_weights_path
+  from cache_dit.cli.registers import ModelRegistry
+
+  assert _flux_lora_weights_path(SimpleNamespace(model="flux",
+                                                 lora_path="/tmp/adapter")) == "/tmp/adapter"
+  assert _flux_lora_weights_path(SimpleNamespace(model="flux", lora_path=None)) is None
+  assert _flux_lora_weights_path(SimpleNamespace(model="flux_nunchaku",
+                                                 lora_path="/tmp/adapter")) is None
+
+  args = _qn02_cli_args("--lora-path", "/tmp/adapter")
+  args.model = "flux"
+  adapter = ModelRegistry.get_model(args, "flux", init_distributed=False)
+  assert adapter.init_config.lora_weights_path == "/tmp/adapter"
+  assert adapter.init_config.has_lora is True
+
+  args_no_lora = _qn02_cli_args()
+  args_no_lora.model = "flux"
+  adapter_no_lora = ModelRegistry.get_model(args_no_lora, "flux", init_distributed=False)
+  assert adapter_no_lora.init_config.lora_weights_path is None
+  assert adapter_no_lora.init_config.has_lora is False

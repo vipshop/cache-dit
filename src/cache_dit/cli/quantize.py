@@ -492,6 +492,51 @@ def preflight_online_quantize_targets(
       assert_not_diffusers_quantized(text_encoder, component=text_encoder_name or "text_encoder")
 
 
+def _tp_parallel_requested(args) -> bool:
+  """Return whether the CLI request enables tensor parallelism.
+
+  :param args: Parsed CLI namespace.
+  :returns: True when TP degrees, tp_overlap or tp_sequence_parallel are active.
+  """
+
+  if getattr(args, "tp_overlap", False) or getattr(args, "tp_sequence_parallel", False):
+    return True
+  degrees = getattr(args, "parallel_degrees", None) or {}
+  if int(degrees.get("tp", 1) or 1) > 1:
+    return True
+  parallel_type = getattr(args, "parallel_type", None)
+  return isinstance(parallel_type, str) and "tp" in parallel_type.split("_")
+
+
+def preflight_unfused_lora_targets(
+  args,
+  pipe_or_adapter: DiffusionPipeline | BlockAdapter,
+) -> None:
+  """Fail fast on tensor parallelism combined with an unfused LoRA adapter.
+
+  ``--disable-fuse-lora`` keeps PEFT LoRA wrappers around ``base_layer`` modules; tensor
+  parallel plans target the logical linear paths (for example ``...to_q``), which then resolve to
+  the PEFT wrapper instead of a linear layer, so TP cannot shard the quantized base weights. This
+  preflight runs before any block declaration, module replacement or parallel planner setup.
+
+  :param args: Parsed CLI namespace, post-processed or with parallel/quantization fields set.
+  :param pipe_or_adapter: Pipeline or block adapter the CLI is about to optimize.
+  :raises ValueError: When tensor parallelism is requested with an unfused PEFT LoRA adapter.
+  """
+
+  if not getattr(args, "disable_fuse_lora", False) or not _tp_parallel_requested(args):
+    return
+  from ..quantization.shard import has_peft_lora_wrapper
+
+  for name, transformer in _transformer_quantize_targets(pipe_or_adapter):
+    if isinstance(transformer, torch.nn.Module) and has_peft_lora_wrapper(transformer):
+      raise ValueError(
+        f"--disable-fuse-lora keeps the LoRA adapter on {name} as unfused PEFT layers, which "
+        "is not supported with tensor parallelism (tp>1, tp_overlap or tp_sequence_parallel): "
+        "the TP plan shards fused base weights only. Drop --disable-fuse-lora to fuse the LoRA "
+        "weights before tensor parallelism, or run the unfused LoRA adapter on a single device.")
+
+
 def prepare_cli_transformer_quantize_config(
   args,
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
@@ -501,6 +546,7 @@ def prepare_cli_transformer_quantize_config(
   Returns ``None`` for loaders/backends handled outside ``quantize()`` (bitsandbytes, MindIE-SD) or
   when transformer quantization is disabled.
   """
+  preflight_unfused_lora_targets(args, pipe_or_adapter)
   if not getattr(args, "quantize", False):
     return None
   if not getattr(args, "_allow_svdq_ptq_quantize", False):
@@ -527,6 +573,7 @@ def maybe_quantize_transformer(
   args,
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
 ) -> DiffusionPipeline | BlockAdapter:
+  preflight_unfused_lora_targets(args, pipe_or_adapter)
   # Quantize transformer by default if quantization is enabled
   if args.quantize:
     if not getattr(args, "_allow_svdq_ptq_quantize", False):
