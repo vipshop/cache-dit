@@ -6,7 +6,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from ...distributed.tensor_parallel.layers import TensorParallelLinear
 from ...kernels import fp4_quantize_swiglu
 from .linear import NVFP4Linear
 
@@ -84,6 +83,8 @@ def fused_swiglu_mlp(
   :param gate: Optional separate gate projection (plain or column-parallel).
   :returns: BF16 gated MLP output.
   """
+
+  from ...distributed.tensor_parallel.layers import TensorParallelLinear
 
   up_inner = _inner_fp4_linear(up)
   down_inner = _inner_fp4_linear(down)
