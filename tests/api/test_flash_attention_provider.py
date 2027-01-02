@@ -1,7 +1,6 @@
 """FlashAttention provider selection tests that do not require accelerator hardware."""
 
 import sys
-import tomllib
 import types
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,12 +26,10 @@ def test_musa_flash_attention_uses_mate_wrapper(monkeypatch):
 
 def test_musa_extra_declares_provider_distributions():
   project_root = Path(__file__).parents[2]
-  with (project_root / "pyproject.toml").open("rb") as pyproject:
-    musa_requirements = tomllib.load(pyproject)["project"]["optional-dependencies"][
-      "musa"
-    ]
-  assert "mate==0.2.9" in musa_requirements
-  assert "flash_attn_3==0.2.9+musa" in musa_requirements
+  pyproject = (project_root / "pyproject.toml").read_text()
+  musa_section = pyproject.split("musa = [", 1)[1].split("]", 1)[0]
+  assert '"mate==0.2.9"' in musa_section
+  assert '"flash_attn_3==0.2.9+musa"' in musa_section
 
 
 def test_musa_flash_attention_fails_closed_when_wrapper_is_missing(monkeypatch):
