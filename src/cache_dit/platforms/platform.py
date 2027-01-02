@@ -10,25 +10,15 @@ CUDA_ALIKE_DEVICE_TYPES = ("cuda", "musa")
 FlashAttentionVarlenFunc = Callable[..., object]
 
 
-def _try_import_flash_attention_provider(
-  module_name: str,
-) -> FlashAttentionVarlenFunc | None:
-  """Load a platform-owned FlashAttention provider without importing it eagerly."""
-  try:
-    module = __import__(module_name, fromlist=["flash_attn_varlen_func"])
-    flash_attn_varlen_func = module.flash_attn_varlen_func
-  except (ImportError, AttributeError, OSError, RuntimeError):
-    return None
-  return flash_attn_varlen_func if callable(flash_attn_varlen_func) else None
-
-
 def is_cuda_alike_device(device: torch.Tensor | torch.device | str) -> bool:
   """Whether a tensor, device or device string targets CUDA or MUSA.
 
-  This is a device-family test, not a capability check: it does not imply CUDA-only extensions or
-  backends are available. Keep those checks explicitly CUDA-only.
+  This is a device-family test, not a capability check. It does not imply
+  CUDA-only extensions or backends are available. Keep those checks explicitly
+  CUDA-only.
 
-  :param device: Tensor, `torch.device`, or device string such as `"cuda:0"` or `"musa"`.
+  :param device: Tensor, `torch.device`, or device string such as `"cuda:0"`
+    or `"musa"`.
   :returns: True when the device type is `cuda` or `musa`.
   """
   if isinstance(device, torch.Tensor):
@@ -160,7 +150,11 @@ class CudaPlatform(BasePlatform):
 
   @classmethod
   def get_flash_attention_varlen_func(cls) -> FlashAttentionVarlenFunc | None:
-    return _try_import_flash_attention_provider("flash_attn")
+    try:
+      from flash_attn import flash_attn_varlen_func
+    except (ImportError, AttributeError, OSError, RuntimeError):
+      return None
+    return flash_attn_varlen_func if callable(flash_attn_varlen_func) else None
 
   @staticmethod
   def empty_cache():
@@ -229,7 +223,11 @@ class MusaPlatform(BasePlatform):
   @classmethod
   def get_flash_attention_varlen_func(cls) -> FlashAttentionVarlenFunc | None:
     """Return MATE's FA3 varlen provider when it is installed."""
-    return _try_import_flash_attention_provider("flash_attn_interface")
+    try:
+      from flash_attn_interface import flash_attn_varlen_func
+    except (ImportError, AttributeError, OSError, RuntimeError):
+      return None
+    return flash_attn_varlen_func if callable(flash_attn_varlen_func) else None
 
   @classmethod
   def supports_flash_attention(cls) -> bool:
