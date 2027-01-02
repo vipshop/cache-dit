@@ -512,3 +512,428 @@ def test_qwen_install_fused_modules_preserves_svdq_mlp_patch(monkeypatch) -> Non
   block3.img_mlp.forward = sentinel
   install_fused_modules(_Transformer(block3))
   assert block3.img_mlp.forward is sentinel
+
+
+def _fp4_tp_runtime(monkeypatch: pytest.MonkeyPatch, rank: int = 0, world: int = 2):
+  from types import SimpleNamespace
+
+  import torch.distributed as dist
+
+  from cache_dit.distributed.tensor_parallel import TPGroupRuntime
+
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: world)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: rank)
+  return TPGroupRuntime(SimpleNamespace(group_name="tp"))
+
+
+def _fp4_tp_col(inner, rt, in_layout: str = "replicate", out_layout: str = "shard_last"):
+  from cache_dit.distributed.tensor_parallel import ActivationLayout
+  from cache_dit.distributed.tensor_parallel import ColumnParallelLinear
+  from cache_dit.distributed.tensor_parallel import LinearShardSpec
+
+  return ColumnParallelLinear(inner, rt, LinearShardSpec(mode="colwise"),
+                              ActivationLayout(in_layout, out_layout))
+
+
+def _fp4_tp_row(inner, rt, in_layout: str = "shard_last", out_layout: str = "replicate", bias=None):
+  from cache_dit.distributed.tensor_parallel import ActivationLayout
+  from cache_dit.distributed.tensor_parallel import LinearShardSpec
+  from cache_dit.distributed.tensor_parallel import RowParallelLinear
+
+  return RowParallelLinear(inner,
+                           rt,
+                           LinearShardSpec(mode="rowwise"),
+                           ActivationLayout(in_layout, out_layout),
+                           bias=bias)
+
+
+def _fp4_tp_gelu_ff(fc1, fc2):
+
+  class GELU(nn.Module):
+
+    def __init__(self, proj) -> None:
+      super().__init__()
+      self.proj = proj
+      self.approximate = "tanh"
+
+    def forward(self, x):
+      return torch.nn.functional.gelu(self.proj(x), approximate=self.approximate)
+
+  class FeedForward(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.net = nn.ModuleList([GELU(fc1), nn.Dropout(0.0), fc2])
+
+    def forward(self, hidden_states):
+      return self.net[2](self.net[0](hidden_states))
+
+  return FeedForward().eval()
+
+
+def _fp4_tp_half_swiglu_ff(up, down):
+
+  class SwiGLU(nn.Module):
+
+    def __init__(self, proj) -> None:
+      super().__init__()
+      self.proj = proj
+
+    def forward(self, x):
+      hidden, gate = self.proj(x).chunk(2, dim=-1)
+      return torch.nn.functional.silu(gate) * hidden
+
+  class FeedForward(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.net = nn.ModuleList([SwiGLU(up), nn.Dropout(0.0), down])
+
+    def forward(self, hidden_states):
+      return self.net[2](self.net[0](hidden_states))
+
+  return FeedForward().eval()
+
+
+def _fp4_tp_separate_swiglu(proj, gate, out):
+
+  class GatedMLP(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.proj = proj
+      self.gate_layer = gate
+      self.out = out
+      self.activation_fn = nn.SiLU()
+
+    def forward(self, x):
+      return self.out(self.activation_fn(self.gate_layer(x)) * self.proj(x))
+
+  return GatedMLP().eval()
+
+
+def test_fp4_fused_passes_match_native_tp_pairs(monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp4.passes import apply_fused_mlp_passes
+
+  rt = _fp4_tp_runtime(monkeypatch)
+  kinds = ["gelu", "swiglu", "half_swiglu"]
+  for kind in kinds:
+    root = nn.Module()
+    if kind == "gelu":
+      root.ff = _fp4_tp_gelu_ff(
+        _fp4_tp_col(NVFP4Linear(16, 32, bias=False), rt),
+        _fp4_tp_row(NVFP4Linear(32, 16, bias=False), rt),
+      )
+    elif kind == "swiglu":
+      root.ff = _fp4_tp_separate_swiglu(
+        _fp4_tp_col(NVFP4Linear(16, 32, bias=False), rt),
+        _fp4_tp_col(NVFP4Linear(16, 32, bias=False), rt),
+        _fp4_tp_row(NVFP4Linear(32, 16, bias=False), rt),
+      )
+    else:
+      root.ff = _fp4_tp_half_swiglu_ff(
+        _fp4_tp_col(NVFP4Linear(16, 32, bias=False), rt),
+        _fp4_tp_row(NVFP4Linear(16, 16, bias=False), rt),
+      )
+    targets = apply_fused_mlp_passes(root)
+    expected_key = "gelu_mlp" if kind == "gelu" else "swiglu"
+    expected = {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+    expected[expected_key] = 1
+    assert targets == expected, (kind, targets)
+    assert root._fp4_fused_mlp_skipped == {}, kind
+    assert hasattr(root.ff, "_fp4_original_forward"), kind
+
+
+def test_fp4_fused_passes_skip_reasons_native_tp(monkeypatch: pytest.MonkeyPatch) -> None:
+  from types import SimpleNamespace
+
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp4.linear import NVFP4WeightOnlyLinear
+  from cache_dit.quantization.fp4.passes import apply_fused_mlp_passes
+
+  rt = _fp4_tp_runtime(monkeypatch)
+
+  layout_root = nn.Module()
+  layout_root.ff = _fp4_tp_gelu_ff(
+    _fp4_tp_col(NVFP4Linear(16, 32, bias=False), rt, "replicate", "replicate"),
+    _fp4_tp_row(NVFP4Linear(32, 16, bias=False), rt),
+  )
+  assert apply_fused_mlp_passes(layout_root) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  assert layout_root._fp4_fused_mlp_skipped == {"tp_layout_mismatch": 1}
+
+  gate_mismatch = nn.Module()
+  gate_mismatch.ff = _fp4_tp_separate_swiglu(
+    _fp4_tp_col(NVFP4Linear(16, 32, bias=False), rt),
+    _fp4_tp_col(NVFP4Linear(16, 32, bias=False), rt, "replicate", "replicate"),
+    _fp4_tp_row(NVFP4Linear(32, 16, bias=False), rt),
+  )
+  assert apply_fused_mlp_passes(gate_mismatch) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  assert gate_mismatch._fp4_fused_mlp_skipped == {"tp_layout_mismatch": 1}
+
+  mixed = nn.Module()
+  mixed.ff = _fp4_tp_gelu_ff(
+    _fp4_tp_col(NVFP4Linear(16, 32, bias=False), rt),
+    _fp4_tp_row(NVFP4WeightOnlyLinear(32, 16, bias=False), rt),
+  )
+  assert apply_fused_mlp_passes(mixed) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  assert mixed._fp4_fused_mlp_skipped == {"mixed_quant_format": 1}
+
+  sp_ok = nn.Module()
+  sp_ok.ff = _fp4_tp_gelu_ff(
+    _fp4_tp_col(NVFP4Linear(16, 32, bias=False), rt, "shard_seq", "shard_last"),
+    _fp4_tp_row(NVFP4Linear(32, 16, bias=False), rt, "shard_last", "shard_seq"),
+  )
+  assert apply_fused_mlp_passes(sp_ok) == {"gelu_mlp": 1, "gelu_proj": 0, "swiglu": 0}
+  assert sp_ok._fp4_fused_mlp_skipped == {}
+
+  sp_planned = nn.Module()
+  sp_planned._parallelism_config = SimpleNamespace(tp_overlap=True)
+  sp_planned.ff = _fp4_tp_gelu_ff(
+    _fp4_tp_col(NVFP4Linear(16, 32, bias=False), rt, "shard_seq", "shard_last"),
+    _fp4_tp_row(NVFP4Linear(32, 16, bias=False), rt, "shard_last", "shard_seq"),
+  )
+  assert apply_fused_mlp_passes(sp_planned) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  assert sp_planned._fp4_fused_mlp_skipped == {"tp_overlap_active": 1}
+
+  sp_bound_row = _fp4_tp_row(NVFP4Linear(32, 16, bias=False), rt, "shard_last", "shard_seq")
+  sp_bound_row._overlap_plan = 7
+  sp_bound = nn.Module()
+  sp_bound.ff = _fp4_tp_gelu_ff(
+    _fp4_tp_col(NVFP4Linear(16, 32, bias=False), rt, "shard_seq", "shard_last"),
+    sp_bound_row,
+  )
+  assert apply_fused_mlp_passes(sp_bound) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  assert sp_bound._fp4_fused_mlp_skipped == {"tp_overlap_active": 1}
+
+
+def test_fp4_fused_passes_keep_legacy_tp_shard_skip(monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp4.passes import apply_fused_mlp_passes
+  from cache_dit.quantization.shard import TpShardLinearMixin
+
+  class _LegacyShard(NVFP4Linear, TpShardLinearMixin):
+    pass
+
+  root = nn.Module()
+  root.ff = _fp4_tp_gelu_ff(
+    _LegacyShard(16, 32, bias=False),
+    _LegacyShard(32, 16, bias=False),
+  )
+  assert apply_fused_mlp_passes(root) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  assert root._fp4_fused_mlp_skipped == {"tp_sharded": 1}
+
+
+def test_fp4_fused_tp_wrappers_forward_reduce_and_leading_shape(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.distributed.tensor_parallel import collectives as tp_collectives
+  from cache_dit.quantization.fp4 import fused as fp4_fused_mod
+  from cache_dit.quantization.fp4 import linear as fp4_linear_mod
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp4.passes import apply_fused_mlp_passes
+
+  rt = _fp4_tp_runtime(monkeypatch)
+  reduce_calls: list[str] = []
+  gather_calls: list[str] = []
+  scatter_calls: list[str] = []
+  gemm_calls: list[tuple[tuple[int, ...], str | None]] = []
+
+  monkeypatch.setattr(fp4_linear_mod, "fp4_quantize", lambda flat:
+                      (flat, torch.ones(1), torch.ones(flat.shape[0])))
+
+  def _fake_gemm(qx, qw, *_args, bias=None, activation=None, **_kwargs):
+    gemm_calls.append((tuple(qx.shape), activation))
+    return torch.ones((qx.shape[0], qw.shape[0]), dtype=torch.bfloat16)
+
+  monkeypatch.setattr(fp4_linear_mod, "fp4_gemm", _fake_gemm)
+  monkeypatch.setattr(tp_collectives, "all_reduce_sum", lambda tensor, group_name:
+                      (reduce_calls.append(group_name), tensor * 2)[1])
+  monkeypatch.setattr(
+    tp_collectives,
+    "all_gather_sequence",
+    lambda tensor, group_name, geom, seq_dim:
+    (gather_calls.append(group_name), torch.cat([tensor, tensor + 1], dim=seq_dim))[1],
+  )
+  monkeypatch.setattr(
+    tp_collectives,
+    "reduce_scatter_sequence",
+    lambda tensor, group_name, geom, seq_dim:
+    (scatter_calls.append(group_name), tensor.narrow(seq_dim, 0, geom.local_seq_len))[1],
+  )
+
+  x = torch.randn(2, 3, 16, dtype=torch.bfloat16)
+
+  gelu_root = nn.Module()
+  gelu_root.ff = _fp4_tp_gelu_ff(
+    _fp4_tp_col(NVFP4Linear(16, 32, bias=False), rt),
+    _fp4_tp_row(NVFP4Linear(32, 16, bias=False),
+                rt,
+                bias=nn.Parameter(torch.full((16, ), 2.0, dtype=torch.bfloat16),
+                                  requires_grad=False)),
+  )
+  assert apply_fused_mlp_passes(gelu_root)["gelu_mlp"] == 1
+  with torch.no_grad():
+    gelu_out = gelu_root.ff(x)
+  assert gelu_out.shape == (2, 3, 16)
+  assert reduce_calls == ["tp"]
+  assert [activation for _, activation in gemm_calls] == ["gelu_tanh", None]
+  assert torch.equal(gelu_out, torch.full_like(gelu_out, 4.0))
+
+  swiglu_quant_shapes: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+  def _fake_swiglu(value, gate_value):
+    swiglu_quant_shapes.append((tuple(value.shape), tuple(gate_value.shape)))
+    rows = value.shape[0]
+    return torch.zeros((rows, 1), dtype=torch.bfloat16), torch.ones(1), torch.ones(rows)
+
+  monkeypatch.setattr(fp4_fused_mod, "fp4_quantize_swiglu", _fake_swiglu)
+  gemm_calls.clear()
+  swiglu_root = nn.Module()
+  swiglu_root.ff = _fp4_tp_separate_swiglu(
+    _fp4_tp_col(NVFP4Linear(16, 32, bias=False), rt),
+    _fp4_tp_col(NVFP4Linear(16, 32, bias=False), rt),
+    _fp4_tp_row(NVFP4Linear(32, 16, bias=False),
+                rt,
+                bias=nn.Parameter(torch.full((16, ), 2.0, dtype=torch.bfloat16),
+                                  requires_grad=False)),
+  )
+  assert apply_fused_mlp_passes(swiglu_root)["swiglu"] == 1
+  reduce_calls.clear()
+  with torch.no_grad():
+    swiglu_out = swiglu_root.ff(x)
+  assert swiglu_out.shape == (2, 3, 16)
+  assert reduce_calls == ["tp"]
+  assert swiglu_quant_shapes == [((6, 256), (6, 256))]
+  assert [activation for _, activation in gemm_calls] == [None, None, None]
+  assert torch.equal(swiglu_out, torch.full_like(swiglu_out, 4.0))
+
+  sp_root = nn.Module()
+  sp_root.ff = _fp4_tp_half_swiglu_ff(
+    _fp4_tp_col(NVFP4Linear(16, 32, bias=False), rt, "shard_seq", "shard_last"),
+    _fp4_tp_row(NVFP4Linear(16, 16, bias=False),
+                rt,
+                "shard_last",
+                "shard_seq",
+                bias=nn.Parameter(torch.ones(16, dtype=torch.bfloat16), requires_grad=False)),
+  )
+  assert apply_fused_mlp_passes(sp_root)["swiglu"] == 1
+  swiglu_quant_shapes.clear()
+  reduce_calls.clear()
+  gather_calls.clear()
+  scatter_calls.clear()
+  rt.set_active_geometry(2, 6)
+  with torch.no_grad():
+    sp_out = sp_root.ff(x)
+  assert sp_out.shape == (2, 3, 16)
+  assert gather_calls == ["tp"] and scatter_calls == ["tp"]
+  assert reduce_calls == []
+  assert swiglu_quant_shapes == [((12, 256), (12, 256))]
+  assert torch.equal(sp_out, torch.full_like(sp_out, 2.0))
+
+
+def test_fp4_row_forward_quant_nvfp4_overlap_and_rs_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+  from types import SimpleNamespace
+
+  import pytest
+
+  from cache_dit.distributed.tensor_parallel import collectives as tp_collectives
+  from cache_dit.kernels import gc_tp as gc_tp_ops
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+
+  rt = _fp4_tp_runtime(monkeypatch)
+  reduce_calls: list[str] = []
+  monkeypatch.setattr(tp_collectives, "all_reduce_sum", lambda tensor, group_name:
+                      (reduce_calls.append(group_name), tensor)[1])
+  overlap_calls: list[tuple[tuple[int, ...], int]] = []
+
+  def _fake_gc_allreduce(qx, weight, sx, wscales, gx, wglobal_scales, plan):
+    overlap_calls.append((tuple(qx.shape), plan))
+    return torch.full((qx.shape[0], weight.shape[0]), 2.0, dtype=torch.bfloat16)
+
+  monkeypatch.setattr(gc_tp_ops, "gc_tp_nvfp4_gemm_allreduce", _fake_gc_allreduce)
+
+  row = _fp4_tp_row(
+    NVFP4Linear(32, 16, bias=False),
+    rt,
+    bias=nn.Parameter(torch.full((16, ), 1.5, dtype=torch.bfloat16), requires_grad=False),
+  )
+  row._overlap_plan = 7
+  qx = torch.zeros((6, 128), dtype=torch.float4_e2m1fn_x2)
+  sx = torch.ones(6, dtype=torch.float32)
+  gx = torch.ones(6, dtype=torch.float32)
+  out = row.forward_quant_nvfp4(qx, sx, gx, (2, 3))
+  assert overlap_calls == [((6, 128), 7)]
+  assert reduce_calls == []
+  assert out.shape == (2, 3, 16)
+  assert torch.equal(out, torch.full_like(out, 3.5))
+
+  direct = NVFP4Linear(32, 16, bias=False)
+  with pytest.raises(ValueError, match="AllReduce only"):
+    direct.forward_overlap_rowwise_quant(qx, sx, gx, (2, 3), 7, geom=SimpleNamespace())
+
+  sp_row = _fp4_tp_row(NVFP4Linear(32, 16, bias=False), rt, "shard_last", "shard_seq")
+  sp_row._overlap_plan = 7
+  overlap_calls.clear()
+  with pytest.raises(ValueError, match="AllReduce only"):
+    sp_row.forward_quant_nvfp4(qx, sx, gx, (2, 6))
+  assert overlap_calls == []
+  assert reduce_calls == []
+
+
+def test_fp4_fused_native_tp_quantize_and_overlap_skip_reason(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from types import SimpleNamespace
+
+  import pytest
+
+  from cache_dit.distributed.tensor_parallel import ColumnParallelLinear
+  from cache_dit.distributed.tensor_parallel import RowParallelLinear
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp4.quantize import quantize_fp4
+
+  rt = _fp4_tp_runtime(monkeypatch)
+
+  def _fake_from_linear(cls, linear, *, quantize_device=None, weight_scale_search="rtn"):
+    del quantize_device, weight_scale_search
+    return cls(linear.in_features, linear.out_features, bias=linear.bias is not None)
+
+  monkeypatch.setattr(NVFP4Linear, "from_linear", classmethod(_fake_from_linear))
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a: (12, 0))
+
+  matched = nn.Module()
+  matched.ff = _fp4_tp_gelu_ff(
+    _fp4_tp_col(nn.Linear(16, 32, bias=False, dtype=torch.bfloat16), rt),
+    _fp4_tp_row(nn.Linear(32, 16, bias=False, dtype=torch.bfloat16), rt),
+  )
+  quantize_fp4(
+    matched,
+    QuantizeConfig(quant_type="nvfp4",
+                   backend="cache_dit",
+                   regional_quantize=False,
+                   fp4_fused_mlp=True),
+  )
+  assert matched._fp4_fused_mlp_targets == {"gelu_mlp": 1, "gelu_proj": 0, "swiglu": 0}
+  assert isinstance(matched.ff.net[0].proj, ColumnParallelLinear)
+  assert isinstance(matched.ff.net[0].proj.linear, NVFP4Linear)
+  assert isinstance(matched.ff.net[2], RowParallelLinear)
+  assert isinstance(matched.ff.net[2].linear, NVFP4Linear)
+
+  sp_overlap = nn.Module()
+  sp_overlap._parallelism_config = SimpleNamespace(tp_overlap=True)
+  sp_overlap.ff = _fp4_tp_gelu_ff(
+    _fp4_tp_col(nn.Linear(16, 32, bias=False, dtype=torch.bfloat16), rt, "shard_seq", "shard_last"),
+    _fp4_tp_row(nn.Linear(32, 16, bias=False, dtype=torch.bfloat16), rt, "shard_last", "shard_seq"),
+  )
+  with pytest.raises(ValueError, match="found no supported GELU or SwiGLU.*tp_overlap_active=1"):
+    quantize_fp4(
+      sp_overlap,
+      QuantizeConfig(quant_type="nvfp4",
+                     backend="cache_dit",
+                     regional_quantize=False,
+                     fp4_fused_mlp=True),
+    )
+  assert sp_overlap._fp4_fused_mlp_skipped == {"tp_overlap_active": 1}

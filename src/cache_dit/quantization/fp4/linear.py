@@ -375,6 +375,38 @@ class NVFP4Linear(NativeQuantizedLinearMixin, nn.Module):
                                                   batch_size)
     return padded[:, :self.out_features].reshape(batch_size, global_m, self.out_features)
 
+  def forward_overlap_rowwise_quant(
+    self,
+    qx: torch.Tensor,
+    sx: torch.Tensor,
+    gx: torch.Tensor,
+    leading_shape: tuple[int, ...],
+    plan: int,
+    *,
+    geom: "SequenceShardGeometry | None" = None,
+  ) -> torch.Tensor:
+    """Evaluate pre-quantized rowwise NVFP4 GEMM + AllReduce overlap without adding bias.
+
+    :param qx: Packed E2M1 activation with this layer's padded input width.
+    :param sx: Canonical UE4M3 activation block scales.
+    :param gx: Per-row FP32 activation global scales.
+    :param leading_shape: Original activation dimensions before flattening.
+    :param plan: Active gc_tp plan id created by ``open_gc_tp_session`` or ``gc_tp_plans``.
+    :param geom: Must be ``None``; pre-quantized ReduceScatter overlap is not supported.
+    :returns: BF16 output ``[*leading_shape, out_features]``.
+    """
+    if geom is not None:
+      raise ValueError(
+        "NVFP4 pre-quantized rowwise gc_tp overlap supports AllReduce only (geom=None); "
+        "sequence-parallel ReduceScatter overlap requires unquantized input.")
+    from ...kernels import gc_tp as gc_tp_ops
+
+    if qx.size(0) == 0:
+      return qx.new_empty((*leading_shape, self.out_features), dtype=torch.bfloat16)
+    padded = gc_tp_ops.gc_tp_nvfp4_gemm_allreduce(qx, self.qweight, sx, self.wscales, gx,
+                                                  self.wglobal_scales, plan)
+    return padded[:, :self.out_features].reshape(*leading_shape, self.out_features)
+
   def dequantize_weight(self) -> torch.Tensor:
     """Reconstruct the dense weight for diagnostics.
 

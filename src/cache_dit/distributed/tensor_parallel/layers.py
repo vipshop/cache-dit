@@ -371,6 +371,38 @@ class RowParallelLinear(TensorParallelLinear):
     partial_out = self.linear.forward_quant(qx, sx, leading_shape)
     return self._finalize_output(self._reduce_partial(partial_out, leading_shape), activation)
 
+  def forward_quant_nvfp4(
+    self,
+    qx: torch.Tensor,
+    sx: torch.Tensor,
+    gx: torch.Tensor,
+    leading_shape: tuple[int, ...],
+    activation: str | None = None,
+  ) -> torch.Tensor:
+    """Evaluate a pre-quantized NVFP4 row-parallel GEMM + collective (fused FP4 MLPs).
+
+    :param qx: Packed E2M1 activation with this layer's padded input width.
+    :param sx: Canonical UE4M3 activation block scales.
+    :param gx: Per-row FP32 activation global scales.
+    :param leading_shape: Original activation dimensions before flattening.
+    :param activation: Optional post-collective activation name.
+    :returns: BF16 output with its original leading dimensions and logical width.
+    """
+
+    geom = self._resolve_rowwise_geom(leading_shape) if self._overlap_plan is not None else None
+    plan_key = geom.global_seq_len if geom is not None else qx.size(0)
+    active_plan = self._active_overlap_plan(plan_key)
+    if active_plan is not None:
+      overlap_fn = getattr(self.linear, "forward_overlap_rowwise_quant", None)
+      if not callable(overlap_fn):
+        raise ValueError(
+          "RowParallelLinear NVFP4 pre-quantized forward requires the inner linear to support "
+          "forward_overlap_rowwise_quant; disable fp4_fused_mlp or use a non-overlap runtime.")
+      out = overlap_fn(qx, sx, gx, leading_shape, active_plan, geom=geom)
+      return self._finalize_output(out, activation)
+    partial_out = self.linear.forward_quant(qx, sx, gx, leading_shape)
+    return self._finalize_output(self._reduce_partial(partial_out, leading_shape), activation)
+
   def forward(self, input: torch.Tensor, activation: str | None = None) -> torch.Tensor:
     local_x = input
     if self.layout.input_layout == "replicate" and self.runtime.tp_size > 1:
