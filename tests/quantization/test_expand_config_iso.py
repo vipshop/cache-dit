@@ -530,3 +530,21 @@ def test_expanded_configs_report_single_component_quant_types() -> None:
   ]
   assert expanded[0].backend == QuantizeBackend.TORCHAO
   assert expanded[1].backend == QuantizeBackend.TORCHAO
+
+
+# On CPU-only runners the compiled extension / torchao are unavailable, so QuantizeConfig's
+# construction-time platform gate rejects config-only test fixtures. Treat those backends as
+# supported on CPU only; real GPU runs always take the passthrough branch.
+def _mock_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
+  import torch
+
+  if torch.cuda.is_available():
+    return
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+
+
+@pytest.fixture(autouse=True)
+def _mock_quant_backend_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
+  _mock_platform_support(monkeypatch)

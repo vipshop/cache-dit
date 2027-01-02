@@ -1474,7 +1474,8 @@ def test_ray_tp_overlap_options_device_compile_and_shutdown(
     assert log == expected_order
 
   # TP + quantize_config aligns remaining unsharded params to the TP target device before
-  # quantize() runs, except when SVDQ few-shot layerwise_offload owns initial placement.
+  # quantize() runs. Legacy DTensor TP now rejects SVDQ few_shot (all precisions), so the
+  # aligned path is exercised with a plain FP8 config and a few_shot-free SVDQ offload config.
   from cache_dit.caching import cache_interface as ci_mod
 
   monkeypatch.setattr(ray_worker, "_maybe_compile_transformer", lambda m, _c: m)
@@ -1482,13 +1483,13 @@ def test_ray_tp_overlap_options_device_compile_and_shutdown(
     (QuantizeConfig(quant_type="float8_per_row"), ["tp:cpu", "quant:meta"]),
     (
       QuantizeConfig(
-        quant_type="svdq_int4_r32_dq",
+        quant_type="svdq_nvfp4_r32_dq",
         svdq_kwargs={
-          "smooth_strategy": "few_shot",
+          "smooth_strategy": "identity",
           "layerwise_offload": True
         },
       ),
-      ["tp:cpu", "quant:cpu,meta"],
+      ["tp:cpu", "quant:meta"],
     ),
   ):
     events: list[str] = []
@@ -1513,6 +1514,24 @@ def test_ray_tp_overlap_options_device_compile_and_shutdown(
     worker.load_transformer(
       torch.nn.Sequential(torch.nn.Linear(4, 4, bias=False), torch.nn.Linear(4, 4, bias=False)))
     assert events == expected_events
+
+  # The former SVDQ few_shot + layerwise_offload scenario is now rejected up front under
+  # legacy DTensor TP (B-3 fail-closed contract).
+  few_shot_worker = object.__new__(ray_worker.DiTTransformerWorker)
+  few_shot_worker.device = torch.device("meta")
+  few_shot_worker.parallelism_config = ParallelismConfig(tp_size=2)
+  few_shot_worker.cache_context_kwargs = None
+  few_shot_worker.quantize_config = QuantizeConfig(
+    quant_type="svdq_int4_r32_dq",
+    svdq_kwargs={
+      "smooth_strategy": "few_shot",
+      "layerwise_offload": True
+    },
+  )
+  few_shot_worker.device_info = lambda: {}
+  with pytest.raises(ValueError, match="few_shot"):
+    few_shot_worker.load_transformer(
+      torch.nn.Sequential(torch.nn.Linear(4, 4, bias=False), torch.nn.Linear(4, 4, bias=False)))
 
 
 class _ToyTpOverlapTransformer(ModelMixin):

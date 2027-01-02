@@ -1,17 +1,25 @@
-# CPU-only coverage for the pure-CPU, offline subset of tests/quantization/:
-# test_ap_budget_zero, test_ap_cli_replay_excl, test_ap_help_docs, test_ap_plan_eval,
-# test_ap_plan_path, test_ap_report_bind, test_ap_role_groups, test_ap_snapshot_bind,
-# test_ap_tp_plan_meta, test_comp_quant_assert, test_loadcfg_strict_quant, test_mindiesd,
+# CPU-only coverage for the pure-CPU, offline subset of tests/quantization/ plus the CLI
+# parallel-params suite api/test_parallel_params.py:
+# test_ap_budget_zero, test_ap_cli_replay_excl, test_ap_fused_prov, test_ap_help_docs,
+# test_ap_plan_eval, test_ap_plan_path, test_ap_report_bind, test_ap_role_groups,
+# test_ap_snapshot_bind, test_ap_tp_plan_meta, test_comp_quant_assert, test_convert_cli,
+# test_expand_config_iso, test_fp4_backend, test_loadcfg_strict_quant, test_mindiesd,
 # test_observer_dump_throttle, test_plan_conflict_exclude, test_plan_explain, test_plan_glob_re,
-# test_stream_nonpersist, test_svdquant_fp8_fused_passes, test_svdquant_imports and
-# test_svdquant_quantizer. The other tests/quantization suites are excluded from this lane
-# because they need CUDA or the compiled extension, external weights or network access, exceed
-# the per-file time budget, fail in a CPU-only torch environment, or skip most of their cases
-# on a CPU-only runner. Keep the list above and the two `matrix.include` `files` lists in sync;
-# each of the 20 files must appear in exactly one shard. The 20 files run in parallel across two
-# matrix shards (10 files per shard, balanced by measured per-file duration) so one job stays
+# test_qk02_tp_overlap_guard, test_qk04_native_shard_packed, test_qk06_layerwise_offload_h2d,
+# test_qk09_svdq_scale_pack, test_quantize_config, test_quantize_observers,
+# test_quantize_params, test_stream_nonpersist, test_svdq_calibration_spans,
+# test_svdq_ptq_sidecar_review_guards, test_svdq_runtime_tp_config,
+# test_svdquant_fp8_fused_passes, test_svdquant_imports, test_svdquant_quantizer and
+# api/test_parallel_params.py. Config-only suites that never execute a quantization kernel mock
+# `QuantizeBackend.is_supported` on CPU-only runners (CUDA runs keep the real platform gate).
+# The other tests/quantization suites are excluded from this lane because they need CUDA or the
+# compiled extension, external weights or network access, exceed the per-file time budget, fail
+# in a CPU-only torch environment, or skip most of their cases on a CPU-only runner. Keep the
+# list above and the two `matrix.include` `files` lists in sync; each of the 35 files must
+# appear in exactly one shard. The 35 files run in parallel across two matrix shards (18 files
+# in shard 1, 17 files in shard 2, balanced by measured per-file duration) so one job stays
 # well inside `timeout-minutes`. Inside each shard the bash loop runs each file in its own fresh
-# `pytest` process (`pytest quantization/<file>.py -v -s`), continues past failing or
+# `pytest` process (`pytest <test_file> -v -s`), continues past failing or
 # collection-crashing files, prints each file in a collapsible log group, and exits non-zero at
 # the end listing every failed file. `PYTHONPATH` explicitly includes the repository root (plus
 # `tests` and `src`) so quantization suites can import shared helpers from `tests.quantization.*`;
@@ -66,29 +74,44 @@ jobs:
           - python-version: "3.12"
             shard: 1
             files: |
-              quantization/test_ap_budget_zero.py
+              api/test_parallel_params.py
               quantization/test_ap_help_docs.py
-              quantization/test_ap_plan_eval.py
-              quantization/test_ap_plan_path.py
+              quantization/test_ap_report_bind.py
               quantization/test_ap_role_groups.py
+              quantization/test_ap_snapshot_bind.py
               quantization/test_ap_tp_plan_meta.py
-              quantization/test_loadcfg_strict_quant.py
-              quantization/test_plan_conflict_exclude.py
-              quantization/test_stream_nonpersist.py
-              quantization/test_svdquant_fp8_fused_passes.py
+              quantization/test_convert_cli.py
+              quantization/test_fp4_backend.py
+              quantization/test_mindiesd.py
+              quantization/test_observer_dump_throttle.py
+              quantization/test_plan_glob_re.py
+              quantization/test_qk02_tp_overlap_guard.py
+              quantization/test_qk06_layerwise_offload_h2d.py
+              quantization/test_qk09_svdq_scale_pack.py
+              quantization/test_quantize_config.py
+              quantization/test_quantize_observers.py
+              quantization/test_svdq_ptq_sidecar_review_guards.py
+              quantization/test_svdquant_quantizer.py
           - python-version: "3.12"
             shard: 2
             files: |
+              quantization/test_ap_budget_zero.py
               quantization/test_ap_cli_replay_excl.py
-              quantization/test_ap_report_bind.py
-              quantization/test_ap_snapshot_bind.py
+              quantization/test_ap_fused_prov.py
+              quantization/test_ap_plan_eval.py
+              quantization/test_ap_plan_path.py
               quantization/test_comp_quant_assert.py
-              quantization/test_mindiesd.py
-              quantization/test_observer_dump_throttle.py
+              quantization/test_expand_config_iso.py
+              quantization/test_loadcfg_strict_quant.py
+              quantization/test_plan_conflict_exclude.py
               quantization/test_plan_explain.py
-              quantization/test_plan_glob_re.py
+              quantization/test_qk04_native_shard_packed.py
+              quantization/test_quantize_params.py
+              quantization/test_stream_nonpersist.py
+              quantization/test_svdq_calibration_spans.py
+              quantization/test_svdq_runtime_tp_config.py
+              quantization/test_svdquant_fp8_fused_passes.py
               quantization/test_svdquant_imports.py
-              quantization/test_svdquant_quantizer.py
     env:
       HF_HUB_OFFLINE: '1'
       TRANSFORMERS_OFFLINE: '1'

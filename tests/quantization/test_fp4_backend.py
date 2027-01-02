@@ -7233,3 +7233,21 @@ def test_auto_precision_gradient_run_fingerprint_covers_memory_caps(
   assert both_payload["gradient_max_device_bytes"] == 4096
   assert len({base, host, device, both}) == 4
   assert _fingerprint(gradient_max_host_bytes=4096)[1] == host
+
+
+# On CPU-only runners the compiled extension / torchao are unavailable, so QuantizeConfig's
+# construction-time platform gate rejects config-only test fixtures. Treat those backends as
+# supported on CPU only; real GPU runs always take the passthrough branch.
+def _mock_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
+  import torch
+
+  if torch.cuda.is_available():
+    return
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+
+
+@pytest.fixture(autouse=True)
+def _mock_quant_backend_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
+  _mock_platform_support(monkeypatch)

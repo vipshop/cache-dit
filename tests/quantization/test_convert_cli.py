@@ -296,11 +296,15 @@ def test_hub_target_disk_precheck_happens_before_download(tmp_path: Path, monkey
     calls.append((repo_id, local_files_only))
     raise LocalEntryNotFoundError("not cached")
 
+  fake_cache = tmp_path / "fake_hf_cache"
+  fake_cache.mkdir()
+
   def _disk_usage(path):
-    free = 10 * 1024 ** 3 if "huggingface" in str(path) else 1
+    free = 10 * 1024 ** 3 if Path(path) == fake_cache else 1
     return SimpleNamespace(free=free)
 
   info = SimpleNamespace(siblings=[SimpleNamespace(size=1024 ** 3)])
+  monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(fake_cache))
   monkeypatch.setattr("huggingface_hub.snapshot_download", _snapshot)
   monkeypatch.setattr("huggingface_hub.HfApi.model_info", lambda self, repo_id, **kwargs: info)
   monkeypatch.setattr(converter.shutil, "disk_usage", _disk_usage)
@@ -579,3 +583,21 @@ def test_streaming_resume_skips_quantized_checkpoint_guard(tmp_path: Path) -> No
   assert args.streaming is True and args.resume is True
   assert args.quantize is True
   assert args.quantize_type == "float8_per_row"
+
+
+# On CPU-only runners the compiled extension / torchao are unavailable, so QuantizeConfig's
+# construction-time platform gate rejects config-only test fixtures. Treat those backends as
+# supported on CPU only; real GPU runs always take the passthrough branch.
+def _mock_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
+  import torch
+
+  if torch.cuda.is_available():
+    return
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+
+
+@pytest.fixture(autouse=True)
+def _mock_quant_backend_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
+  _mock_platform_support(monkeypatch)

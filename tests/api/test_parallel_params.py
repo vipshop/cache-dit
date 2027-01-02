@@ -241,7 +241,10 @@ def test_local_weight_shards_is_rejected_before_ray_serve_starts() -> None:
 def test_tp_overlap_cli_native_and_ray_forwarding(monkeypatch) -> None:
   # Config-only CPU test: no kernel launches; the negative capability branch is covered by
   # tests/quantization/test_mxfp4.py.
+  from cache_dit.quantization.backend import QuantizeBackend
+
   monkeypatch.setattr("cache_dit.kernels.cuda_ext_is_available", lambda: True)
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
   for text, expected in (
     ("tp=2,tp_overlap=false", False),
     ("tp=2,tp_overlap=true", True),
@@ -547,11 +550,14 @@ def test_unregistered_pipeline_and_bare_adapter_transformer_discovery(monkeypatc
   assert t1._repeated_blocks == ["PRXBlock"] and t2._repeated_blocks == ["PRXBlock"]
 
 
-def test_legacy_dtensor_tp_rejects_svdq_few_shot_all_precisions():
+def test_legacy_dtensor_tp_rejects_svdq_few_shot_all_precisions(monkeypatch):
   import torch
   from cache_dit import ParallelismConfig, QuantizeConfig
   from cache_dit.caching.cache_interface import _validate_tp_quantize_configs
   from cache_dit.distributed.config import validate_tp_compatibility
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
 
   legacy_tp = ParallelismConfig(tp_size=2)
   for quant_type in ("svdq_fp8_r32_dq", "svdq_nvfp4_r32_dq", "svdq_int4_r32_dq"):
@@ -572,7 +578,9 @@ def test_legacy_dtensor_tp_rejects_svdq_few_shot_all_precisions():
 
 
 def test_ray_quantize_config_cloudpickle_preflight(monkeypatch, tmp_path):
-  pytest.importorskip("ray")
+  # `tests/ray` on sys.path exposes a namespace package named `ray` when the real ray is
+  # absent; probing `ray.cloudpickle` skips on that phantom module instead of failing later.
+  pytest.importorskip("ray.cloudpickle")
   import threading
   import torch
   from types import SimpleNamespace

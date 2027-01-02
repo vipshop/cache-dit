@@ -1384,3 +1384,44 @@ def test_auto_precision_gradient_config_contract(monkeypatch: pytest.MonkeyPatch
   ):
     with pytest.raises(ValueError, match=match):
       _auto_precision(value)
+
+
+# On CPU-only runners the compiled extension / torchao are unavailable, so QuantizeConfig's
+# construction-time platform gate rejects config-only test fixtures. Treat those backends as
+# supported on CPU only; real GPU runs always take the passthrough branch.
+def _mock_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
+  import torch
+
+  if torch.cuda.is_available():
+    return
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+
+
+@pytest.fixture(autouse=True)
+def _mock_quant_backend_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
+  _mock_platform_support(monkeypatch)
+
+
+def test_platform_support_mock_skips_backend_override_when_cuda_is_available(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  import torch
+
+  class _Recorder:
+
+    def __init__(self) -> None:
+      self.calls: list[tuple[object, str]] = []
+
+    def setattr(self, target, name, value=None) -> None:
+      self.calls.append((target, name))
+
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  available = _Recorder()
+  _mock_platform_support(available)
+  assert available.calls == []
+
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+  unavailable = _Recorder()
+  _mock_platform_support(unavailable)
+  assert [name for _, name in unavailable.calls] == ["is_supported"]
