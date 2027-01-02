@@ -14,6 +14,7 @@ Cache-DiT supports multiple Attention backends for better performance. The suppo
 |<span style="color:#c77dff;">_flash_3</span>| official FlashAttention-3|✅|✖️|
 |<span style="color:#c77dff;">sage</span>| FP8 SageAttention|✅|✖️|
 |<span style="color:#c77dff;">sol_attn</span>| NVIDIA Sol-Attn approximate sparse attention (BF16, head_dim=128)|Ulysses only|✖️|
+|<span style="color:#c77dff;">deco</span>| DeCo-Attention compensated NVFP4 QK, FP8 PV (FlashInfer >= 0.7.8, BF16, head_dim=128, sm_120)|Ulysses only|✖️|
 |<span style="color:#c77dff;">ffpa</span>| FFPA CUDA fp16/bf16 (sm_120 / sm_89)|✅|✅|
 |<span style="color:#c77dff;">ffpa_fp8</span>| FFPA CUDA FP8 (sm_120 / sm_89)|✅|✅|
 |<span style="color:#c77dff;">ffpa_fp8_per_block</span>| FFPA CUDA FP8 per-block quant (sm_120 / sm_89)|✅|✅|
@@ -114,6 +115,62 @@ model-specific dense-step/layer recipes or separate dense handling for text quer
 Pure Ulysses CP is supported and does not require LSE. Ring and USP with Ring are explicitly rejected
 because local KV shards change the routing statistics and approximate denominator. See
 [Installation](./INSTALL.md#optional-sol-attn-backend) for the optional dependency.
+
+## DeCo-Attention (opt-in)
+
+[DeCo-Attention](https://arxiv.org/abs/2611.32035) runs the QK product on NVFP4 and recovers most
+of the quantization error with a low-rank compensation basis, combined with an FP8 PV.
+Cache-DiT wraps the CuTe DSL kernels shipped by FlashInfer `>=0.7.8`
+(`flashinfer.deco.deco_attention`) as an explicitly selected backend; it never selects it
+automatically and loads FlashInfer only when the backend is called:
+
+```bash
+pip install "flashinfer-python>=0.7.8" "nvidia-cutlass-dsl>=4.8.0"
+```
+
+```python
+from cache_dit.attention import set_attn_backend
+from cache_dit.attention.backends.deco import set_deco_config
+
+set_deco_config(pv_format="fp8", rank=32)  # pv_format: "fp8" only
+set_attn_backend(pipe_or_adapter, attention_backend="deco")
+```
+
+On the CLI the options travel in `--attn-config`, e.g. `--attn-config 'deco,pv_format=fp8'`;
+`--attn-config 'deco'` uses the defaults. `pv_format` only accepts `"fp8"`; `"nvfp4"` is rejected
+with a `ValueError`.
+
+The current contract is forward-only CUDA BF16 `(B, S, H, 128)` self-attention with equal Q/K/V
+shapes and the default `1 / sqrt(128)` softmax scale. `attn_mask`, dropout, causal attention,
+GQA/MQA, cross-attention, `return_lse=True`, and other head dims or scales are rejected with a
+`ValueError`; an unavailable or too old FlashInfer installation raises a `RuntimeError`. Unsupported
+calls never fall back to another backend. Pure Ulysses context parallelism is supported; Ring and
+USP with Ring are rejected. `rank` must be one of the compensation ranks the GPU offers (32 is the
+only rank offered on sm_120).
+
+The kernels compile on first use (the first call of a variant takes seconds), so warm up before
+timing. A CUDA graph can capture the call only after one eager call of the same shape, `pv_format`
+and `rank`; a first-use capture raises a `RuntimeError`. The `uint8` workspace is cached per
+`(device, pv_format, rank)` and grown on demand (buffers larger than 2 GiB are allocated per call).
+It is not safe to prepare two calls into one workspace concurrently on different streams.
+
+The kernels only pay off on long sequences. Measured on SM120 (RTX PRO 5000) with 24 heads and
+head dim 128, the complete call including preparation is 1.9–2.0x faster than the fastest measured
+BF16 attention kernel at 16k–65k tokens (preparation is 2–10% of the call there), while at 4k
+tokens the net speedup is 1.03x. Sequences below the kernel minimum (128 tokens) are rejected;
+shorter sequences above it still run normally and are simply not faster. The backend is an
+approximation: compare output quality against BF16 attention before enabling it in production.
+
+Measured on FLUX.1-dev at 2048x2048 / 28 steps (4 prompts, single GPU, PSNR peak = 255), the
+`deco` fp8 arm scores 28.74 dB PSNR / 0.9507 SSIM on average against the BF16 native output, where
+the existing `ffpa_fp4` backend scores 20.80 dB / 0.8595; per prompt it stays at least 2.66 dB
+above `ffpa_fp4`, and the 4-prompt mean latency is about 1.21x lower than BF16 native. At
+1024x1024 / 28 steps attention is a much smaller share of the runtime: 35.57 dB / 0.9857 with only
+a 1.04x end-to-end gain, so short sequences are a boundary case rather than a speedup target.
+`pv_format="nvfp4"` (an all-4-bit PV) is not exposed: in the same multi-prompt validation it fell
+1.03 dB below `ffpa_fp4` on one prompt and showed a local structural error (window transom /
+ceiling junction) in the blind local-difference review of another, so this first release exposes
+only the `fp8` PV mode.
 
 ## FP8 Attention
 

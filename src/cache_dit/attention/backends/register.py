@@ -94,6 +94,7 @@ class _AttnBackend(str, Enum):
   SAGE = "sage"
   SAGE3 = "sage3"
   SOL_ATTN = "sol_attn"
+  DECO = "deco"
   _FLASH_3 = "_flash_3"
   _SDPA_CUDNN = "_sdpa_cudnn"
   FFPA = "ffpa"
@@ -110,6 +111,7 @@ class _AttnBackend(str, Enum):
 # `return_lse=True` (distributed/context_parallel/ring.py), so these backends must fail fast
 # before the first ring iteration instead of inside the model forward:
 # - sol_attn.py / sage3.py / cudnn.py: forward op raises ValueError on return_lse=True;
+# - deco.py: forward op raises ValueError on return_lse=True and rejects Ring;
 # - ffpa.py: all four variants raise ValueError and the CP forward op ignores return_lse;
 # - flash_varlen.py: raises ValueError on return_lse=True;
 # - flashinfer.py: rejects return_lse=True and ring_degree > 1;
@@ -120,6 +122,7 @@ class _AttnBackend(str, Enum):
 # supported so the Ring gate never rejects an untested backend.
 _RETURN_LSE_UNSUPPORTED_BACKENDS: frozenset[str] = frozenset({
   _AttnBackend.SOL_ATTN.value,
+  _AttnBackend.DECO.value,
   _AttnBackend.SAGE3.value,
   _AttnBackend._SDPA_CUDNN.value,
   _AttnBackend.FFPA.value,

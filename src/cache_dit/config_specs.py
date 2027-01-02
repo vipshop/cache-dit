@@ -477,9 +477,10 @@ SVDQ_PARAM_SPECS: Dict[str, Caster] = {
 }
 
 # `--attn-config` keys per attention backend. Every key maps onto one process-wide setter of its
-# backend: `set_sol_attn_config(**fields)` for sol_attn, `set_ffpa_<key>(value)` for ffpa*. The
-# ffpa `bits` shorthand is a selector, not a key of these tables: it rewrites `type=ffpa` into one
-# of the concrete ffpa backends before the remaining keys are validated.
+# backend: `set_sol_attn_config(**fields)` for sol_attn, `set_deco_config(**fields)` for deco,
+# `set_ffpa_<key>(value)` for ffpa*. The ffpa `bits` shorthand is a selector, not a key of these
+# tables: it rewrites `type=ffpa` into one of the concrete ffpa backends before the remaining keys
+# are validated.
 _FFPA_HYBRID_KEYS = {
   "hybrid": _as_bool,
   "hybrid_n_early": int,
@@ -490,6 +491,10 @@ ATTN_PARAM_SPECS: Dict[str, Dict[str, Caster]] = {
     "thresh_type": _one_of(("diag", "exact")),
     "strict": _as_bool,
     "sink_tokens": int,
+  },
+  "deco": {
+    "pv_format": _one_of(("fp8", )),
+    "rank": int,
   },
   "ffpa": dict(_FFPA_HYBRID_KEYS),
   "ffpa_fp8": {
@@ -533,6 +538,7 @@ ATTN_BACKENDS = (
   "sage",  # Need install sageattention: https://github.com/thu-ml/SageAttention
   "sage3",  # SageAttention-3 Blackwell FP4 backend
   "sol_attn",  # NVIDIA Sol-Attn sparse attention (BF16, head_dim=128)
+  "deco",  # DeCo-Attention NVFP4 QK (FlashInfer >= 0.7.8, sm_120, BF16 head_dim=128)
   # ffpa-attn CUDA backends (fp16/fp8: sm_120 + sm_89; fp4: sm_120 only;
   # forward inference only; attn_mask supported without CP):
   # Need install ffpa-attn: https://github.com/vipshop/ffpa-attn
