@@ -585,3 +585,508 @@ def test_toy_replay_without_report_replays_with_default_excludes(parser, monkeyp
   assert isinstance(model.blocks[0].attn.to_q, _FakeQuantLinear)
   assert isinstance(model.embed, torch.nn.Linear)
   assert plan["report"]["exclude_layers"] == DEFAULT
+
+
+class _QGuardFakeDiffusersQuantizer:
+
+  def __init__(self, method):
+    self.quantization_config = type("_Config", (), {"quant_method": method})()
+
+
+class _QGuardToyTransformer(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.proj = torch.nn.Linear(2, 2)
+
+  def forward(self, x):
+    return self.proj(x)
+
+
+class PRXTransformer2DModel(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.proj = torch.nn.Linear(2, 2)
+
+
+def _qguard_mark_diffusers_quantized(module, method="torchao", with_quantizer=True):
+  module.is_quantized = True
+  module.quantization_method = method
+  if with_quantizer:
+    module.hf_quantizer = _QGuardFakeDiffusersQuantizer(method)
+  return module
+
+
+def _qguard_snapshot(module):
+  return {
+    "state_keys":
+    sorted(module.state_dict().keys()),
+    "module_types": {
+      name: type(sub).__name__
+      for name, sub in module.named_modules()
+    },
+    "repeated_blocks":
+    repr(getattr(module, "_repeated_blocks", "<missing>")),
+    "bookkeeping":
+    sorted(name for name in vars(module)
+           if name.startswith(("_is_cached", "_context_manager", "_cache_dit", "_quantize", "_fp8",
+                               "_fp4", "_svdq"))),
+    "public_attrs": {
+      name: repr(getattr(module, name))
+      for name in ("is_quantized", "quantization_method") if hasattr(module, name)
+    },
+  }
+
+
+def _qguard_pipe(components):
+  from diffusers import DiffusionPipeline
+
+  class _QGuardRoutePipe(DiffusionPipeline):
+
+    def __init__(self):
+      super().__init__()
+      self.register_modules(**components)
+
+  return _QGuardRoutePipe()
+
+
+def _qguard_cli_args(parser, *extra_args):
+  return maybe_postprocess_args(parser.parse_args(list(extra_args)))
+
+
+def test_qguard_reason_reads_public_diffusers_attributes():
+  from cache_dit.quantization.diffusers_guard import (
+    assert_not_diffusers_quantized,
+    diffusers_quantized_reason,
+  )
+
+  plain = _QGuardToyTransformer()
+  assert diffusers_quantized_reason(plain) is None
+
+  dequantized = _QGuardToyTransformer()
+  dequantized.is_quantized = False
+  dequantized.quantization_method = "torchao"
+  assert diffusers_quantized_reason(dequantized) is None
+
+  comfy = _qguard_mark_diffusers_quantized(_QGuardToyTransformer(),
+                                           method="comfy",
+                                           with_quantizer=False)
+  reason = diffusers_quantized_reason(comfy)
+  assert "quantization_method='comfy'" in reason
+  assert "is_quantized=True" in reason
+  assert "hf_quantizer=" not in reason
+
+  quantizer_only = _QGuardToyTransformer()
+  quantizer_only.hf_quantizer = _QGuardFakeDiffusersQuantizer("torchao")
+  reason_only = diffusers_quantized_reason(quantizer_only)
+  assert "quantization_method='torchao'" in reason_only
+  assert "hf_quantizer=_QGuardFakeDiffusersQuantizer" in reason_only
+  assert "is_quantized=True" not in reason_only
+
+  with pytest.raises(ValueError) as excinfo:
+    assert_not_diffusers_quantized(comfy, component="transformer")
+  message = str(excinfo.value)
+  assert "Cannot online-quantize component 'transformer' (_QGuardToyTransformer)" in message
+  assert "diffusers already quantized it" in message
+  assert "cache-dit does not quantize an already-quantized component a second time." in message
+  assert "load the unquantized checkpoint" in message
+  assert "remove --quantize / quantize_config" in message
+
+
+def test_qguard_guard_module_imports_only_typing():
+  import ast
+  import pathlib
+
+  from cache_dit.quantization import diffusers_guard
+
+  source = pathlib.Path(diffusers_guard.__file__).read_text(encoding="utf-8")
+  tree = ast.parse(source)
+  imported_roots = set()
+  for node in ast.walk(tree):
+    if isinstance(node, ast.Import):
+      for alias in node.names:
+        imported_roots.add(alias.name.split(".")[0])
+    elif isinstance(node, ast.ImportFrom):
+      assert node.level > 0 or node.module is not None
+      if node.level == 0:
+        imported_roots.add(node.module.split(".")[0])
+  assert imported_roots <= {"typing"}, imported_roots
+  assert "__import__" not in source
+  assert "importlib" not in source
+
+
+def test_qguard_public_quantize_rejects_diffusers_quantized_atomically(allow_native, monkeypatch):
+  from cache_dit.quantization import QuantizeConfig, quantize
+
+  backend_calls = []
+  monkeypatch.setattr("cache_dit.quantization.fp8.quantize_fp8",
+                      lambda module, config, **kwargs: backend_calls.append(module) or module)
+  transformer = _qguard_mark_diffusers_quantized(_QGuardToyTransformer(), method="torchao")
+  before = _qguard_snapshot(transformer)
+  config = QuantizeConfig(quant_type="float8_per_row", backend="cache_dit")
+  with pytest.raises(ValueError) as excinfo:
+    quantize(transformer, config)
+  message = str(excinfo.value)
+  assert "Cannot online-quantize module (_QGuardToyTransformer)" in message
+  assert "quantization_method='torchao'" in message
+  assert "is_quantized=True" in message
+  assert "hf_quantizer=_QGuardFakeDiffusersQuantizer" in message
+  assert backend_calls == []
+  assert _qguard_snapshot(transformer) == before
+
+
+def test_qguard_public_quantize_allows_cache_dit_only_marker(allow_native, monkeypatch):
+  from cache_dit.quantization import QuantizeConfig, quantize
+
+  backend_calls = []
+  monkeypatch.setattr("cache_dit.quantization.fp8.quantize_fp8",
+                      lambda module, config, **kwargs: backend_calls.append(module) or module)
+  model = _QGuardToyTransformer()
+  model._is_quantized = True
+  config = QuantizeConfig(quant_type="float8_per_row", backend="cache_dit")
+  quantize(model, config)
+  assert backend_calls == [model]
+  assert not hasattr(model, "is_quantized")
+  assert not hasattr(model, "hf_quantizer")
+
+
+def test_qguard_cli_maybe_quantize_transformer_rejects_atomically(parser, allow_native, monkeypatch,
+                                                                  tmp_path):
+  from cache_dit.cli import quantize as cli_quantize_mod
+
+  backend_calls = []
+  monkeypatch.setattr(cli_quantize_mod,
+                      "quantize",
+                      lambda module, quantize_config=None: backend_calls.append(module) or module)
+  transformer = _qguard_mark_diffusers_quantized(PRXTransformer2DModel(),
+                                                 method="comfy",
+                                                 with_quantizer=False)
+  before = _qguard_snapshot(transformer)
+  save_path = tmp_path / "guard_out.png"
+  args = _qguard_cli_args(parser, "--quantize-config", "float8_per_row,backend=cache_dit",
+                          "--explain-quant-plan", "--save-path", str(save_path))
+  with pytest.raises(ValueError) as excinfo:
+    cli_quantize_mod.maybe_quantize_transformer(args,
+                                                type("_Holder", (), {"transformer": transformer})())
+  message = str(excinfo.value)
+  assert "Cannot online-quantize component 'transformer'" in message
+  assert "quantization_method='comfy'" in message
+  assert "is_quantized=True" in message
+  assert backend_calls == []
+  assert not hasattr(transformer, "_repeated_blocks")
+  assert _qguard_snapshot(transformer) == before
+  assert not (tmp_path / "quant_plan_report.json").exists()
+
+
+def test_qguard_cli_preflight_covers_secondary_transformer(parser, allow_native, monkeypatch):
+  from cache_dit.cli import quantize as cli_quantize_mod
+
+  backend_calls = []
+  monkeypatch.setattr(cli_quantize_mod,
+                      "quantize",
+                      lambda module, quantize_config=None: backend_calls.append(module) or module)
+  primary = _QGuardToyTransformer()
+  secondary = _qguard_mark_diffusers_quantized(_QGuardToyTransformer(), method="torchao")
+  before_primary = _qguard_snapshot(primary)
+  before_secondary = _qguard_snapshot(secondary)
+  args = _cli_args(parser, "float8_per_row,backend=cache_dit")
+  pipe = type("_Holder", (), {"transformer": primary, "transformer_2": secondary})()
+  with pytest.raises(ValueError) as excinfo:
+    cli_quantize_mod.maybe_quantize_transformer(args, pipe)
+  message = str(excinfo.value)
+  assert "Cannot online-quantize component 'transformer_2'" in message
+  assert backend_calls == []
+  assert pipe.transformer is primary
+  assert _qguard_snapshot(primary) == before_primary
+  assert _qguard_snapshot(secondary) == before_secondary
+
+
+def test_qguard_cli_bitsandbytes_early_return_is_not_blocked(parser, monkeypatch):
+  from cache_dit.cli import quantize as cli_quantize_mod
+
+  backend_calls = []
+  monkeypatch.setattr(cli_quantize_mod,
+                      "quantize",
+                      lambda module, quantize_config=None: backend_calls.append(module) or module)
+  transformer = _qguard_mark_diffusers_quantized(_QGuardToyTransformer(), method="bitsandbytes")
+  before = _qguard_snapshot(transformer)
+  args = _cli_args(parser, "quant_type=bitsandbytes_4bit")
+  pipe = type("_Holder", (), {"transformer": transformer})()
+  returned = cli_quantize_mod.maybe_quantize_transformer(args, pipe)
+  assert returned is pipe
+  assert pipe.transformer is transformer
+  assert backend_calls == []
+  assert _qguard_snapshot(transformer) == before
+
+
+def test_qguard_cli_transformer_quantize_allows_quantized_text_encoder(
+    parser, allow_native, monkeypatch):
+  from cache_dit.cli import quantize as cli_quantize_mod
+
+  backend_calls = []
+  monkeypatch.setattr(cli_quantize_mod,
+                      "quantize",
+                      lambda module, quantize_config=None: backend_calls.append(module) or module)
+  transformer = _QGuardToyTransformer()
+  text_encoder = _qguard_mark_diffusers_quantized(_QGuardToyTransformer(), method="torchao")
+  pipe = type("_Holder", (), {"transformer": transformer, "text_encoder": text_encoder})()
+  args = _cli_args(parser, "float8_per_row,backend=cache_dit")
+  cli_quantize_mod.maybe_quantize_transformer(args, pipe)
+  assert backend_calls == [transformer]
+  assert text_encoder.is_quantized is True
+
+
+def test_qguard_cli_text_encoder_only_respects_component_scope(parser, allow_native, monkeypatch):
+  from cache_dit.cli import quantize as cli_quantize_mod
+
+  te_calls = []
+  monkeypatch.setattr(cli_quantize_mod, "quantize_text_encoder",
+                      lambda pipe, config: te_calls.append(pipe) or pipe)
+  args = _cli_args(parser, "text_encoder=float8_weight_only")
+  assert args.quantize is False
+  quantized_transformer = _qguard_mark_diffusers_quantized(_QGuardToyTransformer(),
+                                                           method="torchao")
+  clean_encoder = _QGuardToyTransformer()
+  pipe = type("_Holder", (), {
+    "transformer": quantized_transformer,
+    "text_encoder": clean_encoder
+  })()
+  returned = cli_quantize_mod.maybe_quantize_text_encoder(args, pipe)
+  assert returned is pipe
+  assert te_calls == [pipe]
+
+  quantized_encoder = _qguard_mark_diffusers_quantized(_QGuardToyTransformer(), method="torchao")
+  before_encoder = _qguard_snapshot(quantized_encoder)
+  pipe2 = type("_Holder", (), {
+    "transformer": _QGuardToyTransformer(),
+    "text_encoder": quantized_encoder
+  })()
+  with pytest.raises(ValueError) as excinfo:
+    cli_quantize_mod.maybe_quantize_text_encoder(args, pipe2)
+  message = str(excinfo.value)
+  assert "Cannot online-quantize component 'text_encoder'" in message
+  assert "quantization_method='torchao'" in message
+  assert te_calls == [pipe]
+  assert pipe2.text_encoder is quantized_encoder
+  assert _qguard_snapshot(quantized_encoder) == before_encoder
+
+
+def test_qguard_cli_joint_preflight_covers_text_encoder_before_transformer(
+    parser, allow_native, monkeypatch):
+  from cache_dit.cli import quantize as cli_quantize_mod
+
+  transformer_calls = []
+  encoder_calls = []
+  monkeypatch.setattr(
+    cli_quantize_mod,
+    "quantize",
+    lambda module, quantize_config=None: transformer_calls.append(module) or module)
+  monkeypatch.setattr(cli_quantize_mod, "quantize_text_encoder",
+                      lambda pipe, config: encoder_calls.append(pipe) or pipe)
+  transformer = _QGuardToyTransformer()
+  text_encoder = _qguard_mark_diffusers_quantized(_QGuardToyTransformer(), method="torchao")
+  before_transformer = _qguard_snapshot(transformer)
+  before_encoder = _qguard_snapshot(text_encoder)
+  args = _cli_args(parser, "float8_per_row,backend=cache_dit,text_encoder=true")
+  pipe = type("_Holder", (), {"transformer": transformer, "text_encoder": text_encoder})()
+  with pytest.raises(ValueError) as excinfo:
+    cli_quantize_mod.maybe_quantize_transformer(args, pipe)
+  message = str(excinfo.value)
+  assert "Cannot online-quantize component 'text_encoder'" in message
+  assert transformer_calls == []
+  assert encoder_calls == []
+  assert _qguard_snapshot(transformer) == before_transformer
+  assert _qguard_snapshot(text_encoder) == before_encoder
+
+
+def test_qguard_prepare_cli_quantize_config_preflights_before_declaring_blocks(
+    parser, allow_native, monkeypatch, tmp_path):
+  from cache_dit import BlockAdapter
+  from cache_dit.cli.quantize import prepare_cli_transformer_quantize_config
+
+  transformer = _qguard_mark_diffusers_quantized(PRXTransformer2DModel(), method="torchao")
+  before = _qguard_snapshot(transformer)
+  adapter = BlockAdapter(transformer=[transformer])
+  args = _qguard_cli_args(parser, "--quantize-config", "float8_per_row,backend=cache_dit",
+                          "--explain-quant-plan", "--save-path", str(tmp_path / "planner.png"))
+  with pytest.raises(ValueError) as excinfo:
+    prepare_cli_transformer_quantize_config(args, adapter)
+  message = str(excinfo.value)
+  assert "Cannot online-quantize component 'transformer'" in message
+  assert "quantization_method='torchao'" in message
+  assert not hasattr(transformer, "_repeated_blocks")
+  assert adapter.transformer == [transformer]
+  assert _qguard_snapshot(transformer) == before
+  assert not (tmp_path / "quant_plan_report.json").exists()
+
+
+def test_qguard_enable_cache_quantize_config_preflights_before_cache_hooks(
+    allow_native, monkeypatch):
+  from types import SimpleNamespace
+
+  import cache_dit
+  from cache_dit import DBCacheConfig, QuantizeConfig
+  from cache_dit.caching import cache_interface
+
+  backend_calls = []
+  apply_calls = []
+  monkeypatch.setattr(cache_interface,
+                      "quantize",
+                      lambda module, quantize_config=None: backend_calls.append(module) or module)
+  monkeypatch.setattr(
+    cache_interface, "CachedAdapter",
+    SimpleNamespace(apply=staticmethod(lambda pipe, **kwargs: apply_calls.append(pipe) or pipe)))
+  transformer = _qguard_mark_diffusers_quantized(_QGuardToyTransformer(), method="torchao")
+  before = _qguard_snapshot(transformer)
+  pipe = _qguard_pipe({"transformer": transformer})
+  config = QuantizeConfig(quant_type="float8_per_row", backend="cache_dit")
+  with pytest.raises(ValueError) as excinfo:
+    cache_dit.enable_cache(pipe, cache_config=DBCacheConfig(), quantize_config=config)
+  message = str(excinfo.value)
+  assert "Cannot online-quantize component 'transformer'" in message
+  assert "quantization_method='torchao'" in message
+  assert "hf_quantizer=_QGuardFakeDiffusersQuantizer" in message
+  assert backend_calls == []
+  assert apply_calls == []
+  assert pipe.transformer is transformer
+  assert _qguard_snapshot(transformer) == before
+  assert not hasattr(transformer, "_context_manager")
+
+
+def test_qguard_enable_cache_components_scope_respects_component_selection(
+    allow_native, monkeypatch):
+  from types import SimpleNamespace
+
+  import cache_dit
+  from cache_dit import QuantizeConfig
+  from cache_dit.caching import cache_interface
+
+  backend_calls = []
+  apply_calls = []
+  monkeypatch.setattr(cache_interface,
+                      "quantize",
+                      lambda module, quantize_config=None: backend_calls.append(module) or module)
+  monkeypatch.setattr(
+    cache_interface, "CachedAdapter",
+    SimpleNamespace(apply=staticmethod(lambda pipe, **kwargs: apply_calls.append(pipe) or pipe)))
+  quantized_transformer = _qguard_mark_diffusers_quantized(_QGuardToyTransformer(),
+                                                           method="torchao")
+  clean_encoder = _QGuardToyTransformer()
+  pipe = _qguard_pipe({"transformer": quantized_transformer, "text_encoder": clean_encoder})
+  config = QuantizeConfig(quant_type="float8_per_row", components_to_quantize=["text_encoder"])
+  cache_dit.enable_cache(pipe, quantize_config=config)
+  assert backend_calls == [clean_encoder]
+  assert apply_calls == []
+
+  blocked_pipe = _qguard_pipe({
+    "transformer":
+    _QGuardToyTransformer(),
+    "text_encoder":
+    _qguard_mark_diffusers_quantized(_QGuardToyTransformer(), method="comfy", with_quantizer=False),
+  })
+  blocked_config = QuantizeConfig(quant_type="float8_per_row",
+                                  components_to_quantize=["text_encoder"])
+  backend_calls.clear()
+  with pytest.raises(ValueError) as excinfo:
+    cache_dit.enable_cache(blocked_pipe, quantize_config=blocked_config)
+  message = str(excinfo.value)
+  assert "Cannot online-quantize component 'text_encoder'" in message
+  assert "quantization_method='comfy'" in message
+  assert backend_calls == []
+
+
+def test_qguard_enable_cache_without_quantize_allows_diffusers_quantized_model(monkeypatch):
+  from types import SimpleNamespace
+
+  import cache_dit
+  from cache_dit import DBCacheConfig
+  from cache_dit.caching import cache_interface
+
+  apply_calls = []
+  monkeypatch.setattr(
+    cache_interface, "CachedAdapter",
+    SimpleNamespace(apply=staticmethod(lambda pipe, **kwargs: apply_calls.append(pipe) or pipe)))
+  transformer = _qguard_mark_diffusers_quantized(_QGuardToyTransformer(), method="torchao")
+  pipe = _qguard_pipe({"transformer": transformer})
+  returned = cache_dit.enable_cache(pipe, cache_config=DBCacheConfig())
+  assert returned is pipe
+  assert apply_calls == [pipe]
+  assert transformer.is_quantized is True
+  assert transformer.quantization_method == "torchao"
+
+
+def test_qguard_diffusers_marker_contract_probe():
+  import ast
+  import inspect
+  import textwrap
+
+  from diffusers.quantizers.base import DiffusersQuantizer
+  from diffusers.quantizers.comfy.comfy_quantizer import COMFY_FORMATS
+  from diffusers.quantizers.quantization_config import QuantizationMethod
+
+  method_members = {member.value for member in QuantizationMethod}
+  expected_methods = {
+    "bitsandbytes",
+    "bfl",
+    "comfy",
+    "gguf",
+    "nunchaku_lite",
+    "torchao",
+    "quanto",
+    "modelopt",
+    "auto-round",
+    "sdnq",
+    "entropack",
+  }
+  missing_methods = expected_methods - method_members
+  assert not missing_methods, (
+    f"diffusers QuantizationMethod lost members {sorted(missing_methods)}; "
+    "review cache_dit.quantization.diffusers_guard against the new diffusers contract.")
+
+  expected_comfy_formats = {
+    "float8_e4m3fn",
+    "float8_e5m2",
+    "int8_tensorwise",
+    "nvfp4",
+    "mxfp8",
+    "awq_w4a16",
+    "svdquant_w4a4",
+    "convrot_w4a4",
+  }
+  missing_formats = expected_comfy_formats - set(COMFY_FORMATS)
+  assert not missing_formats, (f"diffusers COMFY_FORMATS lost {sorted(missing_formats)}; "
+                               "update the cache-dit diffusers quantization compatibility probe.")
+
+  def _attribute_ops(func):
+    tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
+    assigned, deleted = set(), set()
+    for node in ast.walk(tree):
+      if isinstance(node, ast.Assign):
+        for target in node.targets:
+          while isinstance(target, ast.Attribute):
+            assigned.add(target.attr)
+            target = target.value
+      elif isinstance(node, ast.AnnAssign):
+        target = node.target
+        while isinstance(target, ast.Attribute):
+          assigned.add(target.attr)
+          target = target.value
+      elif isinstance(node, ast.Delete):
+        for target in node.targets:
+          while isinstance(target, ast.Attribute):
+            deleted.add(target.attr)
+            target = target.value
+    return assigned, deleted
+
+  preprocess_assigned, _ = _attribute_ops(DiffusersQuantizer.preprocess_model)
+  assert {"is_quantized", "quantization_method"} <= preprocess_assigned, (
+    "diffusers preprocess_model no longer sets is_quantized/quantization_method; "
+    "review cache_dit.quantization.diffusers_guard detection.")
+  dequant_assigned, dequant_deleted = _attribute_ops(DiffusersQuantizer.dequantize)
+  assert "hf_quantizer" in dequant_deleted, (
+    "diffusers dequantize no longer deletes hf_quantizer; "
+    "review cache_dit.quantization.diffusers_guard detection.")
+  assert "is_quantized" in dequant_assigned, (
+    "diffusers dequantize no longer clears is_quantized; "
+    "review cache_dit.quantization.diffusers_guard detection.")

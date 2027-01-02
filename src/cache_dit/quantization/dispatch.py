@@ -40,6 +40,11 @@ def quantize(
                      "quantize_config is specified, please use QuantizeConfig to "
                      "specify quantization configurations.")
 
+  # Reject components diffusers already quantized before any module or TP state is touched.
+  from .diffusers_guard import assert_not_diffusers_quantized
+
+  assert_not_diffusers_quantized(module)
+
   # Detach active TP overlap before quantization replaces layers, then rebind every original owner.
   # Every TP rank has to call quantize() in the same order once a session is attached, because
   # detaching and rebinding are group collectives.
