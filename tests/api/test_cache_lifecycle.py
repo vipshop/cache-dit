@@ -1664,13 +1664,24 @@ def test_persistent_num_steps_refreshes_before_request_boundary(mode):
     name = t._context_names[0]
     x = torch.ones(1, 4)
     ids, ordinal = {}, {}
+    # Keep every context received in this loop strongly referenced until the
+    # assertions finish: otherwise CPython may free an old context and reuse
+    # its address for the next epoch, making `id(ctx)` collide across epochs.
+    contexts, epoch_first_ctxs = [], []
     for req in range(3):
-      for _ in range(4):
+      for step in range(4):
         with torch.no_grad():
           t(hidden_states=(x * (1.0 + req)).clone())
         ctx = manager.get_context(name)
+        contexts.append(ctx)
+        if step == 0:
+          assert all(ctx is not prev for prev in epoch_first_ctxs)
+          epoch_first_ctxs.append(ctx)
+        else:
+          assert ctx is epoch_first_ctxs[-1]
         ordinal.setdefault(id(ctx), len(ordinal) + 1)
         ids.setdefault(ordinal[id(ctx)], []).append(ctx.get_current_step())
+    assert len(epoch_first_ctxs) == 3
     flat_ids = [k for k, vals in ids.items() for _ in vals]
     assert flat_ids == [1] * 4 + [2] * 4 + [3] * 4
     for vals in ids.values():
