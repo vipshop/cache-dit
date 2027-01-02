@@ -493,7 +493,7 @@ ATTN_PARAM_SPECS: Dict[str, Dict[str, Caster]] = {
     "sink_tokens": int,
   },
   "deco": {
-    "pv_format": _one_of(("fp8", "nvfp4")),
+    "pv_format": _one_of(("fp8", )),
     "rank": int,
   },
   "ffpa": dict(_FFPA_HYBRID_KEYS),

@@ -220,11 +220,15 @@ def test_deco_config_validates_pv_format_and_rank(monkeypatch):
   from cache_dit.attention.backends import deco
 
   monkeypatch.setattr(deco, "_DECO_CONFIG", {"pv_format": "fp8", "rank": 32})
-  deco.set_deco_config(pv_format="nvfp4", rank=32)
-  assert deco.get_deco_config() == {"pv_format": "nvfp4", "rank": 32}
+  deco.set_deco_config(pv_format="fp8", rank=32)
+  assert deco.get_deco_config() == {"pv_format": "fp8", "rank": 32}
   deco.set_deco_config()
   assert deco.get_deco_config() == {"pv_format": "fp8", "rank": 32}
-  with pytest.raises(ValueError, match="pv_format"):
+  with pytest.raises(ValueError, match="must be one of") as rejected:
+    deco.set_deco_config(pv_format="nvfp4")
+  assert "not exposed" in str(rejected.value)
+  assert deco.get_deco_config() == {"pv_format": "fp8", "rank": 32}
+  with pytest.raises(ValueError, match="must be one of"):
     deco.set_deco_config(pv_format="fp16")
   for rank in (0, -1, True, "32"):
     with pytest.raises(ValueError, match="positive integer"):

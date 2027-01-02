@@ -1,4 +1,4 @@
-"""Explicit opt-in DeCo-Attention backend (compensated NVFP4 QK, FP8/NVFP4 PV).
+"""Explicit opt-in DeCo-Attention backend (compensated NVFP4 QK, FP8 PV).
 
 The kernels come from FlashInfer ``>=0.7.8`` (``flashinfer.deco.deco_attention``, CuTe DSL on
 sm_120) and are imported lazily, so importing cache-dit never requires the optional package.
@@ -27,7 +27,7 @@ logger = init_logger(__name__)
 
 _DECO_MIN_FLASHINFER = "0.7.8"
 _DECO_MIN_CUTLASS_DSL = "4.8.0"
-_DECO_PV_FORMATS = ("fp8", "nvfp4")
+_DECO_PV_FORMATS = ("fp8", )
 _DECO_DEFAULT_PV_FORMAT = "fp8"
 _DECO_DEFAULT_RANK = 32
 _DECO_HEAD_DIM = 128
@@ -98,12 +98,16 @@ def set_deco_config(
   The GPU-dependent membership of `rank` in the offered compensation ranks is checked on the
   first call, once ``flashinfer.deco`` is loaded for an actual device.
 
-  :param pv_format: PV precision, one of ``fp8`` or ``nvfp4``.
+  :param pv_format: PV precision; only ``fp8`` is exposed. The ``nvfp4`` PV mode is rejected
+    because it did not pass the multi-prompt structural quality validation.
   :param rank: Compensation rank; only the ranks offered by the current GPU run.
   """
   if pv_format not in _DECO_PV_FORMATS:
-    raise ValueError(
-      f"DeCo attention `pv_format` must be one of {list(_DECO_PV_FORMATS)}, got {pv_format!r}.")
+    message = f"DeCo attention `pv_format` must be one of {list(_DECO_PV_FORMATS)}, got {pv_format!r}."
+    if pv_format == "nvfp4":
+      message += (" The NVFP4 PV mode is not exposed: it did not pass the multi-prompt structural "
+                  "quality validation.")
+    raise ValueError(message)
   if isinstance(rank, bool) or not isinstance(rank, int) or rank <= 0:
     raise ValueError(f"DeCo attention `rank` must be a positive integer, got {rank!r}.")
   _DECO_CONFIG.update(pv_format=str(pv_format), rank=int(rank))

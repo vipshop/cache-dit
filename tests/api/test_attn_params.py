@@ -189,16 +189,16 @@ def test_deco_config_is_applied_through_attn_params(monkeypatch) -> None:
   from cache_dit.attention.backends import deco
 
   monkeypatch.setattr(deco, "_DECO_CONFIG", {"pv_format": "fp8", "rank": 32})
-  args = resolve(["--attn-params", "type=deco,pv_format=nvfp4,rank=32"])
+  args = resolve(["--attn-params", "type=deco,pv_format=fp8,rank=32"])
   assert args.attn == "deco"
-  assert args.attn_fields == {"pv_format": "nvfp4", "rank": 32}
-  assert deco.get_deco_config() == {"pv_format": "nvfp4", "rank": 32}
+  assert args.attn_fields == {"pv_format": "fp8", "rank": 32}
+  assert deco.get_deco_config() == {"pv_format": "fp8", "rank": 32}
 
 
 def test_deco_config_defaults_apply_when_type_is_given_alone(monkeypatch) -> None:
   from cache_dit.attention.backends import deco
 
-  monkeypatch.setattr(deco, "_DECO_CONFIG", {"pv_format": "nvfp4", "rank": 48})
+  monkeypatch.setattr(deco, "_DECO_CONFIG", {"pv_format": "fp8", "rank": 48})
   args = resolve(["--attn-params", "type=deco"])
   assert (args.attn, args.attn_fields) == ("deco", {})
   assert deco.get_deco_config() == {"pv_format": "fp8", "rank": 32}
@@ -207,6 +207,7 @@ def test_deco_config_defaults_apply_when_type_is_given_alone(monkeypatch) -> Non
 @pytest.mark.parametrize(
   "text, message",
   [
+    ("type=deco,pv_format=nvfp4", "Invalid --attn-config 'pv_format=nvfp4'"),
     ("type=deco,pv_format=fp16", "Invalid --attn-config 'pv_format=fp16'"),
     ("type=deco,rank=abc", "Invalid --attn-config 'rank=abc'"),
     ("type=deco,rank=0", "must be a positive integer"),
