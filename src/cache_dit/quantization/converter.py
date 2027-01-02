@@ -136,7 +136,9 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     action="store_true",
     default=False,
     help="Convert in place with bounded memory by streaming rank-local weight slices through "
-    "native FP8/NVFP4 quantization into multiple sharded safetensors files.",
+    "native FP8/NVFP4 quantization into multiple sharded safetensors files. The primary text "
+    "encoder can be quantized as one atomic component when its quant_type is in the streaming "
+    "text-encoder whitelist.",
   )
   parser.add_argument(
     "--allow-non-persistent-buffers",
@@ -342,6 +344,43 @@ def _gate_streaming_sidecar_transformer_count(args: argparse.Namespace,
                  f"declares {entries or 'no transformer components'}.")
 
 
+def _validate_streaming_text_encoder(args: argparse.Namespace,
+                                     parser: argparse.ArgumentParser) -> None:
+  """Gate text-encoder quantization under ``--streaming`` against the atomic whitelist.
+
+  :param args: Parsed conversion arguments with resolved quantization options.
+  :param parser: Converter argument parser used for the user-facing error.
+  """
+
+  text_type = args.quantize_fields.get("text_encoder")
+  if text_type is None:
+    return
+  if not args.quantize:
+    parser.error("--streaming requires a transformer quant_type; text-encoder-only "
+                 "quantization is not a streaming conversion (run without --streaming).")
+  if args.tp_size > 1:
+    parser.error("--streaming text-encoder quantization supports a single-rank conversion "
+                 "only; drop --parallel-config or the text encoder.")
+  if args.quantize_fields.get("precision_plan") is not None:
+    parser.error("--streaming text-encoder quantization uses one uniform quant_type; drop "
+                 "precision_plan or the text encoder.")
+  from .streaming.support import STREAMING_TEXT_ENCODER_QUANT_TYPES
+  from .streaming.support import streaming_text_encoder_supported
+  from .streaming.text_encoder import text_encoder_quantize_config
+
+  if text_type not in STREAMING_TEXT_ENCODER_QUANT_TYPES:
+    parser.error(f"--streaming text-encoder quantization supports quant_type in "
+                 f"{sorted(STREAMING_TEXT_ENCODER_QUANT_TYPES)} with backend=cache_dit; got "
+                 f"quant_type={text_type!r}.")
+  try:
+    config = text_encoder_quantize_config(args, text_type)
+  except (TypeError, ValueError) as exc:
+    parser.error(f"--streaming text-encoder quantization configuration is invalid: {exc}")
+  supported, reason = streaming_text_encoder_supported(config)
+  if not supported:
+    parser.error(f"--streaming text-encoder quantization rejected {text_type!r}: {reason}")
+
+
 def _resolve_streaming_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
   """Validate streaming flags and resolve the output shard budget."""
 
@@ -366,9 +405,7 @@ def _resolve_streaming_args(args: argparse.Namespace, parser: argparse.ArgumentP
     args.streaming_output_shard_size = parse_byte_size("4GiB")
   if args.workflow is not None:
     parser.error("--streaming does not support --workflow or ModularPipeline sources.")
-  if args.quantize_fields.get("text_encoder") is not None:
-    parser.error("--streaming converts transformer components only; text_encoder quantization "
-                 "is not supported.")
+  _validate_streaming_text_encoder(args, parser)
   if args.quantize_fields.get("fp8_fused_mlp") or args.quantize_fields.get("fp4_fused_mlp"):
     parser.error("--streaming does not support fused MLP post-passes.")
   if args.quantize_fields.get("observer") is not None:
