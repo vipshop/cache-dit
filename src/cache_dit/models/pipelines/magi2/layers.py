@@ -939,7 +939,6 @@ def varlen_attention_with_sink(
       cu_seqlens_k.to(device=q.device, dtype=torch.int32),
       max_seqlen_q,
       max_seqlen_k,
-      dropout_p=0.0,
       causal=False,
       softcap=float(softcap) if softcap and softcap > 0 else 0.0,
       return_attn_probs=True,
