@@ -577,25 +577,45 @@ class QuantizeAOContext:
     return self
 
   def _prepare_extra_layers_info(self):
+    from ..torchao_tp_fallback import (TP_ROWWISE_EXTRA_EXCLUDED_ATTR, TP_ROWWISE_FALLBACK_ATTR,
+                                       build_tp_rowwise_guard_report)
     exclude_layers = copy.deepcopy(self.exclude_layers)
     fallback_layers = copy.deepcopy(self.fallback_layers)
     rowwise_layers = copy.deepcopy(self.rowwise_layers)
+    guard_disabled = bool(ENV.CACHE_DIT_DISABLE_EXCLUDE_FOR_QUANTIZE_AFTER_TP)
+    applied_rowwise = ()
     if (self.module_ref is not None
         and (self.is_float8_per_row() or self.precision_plan is not None)
         and not getattr(self.module_ref, "_cache_dit_requantize_shards", False)
         and _has_legacy_dtensor_linear(self.module_ref)):
-      if not ENV.CACHE_DIT_DISABLE_EXCLUDE_FOR_QUANTIZE_AFTER_TP:
+      if not guard_disabled:
         rowwise_layers = getattr(self.module_ref, "_rowwise_layers", [])
         if rowwise_layers:
+          applied_rowwise = rowwise_layers
           if self.per_tensor_fallback:
             fallback_layers = fallback_layers + rowwise_layers
             logger.debug(f"Add fallback layers: {rowwise_layers}.")
           else:
             exclude_layers = exclude_layers + rowwise_layers
             logger.debug(f"Add exclude layers: {rowwise_layers}.")
+    report = build_tp_rowwise_guard_report(
+      rowwise_layers=applied_rowwise,
+      fallback_layers_before=self.fallback_layers,
+      exclude_layers_before=self.exclude_layers,
+      per_tensor_fallback=self.per_tensor_fallback,
+      guard_disabled=guard_disabled,
+    )
     self.rowwise_layers = copy.deepcopy(rowwise_layers)
     self.exclude_layers = copy.deepcopy(exclude_layers)
     self.fallback_layers = copy.deepcopy(fallback_layers)
+    if self.module_ref is not None:
+      for attr in (TP_ROWWISE_FALLBACK_ATTR, TP_ROWWISE_EXTRA_EXCLUDED_ATTR):
+        if hasattr(self.module_ref, attr):
+          delattr(self.module_ref, attr)
+      if report.metadata_attr is not None:
+        setattr(self.module_ref, report.metadata_attr, report.added_layers)
+    if report.warning_message is not None:
+      logger.warning(report.warning_message)
 
   def is_int8(self) -> bool:
     return "int8" in self.quant_type

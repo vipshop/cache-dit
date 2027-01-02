@@ -553,3 +553,151 @@ def _mock_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _mock_quant_backend_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
   _mock_platform_support(monkeypatch)
+
+
+def _load_tp_fallback_helper():
+  import cache_dit.quantization.torchao_tp_fallback as helper
+
+  return helper
+
+
+def test_tp_rowwise_additions_skips_layers_already_in_target() -> None:
+  helper = _load_tp_fallback_helper()
+  assert helper.compute_tp_rowwise_additions(["a", "b", "c"], ["b"]) == ("a", "c")
+  assert helper.compute_tp_rowwise_additions(["a", "b", "a", "c"], []) == ("a", "b", "c")
+  assert helper.compute_tp_rowwise_additions(["a", "b"], ["a", "b"]) == ()
+  assert helper.compute_tp_rowwise_additions([], ["a"]) == ()
+
+
+def test_tp_rowwise_fallback_report_extracts_only_new_layers() -> None:
+  helper = _load_tp_fallback_helper()
+  report = helper.build_tp_rowwise_guard_report(
+    rowwise_layers=["r1", "r2", "r3"],
+    fallback_layers_before=["user_fb"],
+    exclude_layers_before=["user_ex"],
+    per_tensor_fallback=True,
+  )
+  assert report.target_kind == "fallback"
+  assert report.added_layers == ("r1", "r2", "r3")
+  assert report.metadata_attr == "_torchao_tp_rowwise_fallback_layers"
+  message = report.warning_message
+  assert message is not None and "\n" not in message
+  assert "3 rowwise layer(s)" in message
+  assert "per_tensor_fallback=True" in message
+  assert "r1, r2, r3" in message
+  assert "per_tensor_fallback=False" in message
+  assert "CACHE_DIT_DISABLE_EXCLUDE_FOR_QUANTIZE_AFTER_TP=1" in message
+  assert "user_fb" not in message and "user_ex" not in message
+
+
+def test_tp_rowwise_exclude_report_extracts_only_new_layers() -> None:
+  helper = _load_tp_fallback_helper()
+  report = helper.build_tp_rowwise_guard_report(
+    rowwise_layers=["user_ex", "r1", "r2"],
+    fallback_layers_before=[],
+    exclude_layers_before=["user_ex"],
+    per_tensor_fallback=False,
+  )
+  assert report.target_kind == "exclude"
+  assert report.added_layers == ("r1", "r2")
+  assert report.metadata_attr == "_torchao_tp_rowwise_extra_excluded_layers"
+  message = report.warning_message
+  assert message is not None
+  assert "2 rowwise layer(s)" in message
+  assert "exclude_layers" in message and "BF16" in message
+  assert "per_tensor_fallback=False" in message
+  assert "per_tensor_fallback=True" in message
+  assert "CACHE_DIT_DISABLE_EXCLUDE_FOR_QUANTIZE_AFTER_TP=1" in message
+  assert "user_ex" not in message
+
+
+def test_tp_rowwise_report_warns_only_when_new_layers_added() -> None:
+  helper = _load_tp_fallback_helper()
+  no_new = helper.build_tp_rowwise_guard_report(
+    rowwise_layers=["r1", "r2"],
+    fallback_layers_before=["user_fb"],
+    exclude_layers_before=["r1", "r2"],
+    per_tensor_fallback=False,
+  )
+  assert no_new.target_kind == "exclude"
+  assert no_new.added_layers == ()
+  assert no_new.warning_message is None
+  assert no_new.metadata_attr is None
+  empty = helper.build_tp_rowwise_guard_report(rowwise_layers=[],
+                                               fallback_layers_before=[],
+                                               exclude_layers_before=[],
+                                               per_tensor_fallback=True)
+  assert empty.target_kind == ""
+  assert empty.added_layers == ()
+  assert empty.warning_message is None and empty.metadata_attr is None
+  disabled = helper.build_tp_rowwise_guard_report(rowwise_layers=["r1"],
+                                                  fallback_layers_before=[],
+                                                  exclude_layers_before=[],
+                                                  per_tensor_fallback=True,
+                                                  guard_disabled=True)
+  assert disabled.target_kind == ""
+  assert disabled.added_layers == ()
+  assert disabled.warning_message is None and disabled.metadata_attr is None
+
+
+def test_tp_rowwise_warning_lists_first_five_examples_in_order() -> None:
+  helper = _load_tp_fallback_helper()
+  report = helper.build_tp_rowwise_guard_report(
+    rowwise_layers=["r1", "r2", "r3", "r4", "r5", "r6", "r7"],
+    fallback_layers_before=[],
+    exclude_layers_before=[],
+    per_tensor_fallback=True,
+  )
+  message = report.warning_message
+  assert message is not None
+  assert "7 rowwise layer(s)" in message
+  assert "r1, r2, r3, r4, r5, ... (+2 more)" in message
+  assert "r6" not in message and "r7" not in message
+
+
+def test_tp_rowwise_warning_text_mentions_env_and_switch() -> None:
+  helper = _load_tp_fallback_helper()
+  fallback_msg = helper.format_tp_rowwise_guard_warning(["a"], per_tensor_fallback=True)
+  exclude_msg = helper.format_tp_rowwise_guard_warning(["a"], per_tensor_fallback=False)
+  for msg in (fallback_msg, exclude_msg):
+    assert "\n" not in msg
+    assert helper.TP_ROWWISE_GUARD_DISABLE_ENV in msg
+    assert "CACHE_DIT_DISABLE_EXCLUDE_FOR_QUANTIZE_AFTER_TP=1" in msg
+    assert "1 rowwise layer(s)" in msg
+  assert "float8_per_tensor" in fallback_msg
+  assert "fallback_layers" in fallback_msg
+  assert "Set per_tensor_fallback=False" in fallback_msg
+  assert "float8_per_tensor" in exclude_msg
+  assert "exclude_layers" in exclude_msg
+  assert "Set per_tensor_fallback=True" in exclude_msg
+
+
+def test_tp_rowwise_report_preserves_append_target_selection() -> None:
+  helper = _load_tp_fallback_helper()
+  fallback = helper.build_tp_rowwise_guard_report(
+    rowwise_layers=["shared", "new_row"],
+    fallback_layers_before=["shared"],
+    exclude_layers_before=["shared", "new_row"],
+    per_tensor_fallback=True,
+  )
+  assert fallback.target_kind == "fallback"
+  assert fallback.added_layers == ("new_row", )
+  assert fallback.metadata_attr == helper.TP_ROWWISE_FALLBACK_ATTR
+  exclude = helper.build_tp_rowwise_guard_report(
+    rowwise_layers=["shared", "new_row"],
+    fallback_layers_before=["shared", "new_row"],
+    exclude_layers_before=["shared"],
+    per_tensor_fallback=False,
+  )
+  assert exclude.target_kind == "exclude"
+  assert exclude.added_layers == ("new_row", )
+  assert exclude.metadata_attr == helper.TP_ROWWISE_EXTRA_EXCLUDED_ATTR
+
+
+def test_tp_rowwise_metadata_attr_names() -> None:
+  helper = _load_tp_fallback_helper()
+  assert helper.TP_ROWWISE_FALLBACK_ATTR == "_torchao_tp_rowwise_fallback_layers"
+  assert helper.TP_ROWWISE_EXTRA_EXCLUDED_ATTR == "_torchao_tp_rowwise_extra_excluded_layers"
+  assert helper.TP_ROWWISE_GUARD_DISABLE_ENV == "CACHE_DIT_DISABLE_EXCLUDE_FOR_QUANTIZE_AFTER_TP"
+  for attr in (helper.TP_ROWWISE_FALLBACK_ATTR, helper.TP_ROWWISE_EXTRA_EXCLUDED_ATTR):
+    assert attr.startswith("_")
