@@ -89,6 +89,8 @@ For the cache-dit FP8 backend, `fp8_gemm` uses the native CUTLASS collective by 
 
 `QuantizeConfig(backend=...)` defaults to `AUTO`. AUTO keeps the existing routing: `svdq*` uses the cache-dit SVDQuant path and every other type uses TorchAO. Passing `backend="cache_dit"` with `float8_per_row`, `float8_per_tensor`, `float8_per_block`, or `float8_weight_only` selects the native FP8 path; native NVFP4 selects `nvfp4` or `nvfp4_weight_only`. Unsupported combinations raise instead of silently falling back. The CLI equivalent is `--quantize-config backend=torchao|cache_dit`.
 
+An environment that cannot serve the requested backend/quant_type (for example a CPU-only host without the compiled `_C_ops` CUDA extension, a missing `torchao` package, or unavailable MXFP4 dtypes) raises `QuantizeBackendUnsupportedError` from `cache_dit.quantization.config`. The error subclasses both `ValueError` and `AssertionError`, so historical `except AssertionError` handlers keep working, and its message names the requested backend, the quant_type and the concrete cause. Because it is an explicit `raise`, `python -O` / `PYTHONOPTIMIZE=1` does not bypass the check. The `generate` and `serve` CLIs preflight the quantization config before loading model weights and exit with status 2 and a one-line readable error instead of a traceback.
+
 ```python
 import cache_dit
 from cache_dit import QuantizeConfig

@@ -5,7 +5,8 @@ import json
 import os
 
 from ...logger import init_logger
-from ..entrypoint import get_base_args, maybe_postprocess_args
+from ...quantization.config import QuantizeBackendUnsupportedError
+from ..entrypoint import get_base_args, maybe_postprocess_args, preflight_quantize_config
 from ..quantize import SvdqPtqCliQuantizationError
 from ..generate import add_selector_args, resolve_selector
 from ..ray_pipeline import close_ray_model_on_error, prepare_ray_model
@@ -103,8 +104,10 @@ def get_serve_args() -> argparse.Namespace:
   add_serve_args(parser)
   args = parser.parse_args()
   try:
-    return maybe_postprocess_args(resolve_selector(parser, args))
-  except SvdqPtqCliQuantizationError as exc:
+    args = maybe_postprocess_args(resolve_selector(parser, args))
+    preflight_quantize_config(args)
+    return args
+  except (SvdqPtqCliQuantizationError, QuantizeBackendUnsupportedError) as exc:
     parser.error(str(exc))
 
 

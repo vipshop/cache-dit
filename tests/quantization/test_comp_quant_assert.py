@@ -298,3 +298,223 @@ print("OPTIMIZE_OK", sys.flags.optimize, len(calls))
     )
     assert result.returncode == 0, (optimized, result.stdout, result.stderr)
     assert f"OPTIMIZE_OK {int(optimized)} 0" in result.stdout
+
+
+def test_unsupported_backend_error_is_dual_typed_and_calls_is_supported_once(monkeypatch) -> None:
+  from cache_dit.quantization.config import QuantizeBackendUnsupportedError
+
+  calls = []
+
+  def _fake_is_supported(cls, backend, quant_type=None, svdq_kwargs=None):
+    calls.append((backend, quant_type, svdq_kwargs))
+    return False
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(_fake_is_supported))
+  with pytest.raises(QuantizeBackendUnsupportedError) as excinfo:
+    QuantizeConfig(quant_type="float8_per_row", backend="cache_dit")
+  error = excinfo.value
+  assert isinstance(error, ValueError)
+  assert isinstance(error, AssertionError)
+  assert calls == [(QuantizeBackend.CACHE_DIT, "float8_per_row", None)]
+  message = str(error)
+  assert "Quantization backend QuantizeBackend.CACHE_DIT" in message
+  assert "not supported for quant_type" in message
+  assert "float8_per_row" in message
+  with pytest.raises(ValueError):
+    QuantizeConfig(quant_type="float8_per_row", backend="cache_dit")
+  with pytest.raises(AssertionError):
+    QuantizeConfig(quant_type="float8_per_row", backend="cache_dit")
+
+
+def test_unsupported_backend_message_reports_missing_cuda_extension(monkeypatch) -> None:
+  from cache_dit.quantization.config import QuantizeBackendUnsupportedError
+
+  monkeypatch.setattr("cache_dit.kernels.cuda_ext_is_available", lambda: False)
+  with pytest.raises(QuantizeBackendUnsupportedError) as excinfo:
+    QuantizeConfig(quant_type="float8_per_row", backend="cache_dit")
+  message = str(excinfo.value)
+  assert "Quantization backend QuantizeBackend.CACHE_DIT" in message
+  assert "not supported for quant_type" in message
+  assert "_C_ops" in message
+  assert "CUDA extension" in message
+
+
+def test_unsupported_backend_message_reports_missing_mxfp4_dtypes(monkeypatch) -> None:
+  import cache_dit.quantization.mxfp4 as mxfp4_module
+  from cache_dit.quantization.config import QuantizeBackendUnsupportedError
+
+  monkeypatch.setattr(mxfp4_module, "mxfp4_is_available", lambda: False)
+  with pytest.raises(QuantizeBackendUnsupportedError) as excinfo:
+    QuantizeConfig(quant_type="mxfp4_weight_only", backend="cache_dit")
+  message = str(excinfo.value)
+  assert "QuantizeBackend.CACHE_DIT" in message
+  assert "mxfp4_weight_only" in message
+  assert "MXFP4" in message
+
+
+def test_unsupported_backend_message_reports_missing_torchao(monkeypatch) -> None:
+  from cache_dit.quantization.config import QuantizeBackendUnsupportedError
+
+  monkeypatch.setitem(sys.modules, "torchao", None)
+  with pytest.raises(QuantizeBackendUnsupportedError) as excinfo:
+    QuantizeConfig(quant_type="float8_per_row", backend="torchao")
+  message = str(excinfo.value)
+  assert "QuantizeBackend.TORCHAO" in message
+  assert "float8_per_row" in message
+  assert "torchao" in message
+
+
+def test_mindiesd_backend_skips_platform_support_probe(monkeypatch) -> None:
+  calls = []
+
+  def _fake_is_supported(cls, *args, **kwargs):
+    calls.append((args, kwargs))
+    return True
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(_fake_is_supported))
+  config = QuantizeConfig(quant_type="w8a8_npu", backend="mindiesd")
+  assert config.backend == QuantizeBackend.MINDIESD
+  assert calls == []
+
+
+def test_auto_backend_resolution_is_unchanged(monkeypatch) -> None:
+  calls = []
+
+  def _fake_is_supported(cls, backend, quant_type=None, svdq_kwargs=None):
+    calls.append((backend, quant_type))
+    return True
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(_fake_is_supported))
+  for quant_type, expected in (
+    ("svdq_int4_r32_dq", QuantizeBackend.CACHE_DIT),
+    ("mxfp4_weight_only", QuantizeBackend.CACHE_DIT),
+    ("fp6_weight_only", QuantizeBackend.CACHE_DIT),
+    ("float8_per_row", QuantizeBackend.TORCHAO),
+    ("int8_per_row", QuantizeBackend.TORCHAO),
+  ):
+    calls.clear()
+    config = QuantizeConfig(quant_type=quant_type)
+    assert config.backend == expected, quant_type
+    assert calls == [(expected, quant_type)], (quant_type, calls)
+  calls.clear()
+  mindiesd = QuantizeConfig(quant_type="w8a8_npu")
+  assert mindiesd.backend == QuantizeBackend.MINDIESD
+  assert calls == []
+
+
+def test_platform_gate_is_explicit_raise_under_python_optimized(tmp_path) -> None:
+  script = """\
+import sys
+
+import cache_dit.kernels as kernels
+
+expected_optimize = __EXPECTED_OPTIMIZE__
+if sys.flags.optimize != expected_optimize:
+  raise SystemExit(f"optimize flag mismatch: {sys.flags.optimize} != {expected_optimize}")
+kernels.cuda_ext_is_available = lambda: False
+
+from cache_dit.quantization.config import QuantizeBackendUnsupportedError
+from cache_dit.quantization import QuantizeConfig
+
+try:
+  QuantizeConfig(quant_type="float8_per_row", backend="cache_dit")
+except QuantizeBackendUnsupportedError as error:
+  if not (isinstance(error, ValueError) and isinstance(error, AssertionError)):
+    raise SystemExit(f"unexpected exception types: {type(error).__mro__!r}")
+  message = str(error)
+  if ("not supported for quant_type" not in message or "float8_per_row" not in message
+      or "_C_ops" not in message):
+    raise SystemExit(f"unexpected message: {message!r}")
+  print("OPTIMIZE_OK", sys.flags.optimize)
+except BaseException as error:
+  raise SystemExit(f"unexpected exception: {type(error).__name__}: {error}")
+else:
+  raise SystemExit("platform gate was bypassed")
+"""
+  for optimized in (False, True):
+    args = [sys.executable]
+    if optimized:
+      args.append("-O")
+    args += ["-B", "-c", script.replace("__EXPECTED_OPTIMIZE__", str(int(optimized)))]
+    result = subprocess.run(args,
+                            cwd=str(tmp_path),
+                            env=_subprocess_env(),
+                            capture_output=True,
+                            text=True,
+                            timeout=180)
+    assert result.returncode == 0, (optimized, result.stdout, result.stderr)
+    assert f"OPTIMIZE_OK {int(optimized)}" in result.stdout
+
+
+def test_cli_preflight_reports_unsupported_backend_readably(tmp_path) -> None:
+  script = """\
+import runpy
+import sys
+
+import cache_dit.kernels as kernels
+
+expected_optimize = __EXPECTED_OPTIMIZE__
+if sys.flags.optimize != expected_optimize:
+  raise SystemExit(f"optimize flag mismatch: {sys.flags.optimize} != {expected_optimize}")
+kernels.cuda_ext_is_available = lambda: False
+
+sys.argv = [
+  "cache-dit-generate", "flux", "--quantize-config", "float8,cache_dit", "--save-path",
+  __SAVE_PATH__,
+]
+runpy.run_module("cache_dit.generate", run_name="__main__")
+"""
+  for optimized in (False, True):
+    save_path = tmp_path / ("cli_out.png" if not optimized else "cli_out_O.png")
+    args = [sys.executable]
+    if optimized:
+      args.append("-O")
+    script_text = script.replace("__EXPECTED_OPTIMIZE__",
+                                 str(int(optimized))).replace("__SAVE_PATH__", repr(str(save_path)))
+    args += ["-B", "-c", script_text]
+    result = subprocess.run(args,
+                            cwd=str(tmp_path),
+                            env=_subprocess_env(),
+                            capture_output=True,
+                            text=True,
+                            timeout=180)
+    assert result.returncode == 2, (optimized, result.returncode, result.stdout, result.stderr)
+    assert "Quantization backend" in result.stderr
+    assert "float8_per_row" in result.stderr
+    assert "not supported for quant_type" in result.stderr
+    assert "_C_ops" in result.stderr
+    assert "usage:" in result.stderr
+    assert "Traceback (most recent call last)" not in result.stderr
+    assert not save_path.exists()
+
+
+def test_serve_cli_preflight_reports_unsupported_backend_readably(monkeypatch, capsys) -> None:
+  from cache_dit.cli.serve import cli as serve_cli
+
+  monkeypatch.setattr("cache_dit.kernels.cuda_ext_is_available", lambda: False)
+  monkeypatch.setattr(sys, "argv",
+                      ["cache-dit-serve", "flux", "--quantize-config", "float8,cache_dit"])
+  with pytest.raises(SystemExit) as excinfo:
+    serve_cli.get_serve_args()
+  assert excinfo.value.code == 2
+  stderr = capsys.readouterr().err
+  assert "Quantization backend" in stderr
+  assert "float8_per_row" in stderr
+  assert "not supported for quant_type" in stderr
+  assert "_C_ops" in stderr
+  assert "usage:" in stderr
+  assert "Traceback (most recent call last)" not in stderr
+
+
+def test_cli_argument_parsing_without_quantize_is_unaffected(monkeypatch) -> None:
+  from cache_dit.cli import generate as cli_generate
+  from cache_dit.cli.serve import cli as serve_cli
+
+  monkeypatch.setattr(sys, "argv", ["cache-dit-generate", "flux"])
+  generate_args = cli_generate.get_model_args()
+  assert generate_args.model == "flux"
+  assert generate_args.quantize is False
+  monkeypatch.setattr(sys, "argv", ["cache-dit-serve", "flux"])
+  serve_args = serve_cli.get_serve_args()
+  assert serve_args.model == "flux"
+  assert serve_args.quantize is False

@@ -402,3 +402,44 @@ def maybe_postprocess_args(args: argparse.Namespace) -> argparse.Namespace:
     args.calibrator_fields = resolve_calibrator_params(args.calibrator, options)
 
   return args
+
+
+def preflight_quantize_config(args: argparse.Namespace) -> None:
+  """Validate the CLI quantization configs before any model weights are loaded.
+
+  ``generate`` and ``serve`` build their ``QuantizeConfig`` objects only after the
+  pipeline is loaded. Building the same configs during argument post-processing turns
+  an unsupported backend or quant_type (for example a CPU-only host without the
+  compiled CUDA extension) into a readable CLI error before weights are materialized.
+
+  :param args: Post-processed CLI arguments.
+  :raises QuantizeBackendUnsupportedError: If the requested quantization backend cannot
+      serve the requested quant_type on this host.
+  """
+
+  if getattr(args, "task", None) == "list":
+    return
+  from .quantize import (
+    _quantize_fields,
+    _text_encoder_exclude_layers,
+    _text_encoder_fp4_kwargs,
+    build_quantize_config,
+  )
+  from ..quantization.config import QuantizeConfig
+
+  quant_type = getattr(args, "quantize_type", None)
+  if getattr(args, "quantize", False) and quant_type not in ("bitsandbytes_4bit", "bnb_4bit"):
+    config = build_quantize_config(args)
+    QuantizeConfig.expand_configs(config)
+  text_type = _quantize_fields(args).get("text_encoder")
+  if text_type not in (None, "bitsandbytes_4bit", "bnb_4bit"):
+    config = build_quantize_config(
+      args,
+      quant_type=text_type,
+      svdq_kwargs=None,
+      fp8_fused_mlp=False,
+      fp4_fused_mlp=False,
+      fp4_kwargs=_text_encoder_fp4_kwargs(args, text_type),
+      exclude_layers=_text_encoder_exclude_layers(),
+    )
+    QuantizeConfig.expand_configs(config)
