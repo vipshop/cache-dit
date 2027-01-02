@@ -9,7 +9,6 @@ from .platform import (  # noqa: F401
   CudaPlatform,
   MusaPlatform,
   NPUPlatform,
-  get_flash_attention_varlen_func,
   is_cuda_alike_device,
 )
 
@@ -77,6 +76,5 @@ def __setattr__(name: str, value):
 __all__ = [
   "BasePlatform",
   "current_platform",
-  "get_flash_attention_varlen_func",
   "is_cuda_alike_device",
 ]

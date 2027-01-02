@@ -21,7 +21,7 @@ def test_musa_flash_attention_uses_mate_wrapper(monkeypatch):
   monkeypatch.setitem(sys.modules, "flash_attn_interface", module)
 
   assert platform.MusaPlatform.supports_flash_attention() is True
-  assert platform.get_flash_attention_varlen_func() is provider
+  assert platform.MusaPlatform.get_flash_attention_varlen_func() is provider
 
 
 def test_musa_extra_declares_provider_distributions():
@@ -33,10 +33,14 @@ def test_musa_extra_declares_provider_distributions():
 
 def test_musa_flash_attention_fails_closed_when_wrapper_is_missing(monkeypatch):
   _set_musa_version(monkeypatch)
-  monkeypatch.setattr(platform, "_musa_flash_attention_provider", lambda: None)
+  monkeypatch.setattr(
+    platform.MusaPlatform,
+    "get_flash_attention_varlen_func",
+    classmethod(lambda cls: None),
+  )
 
   assert platform.MusaPlatform.supports_flash_attention() is False
-  assert platform.get_flash_attention_varlen_func() is None
+  assert platform.MusaPlatform.get_flash_attention_varlen_func() is None
 
 
 def test_cuda_flash_attention_keeps_upstream_provider(monkeypatch):
@@ -47,7 +51,7 @@ def test_cuda_flash_attention_keeps_upstream_provider(monkeypatch):
   monkeypatch.setitem(sys.modules, "flash_attn", module)
 
   assert platform.CudaPlatform.supports_flash_attention() is True
-  assert platform.get_flash_attention_varlen_func() is provider
+  assert platform.CudaPlatform.get_flash_attention_varlen_func() is provider
 
 
 def test_magi2_accepts_mate_output_and_lse_tuple(monkeypatch):
@@ -62,10 +66,12 @@ def test_magi2_accepts_mate_output_and_lse_tuple(monkeypatch):
   monkeypatch.setattr(
     layers,
     "current_platform",
-    SimpleNamespace(supports_flash_attention=lambda: True),
+    SimpleNamespace(
+      supports_flash_attention=lambda: True,
+      get_flash_attention_varlen_func=lambda: provider,
+    ),
   )
   monkeypatch.setattr(layers, "is_cuda_alike_device", lambda _device: True)
-  monkeypatch.setattr(layers, "get_flash_attention_varlen_func", lambda: provider)
   q = torch.randn((4, 2, 8), dtype=torch.bfloat16)
   cu_seqlens = torch.tensor([0, 4], dtype=torch.int32)
 

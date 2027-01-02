@@ -26,7 +26,6 @@ import torch.nn.functional as F
 
 from ....platforms import (
   current_platform,
-  get_flash_attention_varlen_func,
   is_cuda_alike_device,
 )
 from .parallel import Magi2ParallelGroup, ep_dispatch, ep_undispatch, get_magi2_ep_group
@@ -921,7 +920,7 @@ def varlen_attention_with_sink(
 
   if (current_platform.supports_flash_attention()
       and q.dtype in (torch.float16, torch.bfloat16) and is_cuda_alike_device(q)):
-    flash_attn_varlen_func = get_flash_attention_varlen_func()
+    flash_attn_varlen_func = current_platform.get_flash_attention_varlen_func()
   else:
     flash_attn_varlen_func = None
   if flash_attn_varlen_func is not None:

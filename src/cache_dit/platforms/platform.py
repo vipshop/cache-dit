@@ -10,23 +10,13 @@ CUDA_ALIKE_DEVICE_TYPES = ("cuda", "musa")
 FlashAttentionVarlenFunc = Callable[..., object]
 
 
-def _musa_flash_attention_provider() -> FlashAttentionVarlenFunc | None:
-  """Return the MATE FA3 varlen callable when it is installed and importable."""
-  if getattr(torch.version, "musa", None) is None:
-    return None
+def _try_import_flash_attention_provider(
+  module_name: str,
+) -> FlashAttentionVarlenFunc | None:
+  """Load a platform-owned FlashAttention provider without importing it eagerly."""
   try:
-    from flash_attn_interface import flash_attn_varlen_func
-  except (ImportError, AttributeError, OSError, RuntimeError):
-    return None
-  return flash_attn_varlen_func if callable(flash_attn_varlen_func) else None
-
-
-def get_flash_attention_varlen_func() -> FlashAttentionVarlenFunc | None:
-  """Resolve the platform-specific varlen FlashAttention provider lazily."""
-  if getattr(torch.version, "musa", None) is not None:
-    return _musa_flash_attention_provider()
-  try:
-    from flash_attn import flash_attn_varlen_func
+    module = __import__(module_name, fromlist=["flash_attn_varlen_func"])
+    flash_attn_varlen_func = module.flash_attn_varlen_func
   except (ImportError, AttributeError, OSError, RuntimeError):
     return None
   return flash_attn_varlen_func if callable(flash_attn_varlen_func) else None
@@ -122,10 +112,13 @@ class BasePlatform(ABC):
 
   @classmethod
   def supports_flash_attention(cls) -> bool:
-    """Whether the platform has a usable FlashAttention provider."""
-    if cls.device_type == "musa":
-      return _musa_flash_attention_provider() is not None
+    """Whether the platform supports the CUDA FlashAttention path."""
     return cls.device_type == "cuda"
+
+  @classmethod
+  def get_flash_attention_varlen_func(cls) -> FlashAttentionVarlenFunc | None:
+    """Return the platform's FlashAttention provider, if one is available."""
+    return None
 
   @classmethod
   def supports_mixed_dtype_mm(cls) -> bool:
@@ -164,6 +157,10 @@ class CudaPlatform(BasePlatform):
   dispatch_key: str = "CUDA"
   dist_backend: str = "nccl"
   full_dist_backend: str = "cuda:nccl"
+
+  @classmethod
+  def get_flash_attention_varlen_func(cls) -> FlashAttentionVarlenFunc | None:
+    return _try_import_flash_attention_provider("flash_attn")
 
   @staticmethod
   def empty_cache():
@@ -228,6 +225,16 @@ class MusaPlatform(BasePlatform):
   dispatch_key: str = "MUSA"
   dist_backend: str = "mccl"
   full_dist_backend: str = "musa:mccl"
+
+  @classmethod
+  def get_flash_attention_varlen_func(cls) -> FlashAttentionVarlenFunc | None:
+    """Return MATE's FA3 varlen provider when it is installed."""
+    return _try_import_flash_attention_provider("flash_attn_interface")
+
+  @classmethod
+  def supports_flash_attention(cls) -> bool:
+    """Whether MATE's FA3 provider is installed and callable."""
+    return cls.get_flash_attention_varlen_func() is not None
 
   @staticmethod
   def empty_cache():
