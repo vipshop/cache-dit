@@ -289,7 +289,11 @@ class ParallelismConfig:
   # quant_communicate_kwargs: (`Dict[str, Any]`, *optional*):
   #   Low-precision Ulysses communication options: bits=4/6/8 (FP4 only per_group_16),
   #   quant_type=per_token/per_group_16/per_group_32, and quantize_k (default True when enabled).
-  #   Empty disables communication quantization.
+  #   Empty disables communication quantization. When enabled, Q/K/V/O of the standard, UAA,
+  #   async Ulysses, head-chunk, and USP Ulysses all-to-all paths use the quantized path; LSE,
+  #   the Ring P2P K/V rotation, and broadcast attention-mask gathers stay BF16. The CP GQA
+  #   strategies (`group_aligned_flash_varlen`, `replicate_kv_sequence`) bypass the quantized
+  #   all-to-all, so combining them with this option raises a ValueError.
   quant_communicate_kwargs: Dict[str, Any] = dataclasses.field(default_factory=dict)
   # ulysses_async: (`bool`, *optional*):
   #   Whether to enable model-specific async Ulysses attention patches that overlap a model's

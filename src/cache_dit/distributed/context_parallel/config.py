@@ -20,7 +20,8 @@ class _ContextParallelConfig:
   :param mesh: Optional user-provided device mesh.
   :param ulysses_anything: Whether uneven sequence/head Ulysses mode is enabled.
   :param quant_communicate_kwargs: Low-precision communication options with bits, quant_type, and
-    quantize_k (default True when enabled); empty disables quantization.
+    quantize_k (default True when enabled); empty disables quantization. CP GQA strategies are
+    rejected with a ValueError while it is enabled.
   :param ulysses_async: Whether model-specific async Ulysses QKV-overlap patches are enabled.
   :param ulysses_head_chunk: Whether Generalize Async Ulysses with Head Chunk is enabled. It reuses
     the regular forward op and needs no model-specific async-QKV planner; mutually exclusive with

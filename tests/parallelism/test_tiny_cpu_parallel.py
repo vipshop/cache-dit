@@ -1438,3 +1438,237 @@ def test_tp_reshard_drops_stale_auto_precision_plan_legacy_runtime(
   assert transformer._is_quantized is True
   assert len(messages) == 1
   assert "_auto_precision_plan" in messages[0]
+
+
+class _FakeUlyssesMesh:
+  """Minimal Ulysses mesh stand-in for CPU unit tests (no process group)."""
+
+  def __init__(self, world_size: int):
+    self.world_size = world_size
+    self._group = object()
+    self.get_group_calls = 0
+
+  def get_group(self):
+    self.get_group_calls += 1
+    return self._group
+
+
+def _quantized_cp_config(quant_kwargs: dict, **overrides):
+  from cache_dit.distributed.context_parallel.config import _ContextParallelConfig
+
+  options = {"ring_degree": 1, "ulysses_degree": 2}
+  options.update(overrides)
+  cfg = _ContextParallelConfig(quant_communicate_kwargs=quant_kwargs, **options)
+  cfg._ulysses_mesh = _FakeUlyssesMesh(options["ulysses_degree"])
+  return cfg
+
+
+def _recording_forward_op(calls: list[str]):
+
+  def _forward_op(ctx, query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa,
+                  return_lse, **kwargs):
+    del ctx, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, return_lse, kwargs
+    calls.append("forward_op")
+    return query
+
+  return _forward_op
+
+
+def _noop_backward_op():
+  return lambda ctx, grad_out, *args: None
+
+
+_QUANT_COMM_GQA_STRATEGIES = ("group_aligned_flash_varlen", "replicate_kv_sequence")
+
+
+def _patch_gqa_path_spies(monkeypatch: pytest.MonkeyPatch, calls: list[str]):
+
+  import cache_dit.distributed.communicate.primitives as primitives
+
+  def _record(name, transform=None):
+
+    def _spy(x, *args, **kwargs):
+      del args, kwargs
+      calls.append(name)
+      return transform(x) if transform is not None else x
+
+    return _spy
+
+  for name in (
+      "ulysses_fN_qkv_permute_quant",
+      "ulysses_fN_qkv_permute_dequant",
+      "ulysses_fN_o_permute_quant",
+      "ulysses_fN_o_permute_dequant",
+      "ulysses_fN_fused_qkv_quant",
+      "ulysses_fN_fused_qkv_dequant",
+      "ulysses_fN_per_token_quant",
+      "ulysses_fN_per_token_dequant",
+  ):
+    monkeypatch.setattr(primitives, name, _record(name))
+  monkeypatch.setattr(primitives, "_all_to_all_single_qkv_custom_heads",
+                      _record("custom_heads_qkv"))
+  monkeypatch.setattr(primitives, "_all_to_all_single_o_custom_heads", _record("custom_heads_o"))
+  monkeypatch.setattr(primitives, "_get_rank_world_size", lambda group: (0, 2))
+  monkeypatch.setattr(primitives, "_gather_size", lambda size, group: [size, size])
+
+  def _all_gather_tensor_dim(self, x, dim, dim_sizes=None):
+    del dim_sizes
+    calls.append("all_gather_tensor_dim")
+    return x
+
+  monkeypatch.setattr(primitives._All2AllComm, "all_gather_tensor_dim", _all_gather_tensor_dim)
+
+  def _half_heads_impl(x, group, **kwargs):
+    del group, kwargs
+    calls.append("qkv_impl")
+    return lambda: x[:, :, :x.shape[2] // 2].contiguous()
+
+  def _identity_impl(x, group, **kwargs):
+    del group, kwargs
+    calls.append("o_impl")
+    return lambda: x
+
+  monkeypatch.setattr(primitives, "_select_all_to_all_qkv_async_impl",
+                      lambda *args, **kwargs: _half_heads_impl)
+  monkeypatch.setattr(primitives, "_select_all_to_all_o_async_impl",
+                      lambda *args, **kwargs: _identity_impl)
+
+
+@pytest.mark.parametrize("strategy", _QUANT_COMM_GQA_STRATEGIES)
+@pytest.mark.parametrize("quant_kwargs", [
+  {
+    "bits": 8,
+    "quant_type": "per_token",
+    "quantize_k": False
+  },
+  {
+    "bits": 6,
+    "quant_type": "per_group_32",
+    "quantize_k": True
+  },
+  {
+    "bits": 4,
+    "quant_type": "per_group_16",
+    "quantize_k": True
+  },
+])
+def test_quant_communicate_gqa_strategies_fail_before_any_communication(
+    monkeypatch: pytest.MonkeyPatch, strategy: str, quant_kwargs: dict) -> None:
+  """Quantized communication rejects CP GQA strategies before any collective is issued."""
+  from cache_dit.distributed.context_parallel.ulysses import UlyssesAttention
+
+  calls: list[str] = []
+  _patch_gqa_path_spies(monkeypatch, calls)
+  cfg = _quantized_cp_config(quant_kwargs)
+  mesh = cfg._ulysses_mesh
+  query = torch.randn(1, 4, 8, 16, dtype=torch.bfloat16)
+  key = torch.randn(1, 4, 4, 16, dtype=torch.bfloat16)
+  value = torch.randn(1, 4, 4, 16, dtype=torch.bfloat16)
+
+  with pytest.raises(ValueError) as exc_info, torch.no_grad():
+    UlyssesAttention.apply(query, key, value, None, 0.0, False, None, True, False, strategy,
+                           _recording_forward_op(calls), _noop_backward_op(), cfg)
+
+  message = str(exc_info.value)
+  assert "quant_communicate_kwargs" in message
+  assert f"bits={quant_kwargs['bits']}" in message
+  assert strategy in message
+  assert "--quant-communicate-config" in message
+  assert mesh.get_group_calls == 0, "the communicator must not be constructed before the guard"
+  assert calls == [], f"no communication or quantization may run before the guard: {calls}"
+
+
+@pytest.mark.parametrize("strategy", _QUANT_COMM_GQA_STRATEGIES)
+def test_quant_communicate_gqa_guard_keeps_default_bf16_paths(monkeypatch: pytest.MonkeyPatch,
+                                                              strategy: str) -> None:
+  """Without quantization the CP GQA strategies keep their original BF16 communication path."""
+  from cache_dit.distributed.context_parallel.ulysses import UlyssesAttention
+
+  calls: list[str] = []
+  _patch_gqa_path_spies(monkeypatch, calls)
+  cfg = _quantized_cp_config({})
+  mesh = cfg._ulysses_mesh
+  query = torch.randn(1, 4, 8, 16, dtype=torch.bfloat16)
+  key = torch.randn(1, 4, 4, 16, dtype=torch.bfloat16)
+  value = torch.randn(1, 4, 4, 16, dtype=torch.bfloat16)
+
+  with torch.no_grad():
+    out = UlyssesAttention.apply(query, key, value, None, 0.0, False, None, True, False, strategy,
+                                 _recording_forward_op(calls), _noop_backward_op(), cfg)
+
+  assert out.shape[0] == 1
+  assert mesh.get_group_calls == 1
+  assert "forward_op" in calls
+  assert not [name for name in calls if name.startswith("ulysses_fN_")]
+  if strategy == "group_aligned_flash_varlen":
+    assert calls.count("custom_heads_qkv") == 3
+    assert calls.count("custom_heads_o") == 1
+    assert "qkv_impl" not in calls
+  else:
+    assert "qkv_impl" in calls
+    assert "o_impl" in calls
+    assert calls.count("all_gather_tensor_dim") == 2
+    assert "custom_heads_qkv" not in calls
+
+
+def test_standard_ulysses_quantized_comm_selects_quantized_impls() -> None:
+  """The guard leaves the supported Ulysses, UAA-fused, and head-chunk quantized paths intact."""
+  from cache_dit.distributed.communicate.primitives import (
+    _All2AllComm,
+    _FusedAll2AllComm,
+    _select_all_to_all_o_async_impl,
+    _select_all_to_all_qkv_async_impl,
+  )
+
+  cfg = _quantized_cp_config({"bits": 8, "quant_type": "per_group_16", "quantize_k": True})
+  comm = _All2AllComm(cfg)
+  assert comm._q_impl is _select_all_to_all_qkv_async_impl(cfg)
+  assert comm._q_impl.__name__ == "_all_to_all_single_qkv_fN_async"
+  assert comm._k_impl is comm._q_impl
+  assert comm._v_impl is comm._q_impl
+  assert comm._o_impl is _select_all_to_all_o_async_impl(cfg)
+  assert comm._o_impl.__name__ == "_all_to_all_single_o_fN_async"
+  assert comm._lse_impl.__name__ == "_all_to_all_single_o_async"
+
+  cfg_no_k = _quantized_cp_config({"bits": 8, "quant_type": "per_group_16", "quantize_k": False})
+  comm_no_k = _All2AllComm(cfg_no_k)
+  assert comm_no_k._q_impl.__name__ == "_all_to_all_single_qkv_fN_async"
+  assert comm_no_k._k_impl.__name__ == "_all_to_all_single_qkv_async"
+
+  cfg_uaa = _quantized_cp_config({
+    "bits": 8,
+    "quant_type": "per_group_16",
+    "quantize_k": True
+  },
+                                 ulysses_anything=True)
+  assert _FusedAll2AllComm(cfg_uaa).fused_enabled is True
+
+
+def test_head_chunk_g1_delegation_rejects_quantized_gqa_strategy(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """The head-chunk G1 delegation reaches the same quantized GQA guard."""
+  from cache_dit.distributed.context_parallel.ulysses import UlyssesAttentionHeadChunk
+
+  calls: list[str] = []
+  _patch_gqa_path_spies(monkeypatch, calls)
+  cfg = _quantized_cp_config(
+    {
+      "bits": 8,
+      "quant_type": "per_group_16",
+      "quantize_k": True
+    },
+    ulysses_anything=True,
+    ulysses_head_chunk=True,
+    ulysses_head_chunk_groups=1,
+  )
+  mesh = cfg._ulysses_mesh
+  query = torch.randn(1, 4, 7, 16, dtype=torch.bfloat16)
+
+  with pytest.raises(ValueError, match="quant_communicate_kwargs") as exc_info, torch.no_grad():
+    UlyssesAttentionHeadChunk.apply(query, query, query, None, 0.0, False, None, True, False,
+                                    "group_aligned_flash_varlen", _recording_forward_op(calls),
+                                    _noop_backward_op(), cfg)
+
+  assert "group_aligned_flash_varlen" in str(exc_info.value)
+  assert mesh.get_group_calls == 0
+  assert calls == []
