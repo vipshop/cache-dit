@@ -11,6 +11,52 @@ from ..logger import init_logger
 
 logger = init_logger(__name__)
 
+
+class QuantizeBackendUnsupportedError(ValueError, AssertionError):
+  """Raised when a quantization backend cannot serve a quant_type on this host.
+
+  It subclasses both ``ValueError`` and ``AssertionError`` so historical
+  ``except AssertionError`` handlers keep working while new code can rely on
+  the explicit, optimization-proof exception.
+  """
+
+
+def _unsupported_backend_reason(backend: QuantizeBackend, quant_type: Optional[str],
+                                svdq_kwargs: Optional[dict]) -> str:
+  """Describe why the platform support check rejected a config without re-probing it.
+
+  :param backend: Resolved quantization backend.
+  :param quant_type: Requested quantization type.
+  :param svdq_kwargs: Raw SVDQuant kwargs used by the support probe.
+  :returns: A short human-readable reason for the rejected configuration.
+  """
+
+  quant_lower = str(quant_type or "").lower()
+  if backend == QuantizeBackend.TORCHAO:
+    try:
+      import torchao  # noqa: F401
+    except ImportError:
+      return "the torchao package is not installed"
+  elif backend == QuantizeBackend.CACHE_DIT:
+    if quant_lower.startswith("mxfp4"):
+      from .mxfp4 import mxfp4_is_available
+
+      if not mxfp4_is_available():
+        return ("MXFP4 requires torch.float4_e2m1fn_x2 and torch.float8_e8m0fnu "
+                "(PyTorch >= 2.6)")
+    else:
+      runtime = ""
+      if isinstance(svdq_kwargs, dict):
+        runtime = str(svdq_kwargs.get("runtime_kernel") or "").lower()
+      if not (runtime.startswith("flashinfer") or runtime == "cute"):
+        from ..kernels import cuda_ext_is_available
+
+        if not cuda_ext_is_available():
+          return ("the compiled cache-dit CUDA extension (_C_ops) is not available; build with "
+                  "CACHE_DIT_BUILD_CUDA=1 or install a CUDA-enabled wheel")
+  return "the backend reported this quant_type as unsupported"
+
+
 _SVDQ_QUANT_TYPE_PATTERN = re.compile(
   r"^(svdq_(?:int4|nvfp4|fp8|w8a8|w4a8|w6a6|fp6|w1a4|w2a4|w3a4))_r(\d+)(_dq)?$")
 # Authoritative per-family rank table for every SVDQ runtime format. W1/W2 spend less on the
@@ -1100,10 +1146,13 @@ class QuantizeConfig:
     elif self.backend == QuantizeBackend.CACHE_DIT and self.quant_type in _CACHE_DIT_NVFP4_TYPES:
       self.fp4_kwargs = _resolve_fp4_kwargs(None)
     # MindIE-SD checks its optional runtime before loading or modifying the model.
-    assert self.backend == QuantizeBackend.MINDIESD or QuantizeBackend.is_supported(
-      self.backend, self.quant_type, raw_svdq_kwargs
-    ), f"Quantization backend {self.backend} is not supported for quant_type " \
-       f"{self.quant_type!r} in this environment."
+    backend_supported = (self.backend == QuantizeBackend.MINDIESD or QuantizeBackend.is_supported(
+      self.backend, self.quant_type, raw_svdq_kwargs))
+    if not backend_supported:
+      raise QuantizeBackendUnsupportedError(
+        f"Quantization backend {self.backend} is not supported for quant_type "
+        f"{self.quant_type!r} in this environment: "
+        f"{_unsupported_backend_reason(self.backend, self.quant_type, raw_svdq_kwargs)}.")
     if self.backend == QuantizeBackend.TORCHAO and self.is_svdq():
       raise ValueError("SVDQuant quant_type requires backend='cache_dit' or backend='auto'.")
     if self.backend == QuantizeBackend.CACHE_DIT and not self.is_svdq():

@@ -19,6 +19,8 @@ if loggers_suppress_env is None or env_bool("CACHE_DIT_ENABLE_LOGGERS_SUPPRESS")
   globally_suppress_loggers()
   suppress_torch_compile_loggers()
 
+from ..quantization.config import QuantizeBackendUnsupportedError
+from .entrypoint import preflight_quantize_config
 from .quantize import SvdqPtqCliQuantizationError
 from .utils import get_base_args, maybe_postprocess_args
 from .registers import ModelRegistry, TaskType  # noqa: F403, F401
@@ -151,8 +153,10 @@ def get_model_args():
   add_selector_args(parser)
   args = parser.parse_args()
   try:
-    return maybe_postprocess_args(resolve_selector(parser, args))
-  except SvdqPtqCliQuantizationError as exc:
+    args = maybe_postprocess_args(resolve_selector(parser, args))
+    preflight_quantize_config(args)
+    return args
+  except (SvdqPtqCliQuantizationError, QuantizeBackendUnsupportedError) as exc:
     parser.error(str(exc))
 
 
