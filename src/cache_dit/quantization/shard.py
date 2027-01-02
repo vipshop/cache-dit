@@ -508,12 +508,9 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
   _warn_packed_fallback(fallback_reasons)
   if config is not None and config.fp8_fused_mlp:
     module._fp8_fused_mlp_targets = apply_fp8_fused_mlp_passes(module)
-  # TODO(tp-sp): support TP-sharded native NVFP4 layers in requantize_native_shards fp4_fused_mlp.
-  if config is not None and config.fp4_fused_mlp and sharded:
-    logger.warning(
-      "FP4 fused MLP passes are disabled for TP-sharded native layers: they call quantized "
-      "GEMMs directly and bypass the per-layer collective.")
-  elif config is not None and config.fp4_fused_mlp:
+  if config is not None and config.fp4_fused_mlp:
+    if sharded:
+      logger.debug("Applying FP4 fused MLP passes to native TP-sharded layers.")
     module._fp4_fused_mlp_targets = apply_fp4_fused_mlp_passes(module)
   if replaced:
     module._is_quantized = True

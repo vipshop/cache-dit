@@ -92,15 +92,8 @@ def quantize_fp4(module: nn.Module,
   # Keep function-local so tests can monkeypatch torch.distributed.tensor.DTensor.
   from torch.distributed.tensor import DTensor
 
-  from ...distributed.tensor_parallel.layers import TensorParallelLinear
   from ...distributed.tensor_parallel.sharding import replace_submodule
   from ..native_shard import quantize_fp4_linear
-
-  # TODO(tp-sp): support TP-sharded native NVFP4 layers in fp4_fused_mlp passes.
-  if quantize_config.fp4_fused_mlp and any(
-      isinstance(submod, TensorParallelLinear) for submod in module.modules()):
-    raise ValueError(_FUSED_TP_ERROR)
-
   from ..native_select import NATIVE_NVFP4_TYPES, select_native_targets
 
   selection = select_native_targets(

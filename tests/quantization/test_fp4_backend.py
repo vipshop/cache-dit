@@ -603,29 +603,41 @@ def test_nvfp4_tp_shard_requantize_and_fused_pass_skip(monkeypatch: pytest.Monke
   torch.testing.assert_close(col_out[:, :5], torch.full((2, 5), 3.0, dtype=torch.bfloat16))
   torch.testing.assert_close(col_out[:, 5:], torch.full((2, 5), 4.0, dtype=torch.bfloat16))
 
-  ff = _fused_mlp_model("gelu_mlp").block
+  ff = _fused_mlp_model("gelu_mlp").block.eval()
   ff.net[0].proj = ColumnParallelLinear(NVFP4Linear(16, 32, bias=False), rt,
                                         LinearShardSpec(mode="colwise"),
                                         ActivationLayout("replicate", "shard_last"))
   ff.net[2] = RowParallelLinear(NVFP4Linear(32, 16, bias=False), rt,
                                 LinearShardSpec(mode="rowwise"),
                                 ActivationLayout("shard_last", "replicate"))
-  assert apply_fused_mlp_passes(ff) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  assert apply_fused_mlp_passes(ff) == {"gelu_mlp": 1, "gelu_proj": 0, "swiglu": 0}
 
   from cache_dit.quantization.backend import QuantizeBackend
   from cache_dit.quantization.fp4.quantize import quantize_fp4
 
+  fresh = _fused_mlp_model("gelu_mlp").block.eval()
+  fresh.net[0].proj = ColumnParallelLinear(nn.Linear(16, 32, bias=False, dtype=torch.bfloat16), rt,
+                                           LinearShardSpec(mode="colwise"),
+                                           ActivationLayout("replicate", "shard_last"))
+  fresh.net[2] = RowParallelLinear(nn.Linear(32, 16, bias=False, dtype=torch.bfloat16), rt,
+                                   LinearShardSpec(mode="rowwise"),
+                                   ActivationLayout("shard_last", "replicate"))
   monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
   monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
   monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a: (12, 0))
-  with pytest.raises(ValueError, match="fp4_fused_mlp=True is not supported"):
-    quantize_fp4(
-      ff,
-      QuantizeConfig(quant_type="nvfp4",
-                     backend="cache_dit",
-                     regional_quantize=False,
-                     fp4_fused_mlp=True),
-    )
+  monkeypatch.setattr(NVFP4Linear, "from_linear", classmethod(_fake_from_linear))
+  quantize_fp4(
+    fresh,
+    QuantizeConfig(quant_type="nvfp4",
+                   backend="cache_dit",
+                   regional_quantize=False,
+                   fp4_fused_mlp=True),
+  )
+  assert fresh._fp4_fused_mlp_targets == {"gelu_mlp": 1, "gelu_proj": 0, "swiglu": 0}
+  assert isinstance(fresh.net[0].proj, ColumnParallelLinear)
+  assert isinstance(fresh.net[0].proj.linear, NVFP4Linear)
+  assert isinstance(fresh.net[2], RowParallelLinear)
+  assert isinstance(fresh.net[2].linear, NVFP4Linear)
 
 
 class _FakeTpMesh:
@@ -1000,7 +1012,7 @@ def test_native_fp4_online_dtensor_tp_gates_fail_before_mutation(monkeypatch: py
     LinearShardSpec(mode="colwise"),
     ActivationLayout("replicate", "replicate"),
   )
-  with pytest.raises(ValueError, match="fp4_fused_mlp=True is not supported"):
+  with pytest.raises(ValueError, match="found no supported GELU or SwiGLU"):
     quantize_fp4(
       tp_fused,
       QuantizeConfig(quant_type="nvfp4",
@@ -1009,7 +1021,8 @@ def test_native_fp4_online_dtensor_tp_gates_fail_before_mutation(monkeypatch: py
                      exclude_layers=[],
                      fp4_fused_mlp=True),
     )
-  assert not isinstance(tp_fused.col.linear, NVFP4Linear)
+  assert isinstance(tp_fused.col, ColumnParallelLinear)
+  assert type(tp_fused.col.linear) is NVFP4Linear
 
 
 def test_native_fp4_online_dtensor_tp_densify_guard(monkeypatch: pytest.MonkeyPatch) -> None:

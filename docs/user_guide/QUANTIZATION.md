@@ -371,13 +371,18 @@ Requirements and limits:
   so their outputs are approximate relative to single-GPU NVFP4 rather than
   bit-exact; column-wise shards quantize complete K rows and keep the same per-row
   weight scales as single-GPU quantization.
-- TP fused-MLP and observer limits: `fp4_fused_mlp=True` raises `ValueError` when
-  any target is a TP-sharded layer (`TensorParallelLinear` or a `DTensor` weight on
-  a mesh of size > 1). `QuantizeObserver` raises `NotImplementedError` whenever
-  the module contains any `DTensor` weight on a mesh of size > 1 (even on layers
-  excluded from quantization, because observer reference capture walks all
-  linears). Both fail before `observer.capture_references` and before any layer
-  is replaced.
+- TP fused-MLP and observer limits: `fp4_fused_mlp=True` supports native zero-DTensor TP
+  Col/Row pairs (`ColumnParallelLinear`/`RowParallelLinear`) on non-sequence-parallel layouts,
+  including non-SP `tp_overlap=true`, and on `tp_sequence_parallel=true` without overlap. It
+  still raises `ValueError` when any target is a legacy TP-sharded layer (a `DTensor` weight on
+  a mesh of size > 1); native pairs with unsupported layouts, mixed quantization formats, or
+  sequence-parallel layouts combined with TP overlap are skipped and counted in
+  `_fp4_fused_mlp_skipped` (`tp_layout_mismatch`, `tp_overlap_active`, `mixed_quant_format`),
+  and a run with zero fused targets raises listing those reasons. `QuantizeObserver` raises
+  `NotImplementedError` whenever the module contains any `DTensor` weight on a mesh of size > 1
+  (even on layers excluded from quantization, because observer reference capture walks all
+  linears). The legacy DTensor fused-MLP rejection and the observer rejection fail before
+  `observer.capture_references` and before any layer is replaced.
 - TP serialization and re-sharding limits: applying runtime TP densification or
   TP re-sharding to modules that already contain TP local-shard native layers
   (`dequantize_native_weights` in `quantization/native_shard.py`) raises
@@ -511,6 +516,16 @@ exact or tanh GELU, single-stream `proj_mlp -> GELU -> concat` blocks such as
 FLUX, and SwiGLU with either separate value/gate projections or one half-split
 projection. Logs report each pass's target count; enabling the option with no
 supported target raises an error.
+
+`fp4_fused_mlp` also supports native zero-DTensor TP (`ColumnParallelLinear` feeding
+`RowParallelLinear`) for the same GELU FeedForward and SwiGLU structures: non-SP
+`tp_overlap=true` runs the pre-quantized `gc_tp_nvfp4_gemm_allreduce` overlap path on the
+rowwise layer, and `tp_sequence_parallel=true` without `tp_overlap` runs the sequence
+all-gather/reduce-scatter path with `leading_shape` taken from the actual `up` output.
+Single-stream `proj_mlp -> GELU` blocks are plain-only under TP (same as FP8), sequence-parallel
+pairs combined with `tp_overlap` are skipped as `tp_overlap_active`, layout mismatches as
+`tp_layout_mismatch`, and legacy PyTorch DTensor TP shards are rejected. `auto_precision` keeps
+its own preflight rejection for fused passes with native TP wrappers.
 
 For GELU, the first GEMM applies its level-1 scales, bias, and activation in the
 CUTLASS EVT. The second layer still computes its original row global scale and
@@ -996,7 +1011,9 @@ cache_dit.quantize(transformer, config)
   limited to `ColumnParallelLinear` and `RowParallelLinear` wrappers: other
   `TensorParallelLinear` subclasses, legacy `TpShardLinearMixin` layers or
   `_cache_dit_tp_spec`/`_tp_spec` shard metadata raise `NotImplementedError`, and
-  `fp8_fused_mlp`/`fp4_fused_mlp` passes cannot be combined with native TP wrappers.
+  `fp8_fused_mlp`/`fp4_fused_mlp` passes cannot be combined with native TP wrappers under
+  `auto_precision` (regular quantization supports native TP pairs for `fp8_fused_mlp` and
+  `fp4_fused_mlp`).
 - Legacy DTensor TP plans support `fixed_role`, `replay` and column-wise live observer
   planning. Transactions snapshot the local CPU shard plus device mesh, placements, global
   shape and stride and restore the original layout, and the recorded `shard_mode`/`tp_size`
