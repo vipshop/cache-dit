@@ -183,3 +183,36 @@ def test_attn_params_are_reflected_in_the_filename_in_a_fixed_order(monkeypatch)
 def test_removed_attention_flags_are_rejected(flag) -> None:
   with pytest.raises(SystemExit):
     parser.parse_args([flag, "x"])
+
+
+def test_deco_config_is_applied_through_attn_params(monkeypatch) -> None:
+  from cache_dit.attention.backends import deco
+
+  monkeypatch.setattr(deco, "_DECO_CONFIG", {"pv_format": "fp8", "rank": 32})
+  args = resolve(["--attn-params", "type=deco,pv_format=nvfp4,rank=32"])
+  assert args.attn == "deco"
+  assert args.attn_fields == {"pv_format": "nvfp4", "rank": 32}
+  assert deco.get_deco_config() == {"pv_format": "nvfp4", "rank": 32}
+
+
+def test_deco_config_defaults_apply_when_type_is_given_alone(monkeypatch) -> None:
+  from cache_dit.attention.backends import deco
+
+  monkeypatch.setattr(deco, "_DECO_CONFIG", {"pv_format": "nvfp4", "rank": 48})
+  args = resolve(["--attn-params", "type=deco"])
+  assert (args.attn, args.attn_fields) == ("deco", {})
+  assert deco.get_deco_config() == {"pv_format": "fp8", "rank": 32}
+
+
+@pytest.mark.parametrize(
+  "text, message",
+  [
+    ("type=deco,pv_format=fp16", "Invalid --attn-config 'pv_format=fp16'"),
+    ("type=deco,rank=abc", "Invalid --attn-config 'rank=abc'"),
+    ("type=deco,rank=0", "must be a positive integer"),
+    ("type=deco,pv_format=fp8,foo=1", "Unknown --attn-config keys"),
+  ],
+)
+def test_deco_attn_params_reject_bad_values(text, message) -> None:
+  with pytest.raises(ValueError, match=message):
+    resolve(["--attn-params", text])
