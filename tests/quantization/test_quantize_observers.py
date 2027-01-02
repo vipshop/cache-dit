@@ -172,11 +172,10 @@ def test_capture_references_keeps_all_layers_without_filter() -> None:
   assert len(refs) == 2 * 3
 
 
-def test_observer_attaches_to_svdq_runtime_layers() -> None:
+def test_observer_attaches_to_svdq_runtime_layers(tmp_path) -> None:
+  out_path = str(tmp_path / "observers_svdq.json")
   observer = QuantizeObserver(
-    QuantizationObserverConfig(enabled=True,
-                               max_steps=0,
-                               json_path=".tmp/tests/observers_svdq.json"))
+    QuantizationObserverConfig(enabled=True, max_steps=0, json_path=out_path))
   model = _TinyDiT().to(torch.bfloat16)
   refs = observer.capture_references(model)
 
@@ -189,6 +188,9 @@ def test_observer_attaches_to_svdq_runtime_layers() -> None:
   # linears are skipped.
   assert installed == 1
   model.single_stream_layers[0].norm1(torch.randn(4, 16, dtype=torch.bfloat16))
+  # Dump explicitly so the atexit hook is a no-op and nothing is written into the cwd.
+  assert observer.dump() == out_path
+  assert (tmp_path / "observers_svdq.json").is_file()
 
 
 def test_observer_skips_plain_float_linears() -> None:
@@ -222,3 +224,21 @@ def test_observer_rejects_tp_layers(monkeypatch: pytest.MonkeyPatch) -> None:
     ))
   with pytest.raises(NotImplementedError, match="QuantizeObserver"):
     QuantizeObserver(QuantizationObserverConfig(enabled=True)).capture_references(holder)
+
+
+# On CPU-only runners the compiled extension / torchao are unavailable, so QuantizeConfig's
+# construction-time platform gate rejects config-only test fixtures. Treat those backends as
+# supported on CPU only; real GPU runs always take the passthrough branch.
+def _mock_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
+  import torch
+
+  if torch.cuda.is_available():
+    return
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+
+
+@pytest.fixture(autouse=True)
+def _mock_quant_backend_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
+  _mock_platform_support(monkeypatch)

@@ -217,3 +217,21 @@ def test_opt_in_4o6_quantized_linear_forward_is_finite_on_cuda():
     output = quantized(hidden)
     assert output.shape == (2, 128)
     assert torch.isfinite(output).all()
+
+
+# On CPU-only runners the compiled extension / torchao are unavailable, so QuantizeConfig's
+# construction-time platform gate rejects config-only test fixtures. Treat those backends as
+# supported on CPU only; real GPU runs always take the passthrough branch.
+def _mock_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
+  import torch
+
+  if torch.cuda.is_available():
+    return
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+
+
+@pytest.fixture(autouse=True)
+def _mock_quant_backend_platform_support(monkeypatch: pytest.MonkeyPatch) -> None:
+  _mock_platform_support(monkeypatch)
