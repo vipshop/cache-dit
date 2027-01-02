@@ -103,6 +103,8 @@ core = [
 musa = [
     "cache-dit[core]",
     "torchada>=0.1.126",
+    "mate==0.2.9",
+    "flash_attn_3==0.2.9+musa",
 ]
 
 all = [

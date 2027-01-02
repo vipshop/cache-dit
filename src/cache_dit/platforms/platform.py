@@ -1,19 +1,24 @@
 # Adapted from: https://github.com/vllm-project/vllm/tree/main/vllm/platforms
 from abc import ABC
-from typing import Union
+from collections.abc import Callable
 
 import torch
 
 CUDA_ALIKE_DEVICE_TYPES = ("cuda", "musa")
 
 
-def is_cuda_alike_device(device: Union[torch.Tensor, torch.device, str]) -> bool:
+FlashAttentionVarlenFunc = Callable[..., object]
+
+
+def is_cuda_alike_device(device: torch.Tensor | torch.device | str) -> bool:
   """Whether a tensor, device or device string targets CUDA or MUSA.
 
-  This is a device-family test, not a capability check: it does not imply CUDA-only extensions or
-  backends are available. Keep those checks explicitly CUDA-only.
+  This is a device-family test, not a capability check. It does not imply
+  CUDA-only extensions or backends are available. Keep those checks explicitly
+  CUDA-only.
 
-  :param device: Tensor, `torch.device`, or device string such as `"cuda:0"` or `"musa"`.
+  :param device: Tensor, `torch.device`, or device string such as `"cuda:0"`
+    or `"musa"`.
   :returns: True when the device type is `cuda` or `musa`.
   """
   if isinstance(device, torch.Tensor):
@@ -97,8 +102,13 @@ class BasePlatform(ABC):
 
   @classmethod
   def supports_flash_attention(cls) -> bool:
-    """Whether a CUDA-alike FlashAttention provider is available."""
+    """Whether the platform supports the CUDA FlashAttention path."""
     return cls.device_type == "cuda"
+
+  @classmethod
+  def get_flash_attention_varlen_func(cls) -> FlashAttentionVarlenFunc | None:
+    """Return the platform's FlashAttention provider, if one is available."""
+    return None
 
   @classmethod
   def supports_mixed_dtype_mm(cls) -> bool:
@@ -137,6 +147,14 @@ class CudaPlatform(BasePlatform):
   dispatch_key: str = "CUDA"
   dist_backend: str = "nccl"
   full_dist_backend: str = "cuda:nccl"
+
+  @classmethod
+  def get_flash_attention_varlen_func(cls) -> FlashAttentionVarlenFunc | None:
+    try:
+      from flash_attn import flash_attn_varlen_func
+    except (ImportError, AttributeError, OSError, RuntimeError):
+      return None
+    return flash_attn_varlen_func if callable(flash_attn_varlen_func) else None
 
   @staticmethod
   def empty_cache():
@@ -201,6 +219,20 @@ class MusaPlatform(BasePlatform):
   dispatch_key: str = "MUSA"
   dist_backend: str = "mccl"
   full_dist_backend: str = "musa:mccl"
+
+  @classmethod
+  def get_flash_attention_varlen_func(cls) -> FlashAttentionVarlenFunc | None:
+    """Return MATE's FA3 varlen provider when it is installed."""
+    try:
+      from flash_attn_interface import flash_attn_varlen_func
+    except (ImportError, AttributeError, OSError, RuntimeError):
+      return None
+    return flash_attn_varlen_func if callable(flash_attn_varlen_func) else None
+
+  @classmethod
+  def supports_flash_attention(cls) -> bool:
+    """Whether MATE's FA3 provider is installed and callable."""
+    return cls.get_flash_attention_varlen_func() is not None
 
   @staticmethod
   def empty_cache():
