@@ -3261,3 +3261,47 @@ The gate is fused into the activation producer of ``down`` instead of the GEMM e
 python3 -m cache_dit.generate qwen_image_21_turbo --quantize-config quant_type=svdq_nvfp4_r32_dq \
   --svdq-config runtime_kernel=cute,fused_mlp=true
 ```
+
+## Shared-Input QKV Activation Quantization
+
+Diffusers attention modules keep separate `to_q`, `to_k`, and `to_v` linears (the default
+`fused_projections=False`), and they apply QK-norm after the projections. All three projections
+therefore read the same `hidden_states` tensor, and in eager mode each quantized linear quantizes
+that identical activation on its own. We measured whether reusing one quantized activation across
+such shared-input projections would be worth a runtime cache.
+
+Method: single GPU, eager, bf16, default resolution, no cache and no compile, 28 steps (FLUX.1-dev)
+or 40 steps (Qwen-Image-2.1). One complete denoising step (index 5) was captured with
+`torch.profiler` (CPU + CUDA), each `quantize_input` call was bounded by a `record_function` range,
+and kernel time inside each range was cross-checked against the exported trace correlation map. The
+denominator is the sum of CUDA kernel self device times in that step. Each cell ran in two
+independent processes; the two runs differed by at most 0.1% relative.
+
+| Model (1024x1024) | Activation quantization | Removable QKV share of step GPU time | All activation quantization share | QKV shared-input groups |
+|---|---|---|---|---|
+| FLUX.1-dev (28 steps) | `float8_per_row` | 0.39% | 3.80% | 76 groups, 3 linears each |
+| FLUX.1-dev (28 steps) | `nvfp4` | 0.60% | 4.42% | 76 groups, 3 linears each |
+| Qwen-Image-2.1 (40 steps) | `float8_per_row` | 0.33% | 3.02% | 32 groups, 3 linears each |
+| Qwen-Image-2.1 (40 steps) | `nvfp4` | 0.49% | 3.60% | 32 groups, 3 linears each |
+
+Removable time per group is the group's activation quantization kernel time minus its largest
+single call (keeping one producer per shared input). Sharing is exact: group members receive the
+same tensor object (`data_ptr`, `_version`, shape, dtype, and quantization signature all match).
+Qwen-Image-2.1 also has 32 two-linear SwiGLU groups (`gate_layer`/`proj` sharing one input); counting
+them raises the removable share to 0.67% (`float8_per_row`) and 0.90% (`nvfp4`).
+
+No runtime activation-quantization reuse is enabled. The candidate gate required at least 3% of the
+eager denoising-step GPU time, and the measured maximum is 0.6%; even removing every activation
+quantizer in the step (including MLP and output projections) would only reach 3.0% to 4.4%. The
+small upside does not justify a cache whose correctness also depends on input alias and in-place
+mutation tracking (keys over `data_ptr` and tensor `_version`) and on a block-scoped lifetime. This
+can be revisited if a future backend makes activation quantization a much larger share of the step.
+
+The properties such a reuse would rely on are pinned by CPU regression tests in
+`tests/quantization/test_expand_config_iso.py`: `quantize_input` is deterministic for a fixed
+tensor, never mutates its input (an in-place `add_` changes the result), `forward_quant` does not
+mutate the quantized activation or scales, `forward` matches `quantize_input` followed by
+`forward_quant`, and two quantized linears reading one shared tensor stay stateless (identical
+configurations produce identical quantized activations; different scale modes stay independent).
+Under `torch.compile`, the FP8 activation quantizer is the pure-PyTorch `fp8_quantize_torch` path,
+so Inductor may fuse or deduplicate it; only the eager custom-op path was measured above.
