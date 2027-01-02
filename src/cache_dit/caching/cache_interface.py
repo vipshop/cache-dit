@@ -24,6 +24,7 @@ from ..quantization import QuantizeConfig
 from ..quantization import quantize
 from ..utils import check_controlnet
 from ..utils import parse_extra_modules
+from ..utils import parse_text_encoder
 from ..utils import is_pipeline
 from ..utils import iter_transformer_modules
 from ..utils import resolve_pipe
@@ -167,6 +168,59 @@ def _validate_tp_quantize_configs(
         offload_type=pc.ray_offload_type or ("svdq" if svdq_offload else None),
         svdq_few_shot=svdq_few_shot,
       )
+
+
+def _preflight_online_quantize_targets(
+  pipe_or_adapter: Any,
+  quantize_config: QuantizeConfig,
+) -> None:
+  """Reject diffusers-quantized components before cache hooks or parallelism are installed.
+
+  Mirrors the component selection of the quantization block below: every pipeline transformer when
+  ``components_to_quantize`` is unset, otherwise the named components resolved through
+  ``expand_configs``. Components missing from the pipeline are left to the existing missing-
+  component error. cache-dit's own ``_is_quantized`` marker is ignored, so its repeat-quantization
+  guard keeps working.
+
+  :param pipe_or_adapter: Pipeline, adapter or transformer passed to ``enable_cache``.
+  :param quantize_config: Validated quantization configuration.
+  :raises ValueError: When a selected component was already quantized by diffusers.
+  """
+
+  from ..quantization.diffusers_guard import assert_not_diffusers_quantized
+
+  if quantize_config.components_to_quantize is None:
+    if isinstance(pipe_or_adapter, BlockAdapter) and pipe_or_adapter.transformer is not None:
+      flattened = BlockAdapter.flatten(pipe_or_adapter.transformer)
+      modules = flattened if isinstance(flattened, list) else [flattened]
+      targets = [("transformer", module) for module in modules]
+    else:
+      targets = [(name or "transformer", module)
+                 for name, module in iter_transformer_modules(pipe_or_adapter)]
+    for name, module in targets:
+      if isinstance(module, torch.nn.Module):
+        assert_not_diffusers_quantized(module, component=name)
+    return
+  pipe = resolve_pipe(pipe_or_adapter)
+  if pipe is None:
+    return
+  for config in QuantizeConfig.expand_configs(quantize_config):
+    for requested in config.components_to_quantize or []:
+      if isinstance(requested, torch.nn.Module):
+        modules = [requested]
+        label = getattr(requested, "_actual_module_name", None) or "component"
+      elif not hasattr(pipe, requested):
+        continue
+      elif str(requested).lower() == "text_encoder":
+        text_encoder, text_encoder_name = parse_text_encoder(pipe)
+        modules = [text_encoder] if text_encoder is not None else []
+        label = text_encoder_name or "text_encoder"
+      else:
+        modules = [getattr(pipe, requested)]
+        label = str(requested)
+      for module in modules:
+        if isinstance(module, torch.nn.Module):
+          assert_not_diffusers_quantized(module, component=label)
 
 
 def _cfg_owned_transformers(pipe_or_adapter) -> list:
@@ -786,6 +840,7 @@ def _enable_cache_impl(
   if quantize_config is not None:
     if not isinstance(quantize_config, QuantizeConfig):
       raise TypeError("quantize_config should be of type QuantizeConfig.")
+    _preflight_online_quantize_targets(pipe_or_adapter, quantize_config)
 
   if cfg_parallel:
     parallelism_config._maybe_init_cfg_meshes()

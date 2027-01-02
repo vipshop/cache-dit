@@ -58,6 +58,26 @@ python3 -m cache_dit.generate flux \
   --quantize-config 'float8_per_row,backend=cache_dit,exclude_layers=adaln_proj+norm_out'
 ```
 
+### Pre-quantized diffusers components
+
+Cache-DiT online quantization only accepts unquantized components. A component loaded with a
+diffusers quantizer (`DiffusionPipeline.from_pretrained(..., quantization_config=...)`,
+`ModelMixin.from_pretrained(..., quantization_config=TorchAoConfig(...))`, or a Comfy
+pre-quantized checkpoint) carries diffusers' public `is_quantized` / `hf_quantizer` markers.
+Requesting cache-dit online quantization for that same component again (`--quantize-config`,
+`cache_dit.quantize(...)`, or `enable_cache(..., quantize_config=...)`) now raises a `ValueError`
+before any layer is replaced or cache hook is installed. The error names the component and its
+`quantization_method` and points to the two supported alternatives:
+
+1. load the unquantized (float) checkpoint and let cache-dit quantize it online;
+2. drop `--quantize-config` / `quantize_config` for that component and keep only the cache,
+   parallelism, offload or compile features on the diffusers-quantized model.
+
+The check is component-scoped: quantizing the transformer with cache-dit while only the text
+encoder was quantized by diffusers is still allowed, and the `bitsandbytes_4bit` type keeps using
+diffusers' `PipelineQuantizationConfig` path. Cache-dit's own already-quantized marker keeps its
+existing repeat-quantization handling.
+
 ## Quantization Backends
 
 The three online FP8 types can run on two independent backends:

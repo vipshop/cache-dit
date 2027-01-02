@@ -27,6 +27,8 @@ from ..quantization.svdquant.deferred import (
 from ..utils import assign_transformer
 from ..utils import declare_repeated_blocks
 from ..utils import iter_transformer_modules
+from ..utils import parse_text_encoder
+from ..utils import resolve_pipe
 from ..utils import resolve_transformer
 from .params import (
   normalize_quantize_params,
@@ -440,6 +442,55 @@ def _maybe_explain_quant_plan(args, pipe_or_adapter) -> None:
     report["filter_rejected_count"], report["skipped_layers_count"], report["zero_match_patterns"])
 
 
+def _transformer_quantize_targets(pipe_or_adapter) -> List[tuple[str, Any]]:
+  """Return the transformer components a CLI quantization request will quantize.
+
+  :param pipe_or_adapter: Pipeline or block adapter resolved by the CLI.
+  :returns: ``(component_name, module)`` pairs, primary transformer first.
+  """
+
+  if isinstance(pipe_or_adapter, BlockAdapter) and pipe_or_adapter.transformer is not None:
+    flattened = BlockAdapter.flatten(pipe_or_adapter.transformer)
+    modules = flattened if isinstance(flattened, list) else [flattened]
+    return [("transformer", module) for module in modules]
+  return [(name or "transformer", module)
+          for name, module in iter_transformer_modules(pipe_or_adapter)]
+
+
+def preflight_online_quantize_targets(
+  args,
+  pipe_or_adapter: DiffusionPipeline | BlockAdapter,
+) -> None:
+  """Fail fast when a component requested for online quantization was already quantized.
+
+  Runs before any block declaration, module replacement, explain-plan report or cache hook so a
+  rejected call leaves the pipeline untouched. The ``bitsandbytes_4bit`` path is skipped on
+  purpose: cache-dit leaves it to diffusers (`PipelineQuantizationConfig`) and never quantizes
+  those components online.
+
+  :param args: Parsed CLI namespace, post-processed or with quantization fields set directly.
+  :param pipe_or_adapter: Pipeline or block adapter the CLI is about to optimize.
+  :raises ValueError: When a requested target component was already quantized by diffusers.
+  """
+
+  from ..quantization.diffusers_guard import assert_not_diffusers_quantized
+
+  quantize_type = getattr(args, "quantize_type", None)
+  skip_types = ("bitsandbytes_4bit", "bnb_4bit")
+  if getattr(args, "quantize", False) and quantize_type not in skip_types:
+    for name, transformer in _transformer_quantize_targets(pipe_or_adapter):
+      if isinstance(transformer, torch.nn.Module):
+        assert_not_diffusers_quantized(transformer, component=name)
+  text_encoder_type = _quantize_fields(args).get("text_encoder")
+  if text_encoder_type not in (None, *skip_types):
+    pipe = resolve_pipe(pipe_or_adapter)
+    if pipe is None:
+      pipe = pipe_or_adapter
+    text_encoder, text_encoder_name = parse_text_encoder(pipe)
+    if isinstance(text_encoder, torch.nn.Module):
+      assert_not_diffusers_quantized(text_encoder, component=text_encoder_name or "text_encoder")
+
+
 def prepare_cli_transformer_quantize_config(
   args,
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
@@ -455,6 +506,7 @@ def prepare_cli_transformer_quantize_config(
     _reject_online_svdq_ptq_quant_type(getattr(args, "quantize_type", None))
   if args.quantize_type in ("bitsandbytes_4bit", "bnb_4bit"):
     return None
+  preflight_online_quantize_targets(args, pipe_or_adapter)
   backend = _resolve_cli_quantize_backend(args)
   if backend == QuantizeBackend.MINDIESD:
     return None
@@ -491,6 +543,8 @@ def maybe_quantize_transformer(
       assert pipe is not None, "Please quantize transformer manually if pipe is None."
     else:
       pipe = pipe_or_adapter
+
+    preflight_online_quantize_targets(args, pipe_or_adapter)
 
     if backend == QuantizeBackend.MINDIESD:
       from ..quantization.mindiesd import quantize_mindiesd_transformer
@@ -567,6 +621,7 @@ def maybe_quantize_text_encoder(
   if text_encoder_type in ("bitsandbytes_4bit", "bnb_4bit"):
     logger.debug("bitsandbytes_4bit quantization is handled by PipelineQuantizationConfig.")
     return pipe_or_adapter
+  preflight_online_quantize_targets(args, pipe_or_adapter)
   fp4_kwargs = _text_encoder_fp4_kwargs(args, text_encoder_type)
   return quantize_text_encoder(
     pipe_or_adapter,
