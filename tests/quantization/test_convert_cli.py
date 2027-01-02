@@ -296,11 +296,15 @@ def test_hub_target_disk_precheck_happens_before_download(tmp_path: Path, monkey
     calls.append((repo_id, local_files_only))
     raise LocalEntryNotFoundError("not cached")
 
+  fake_cache = tmp_path / "fake_hf_cache"
+  fake_cache.mkdir()
+
   def _disk_usage(path):
-    free = 10 * 1024 ** 3 if "huggingface" in str(path) else 1
+    free = 10 * 1024 ** 3 if Path(path) == fake_cache else 1
     return SimpleNamespace(free=free)
 
   info = SimpleNamespace(siblings=[SimpleNamespace(size=1024 ** 3)])
+  monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(fake_cache))
   monkeypatch.setattr("huggingface_hub.snapshot_download", _snapshot)
   monkeypatch.setattr("huggingface_hub.HfApi.model_info", lambda self, repo_id, **kwargs: info)
   monkeypatch.setattr(converter.shutil, "disk_usage", _disk_usage)
